@@ -38,6 +38,16 @@ OPTICAL_SIZES: dict[str, tuple[float, float]] = {
     "control_center": (15.0, 13.0),
     "overflow": (15.0, 13.0),
     "airplay": (15.0, 13.0),
+    "sun": (14.0, 14.0),
+    "coffee": (14.0, 14.0),
+    "camera": (14.0, 14.0),
+    "clipboard": (14.0, 14.0),
+    "timer": (14.0, 14.0),
+    "notes": (14.0, 14.0),
+    "trash": (14.0, 14.0),
+    "cloud": (15.0, 13.0),
+    "bolt": (14.0, 14.0),
+    "activity": (15.0, 13.0),
 }
 
 UNIFORM_BAR_ICON_HEIGHT = 20.0
@@ -164,6 +174,46 @@ SVG_ICONS: dict[str, str] = {
     "airplay": """<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
   <path d="M6.0 16.8H4.2C3.1 16.8 2.2 15.9 2.2 14.8V6.2C2.2 5.1 3.1 4.2 4.2 4.2H19.8C20.9 4.2 21.8 5.1 21.8 6.2V14.8C21.8 15.9 20.9 16.8 19.8 16.8H18.0" stroke="CURRENT" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"/>
   <path d="M12 13.8L17.0 20.0H7.0L12 13.8Z" fill="CURRENT"/>
+</svg>""",
+    "sun": """<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <circle cx="12" cy="12" r="4.5" fill="CURRENT"/>
+  <path d="M12 2.5V5.0M12 19.0V21.5M2.5 12H5.0M19.0 12H21.5M5.3 5.3L7.0 7.0M17.0 17.0L18.7 18.7M18.7 5.3L17.0 7.0M7.0 17.0L5.3 18.7" stroke="CURRENT" stroke-width="2.0" stroke-linecap="round"/>
+</svg>""",
+    "coffee": """<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <path d="M4.5 9.0H16.5V14.5C16.5 17.5 14.0 19.8 10.5 19.8C7.0 19.8 4.5 17.5 4.5 14.5V9.0Z" fill="CURRENT"/>
+  <path d="M16.5 10.2H18.2C19.6 10.2 20.6 11.2 20.6 12.6C20.6 14.0 19.6 15.0 18.2 15.0H16.5" stroke="CURRENT" stroke-width="2.0" stroke-linecap="round"/>
+  <path d="M8.0 4.0V6.3M12.5 4.0V6.3" stroke="CURRENT" stroke-width="1.9" stroke-linecap="round"/>
+</svg>""",
+    "camera": """<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <rect x="2.8" y="6.8" width="18.4" height="12.6" rx="2.8" stroke="CURRENT" stroke-width="2.0" stroke-linejoin="round"/>
+  <path d="M8.2 6.8L9.6 4.4H14.4L15.8 6.8" stroke="CURRENT" stroke-width="2.0" stroke-linejoin="round"/>
+  <circle cx="12" cy="13.1" r="3.2" fill="CURRENT"/>
+</svg>""",
+    "clipboard": """<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <rect x="5.2" y="5.5" width="13.6" height="15.2" rx="2.4" stroke="CURRENT" stroke-width="2.0" stroke-linejoin="round"/>
+  <rect x="8.8" y="3.0" width="6.4" height="3.8" rx="1.2" fill="CURRENT"/>
+  <path d="M8.8 11.2H15.2M8.8 15.0H13.4" stroke="CURRENT" stroke-width="1.8" stroke-linecap="round"/>
+</svg>""",
+    "timer": """<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <circle cx="12" cy="13.2" r="7.6" stroke="CURRENT" stroke-width="2.0"/>
+  <path d="M12 13.2V9.2M9.5 3.2H14.5" stroke="CURRENT" stroke-width="2.0" stroke-linecap="round"/>
+</svg>""",
+    "notes": """<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <rect x="4.5" y="3.8" width="15.0" height="16.4" rx="2.6" stroke="CURRENT" stroke-width="2.0"/>
+  <path d="M8.2 9.0H15.8M8.2 12.6H15.8M8.2 16.2H12.4" stroke="CURRENT" stroke-width="1.9" stroke-linecap="round"/>
+</svg>""",
+    "trash": """<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <path d="M4.5 6.8H19.5M9.0 6.8V4.6C9.0 4.0 9.5 3.5 10.1 3.5H13.9C14.5 3.5 15.0 4.0 15.0 4.6V6.8" stroke="CURRENT" stroke-width="2.0" stroke-linecap="round"/>
+  <path d="M6.8 6.8L7.8 18.8C7.9 19.7 8.6 20.4 9.5 20.4H14.5C15.4 20.4 16.1 19.7 16.2 18.8L17.2 6.8" stroke="CURRENT" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>""",
+    "cloud": """<svg viewBox="0 0 24 20" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <path d="M7.2 17.4H17.6C20.2 17.4 22.2 15.4 22.2 12.9C22.2 10.6 20.5 8.7 18.3 8.4C17.6 5.0 14.7 2.5 11.2 2.5C7.8 2.5 5.0 4.8 4.2 8.0C2.2 8.5 0.8 10.3 0.8 12.5C0.8 15.2 3.0 17.4 5.7 17.4H7.2Z" fill="CURRENT"/>
+</svg>""",
+    "bolt": """<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <path d="M13.5 2.4L5.2 13.4H11.6L10.3 21.6L18.8 10.4H12.4L13.5 2.4Z" fill="CURRENT"/>
+</svg>""",
+    "activity": """<svg viewBox="0 0 24 20" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <path d="M2.0 10.2H6.4L9.2 3.6L13.8 16.4L16.6 10.2H22.0" stroke="CURRENT" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>""",
 }
 

@@ -76,11 +76,15 @@ from winbar.services.system_info import (
     get_battery_status,
     get_brightness,
     get_input_language,
+    get_key_locks,
     get_network_status,
+    get_network_traffic_text,
     get_privacy_indicators,
     get_system_stats_text,
     get_user_avatar_path,
+    get_weather_summary,
     open_windows_settings,
+    set_brightness,
     set_keep_awake,
 )
 from winbar.theme import (
@@ -266,10 +270,21 @@ class BarItem(QWidget):
         super().paintEvent(event)
 
 
+class _AsyncWeatherTask(QRunnable):
+    def __init__(self, on_done: Callable[[str, str], None]) -> None:
+        super().__init__()
+        self._on_done = on_done
+
+    def run(self) -> None:
+        temp, detail = get_weather_summary()
+        self._on_done(temp, detail)
+
+
 class WinBarWindow(QWidget):
     """Main top-edge macOS menu bar supporting Docked, Floating, & Islands styles."""
 
     _async_state_ready = pyqtSignal(object, object)
+    _async_weather_ready = pyqtSignal(str, str)
 
     def __init__(self, config: ConfigManager) -> None:
         super().__init__()
@@ -287,11 +302,20 @@ class WinBarWindow(QWidget):
         self._brightness = 75
         self._dnd_on = False
         self._keep_awake = False
+        self._keep_awake_sec = 0  # 0 = indefinite when _keep_awake is True
         self._mic_active = False
         self._cam_active = False
         self._lang = "A"
         self._active_app = "Desktop"
         self._sys_stats = ""
+        self._net_traffic = "↓0K  ↑0K"
+        self._caps_on = False
+        self._num_on = False
+        self._weather_temp = "--°"
+        self._weather_detail = "Loading weather…"
+        self._clipboard_history: list[str] = []
+        self._timer_sec = 0
+        self._timer_running = False
         self._hidden_by_fullscreen = False
         self._poll_in_flight = False
         self._tick_count = 0
@@ -341,6 +365,12 @@ class WinBarWindow(QWidget):
         self.theme_watcher.theme_changed.connect(self._on_theme_changed)
         self.config.changed.connect(self._on_config_changed)
         self._async_state_ready.connect(self._apply_async_state)
+        self._async_weather_ready.connect(self._apply_weather)
+
+        # Lightweight clipboard history listener
+        cb = QGuiApplication.clipboard()
+        if cb is not None:
+            cb.dataChanged.connect(self._on_clipboard_changed)
 
         # Monitor hot-plug & DPI changes
         gui_app = QGuiApplication.instance()
@@ -368,10 +398,11 @@ class WinBarWindow(QWidget):
 
         # Every 500ms: active app name
         self._update_active_app()
-        # Every 1s: clock & fullscreen check
+        # Every 1s: clock, fullscreen check, timer countdown & keep-awake countdown
         if t % 2 == 0:
             self._update_clock()
             self._check_fullscreen()
+            self._tick_timers()
         # Every 2s: fast local sensors (battery, volume, lang, stats)
         if t % 4 == 0:
             self._poll_fast()
@@ -381,6 +412,9 @@ class WinBarWindow(QWidget):
         # Every 6s: async Wi-Fi & brightness
         if t % 12 == 0:
             self._poll_slow_async()
+        # Every 20 min: refresh weather if widget is shown
+        if t % 2400 == 0 and "weather" in self._items:
+            self._poll_weather_async()
 
     def _setup_tray_icon(self) -> None:
         if not QSystemTrayIcon.isSystemTrayAvailable():
@@ -640,6 +674,8 @@ class WinBarWindow(QWidget):
                 item.hovered_signal.connect(self._on_item_hovered)
                 if wid == "volume":
                     item.set_wheel_handler(self._on_volume_wheel)
+                elif wid == "display":
+                    item.set_wheel_handler(self._on_brightness_wheel)
                 box.addWidget(item)
                 self._items[wid] = item
 
@@ -665,6 +701,51 @@ class WinBarWindow(QWidget):
                 item.hide_icon()
                 item.set_text(self._sys_stats or "CPU --%  RAM --%")
                 item.setToolTip("Live CPU, RAM, and network download speed")
+
+            elif wid == "net_traffic":
+                item.hide_icon()
+                item.set_text(self._net_traffic)
+                item.setToolTip("Live network download / upload speed")
+
+            elif wid == "weather":
+                item.set_pixmap(render_bar_icon_pixmap("cloud", fg, dpr))
+                item.set_text(self._weather_temp)
+                item.setToolTip(self._weather_detail)
+
+            elif wid == "timer":
+                item.set_pixmap(render_bar_icon_pixmap("timer", fg, dpr))
+                if self._timer_sec > 0:
+                    m, s = divmod(self._timer_sec, 60)
+                    item.set_text(f"{m:02d}:{s:02d}")
+                else:
+                    item.set_text("")
+                item.setToolTip("Timer / Pomodoro")
+
+            elif wid == "capslock":
+                item.hide_icon()
+                badges = []
+                if self._caps_on:
+                    badges.append("CAPS")
+                if self._num_on:
+                    badges.append("NUM")
+                item.set_text(" ".join(badges) if badges else "Aa")
+                item.setToolTip("Caps Lock / Num Lock indicator")
+
+            elif wid in ("display", "keep_awake", "screenshot", "clipboard", "notes", "recycle_bin", "power_plan"):
+                extra_icons = {
+                    "display": "sun",
+                    "keep_awake": "coffee",
+                    "screenshot": "camera",
+                    "clipboard": "clipboard",
+                    "notes": "notes",
+                    "recycle_bin": "trash",
+                    "power_plan": "bolt",
+                }
+                key = (wid, fg, dpr)
+                if self._render_cache.get(wid) != key:
+                    self._render_cache[wid] = key
+                    item.set_pixmap(render_bar_icon_pixmap(extra_icons[wid], fg, dpr))
+                    item.set_text("")
 
             elif wid == "battery":
                 show_pct = bool(self.config.get("show_battery_percent", True))
@@ -797,6 +878,12 @@ class WinBarWindow(QWidget):
         self._lang = get_input_language()
         if "sys_stats" in self._items:
             self._sys_stats = get_system_stats_text()
+        if "net_traffic" in self._items:
+            self._net_traffic = get_network_traffic_text()
+        if "capslock" in self._items:
+            self._caps_on, self._num_on = get_key_locks()
+        if "weather" in self._items and self._weather_temp == "--°":
+            self._poll_weather_async()
         mic, cam = get_privacy_indicators()
         if mic != self._mic_active or cam != self._cam_active:
             self._mic_active, self._cam_active = mic, cam
@@ -820,6 +907,54 @@ class WinBarWindow(QWidget):
         if br is not None:
             self._brightness = br
         self._refresh_all_visuals()
+
+    def _poll_weather_async(self) -> None:
+        def _done(temp: str, detail: str) -> None:
+            if not sip.isdeleted(self):
+                self._async_weather_ready.emit(temp, detail)
+        self._pool.start(_AsyncWeatherTask(_done))
+
+    def _apply_weather(self, temp: str, detail: str) -> None:
+        self._weather_temp = temp
+        self._weather_detail = detail
+        self._refresh_all_visuals()
+
+    def _on_clipboard_changed(self) -> None:
+        try:
+            cb = QGuiApplication.clipboard()
+            if cb is None:
+                return
+            txt = cb.text().strip()
+            if not txt:
+                return
+            if txt in self._clipboard_history:
+                self._clipboard_history.remove(txt)
+            self._clipboard_history.insert(0, txt)
+            self._clipboard_history = self._clipboard_history[:20]
+        except Exception:
+            pass
+
+    def _tick_timers(self) -> None:
+        changed = False
+        if self._timer_running and self._timer_sec > 0:
+            self._timer_sec -= 1
+            changed = True
+            if self._timer_sec == 0:
+                self._timer_running = False
+                if self._tray is not None:
+                    self._tray.showMessage("WinBar Timer", "Timer finished!", QSystemTrayIcon.MessageIcon.Information, 4000)
+        if self._keep_awake and self._keep_awake_sec > 0:
+            self._keep_awake_sec -= 1
+            if self._keep_awake_sec == 0:
+                self._keep_awake = False
+                set_keep_awake(False)
+        if changed:
+            self._refresh_all_visuals()
+
+    def _on_brightness_wheel(self, delta_y: int) -> None:
+        step = 5 if delta_y > 0 else -5
+        self._brightness = max(5, min(100, self._brightness + step))
+        set_brightness(self._brightness)
 
     def _check_adaptive_contrast(self) -> None:
         if not bool(self.config.get("adaptive_contrast", False)) or self._hidden_by_fullscreen:
@@ -928,7 +1063,10 @@ class WinBarWindow(QWidget):
         wid = item.widget_id
         if wid == self._active_popup_wid:
             return
-        if wid in ("control_center", "wifi", "battery", "volume", "clock", "media", "user", "overflow", "search"):
+        if wid in (
+            "control_center", "wifi", "battery", "volume", "clock", "media", "user", "overflow", "search",
+            "display", "keep_awake", "screenshot", "clipboard", "timer", "notes", "recycle_bin", "power_plan", "weather",
+        ):
             self._open_popup_for(wid, anchor=item)
 
     def _on_item_clicked(self, item: BarItem) -> None:
@@ -1010,6 +1148,57 @@ class WinBarWindow(QWidget):
             hidden_ids = list(self.config.get("layout", {}).get("hidden", []))
             labels = {k: v["label"] for k, v in WIDGET_CATALOG.items()}
             popup = OverflowPopup(self.tokens, hidden_ids, labels, on_trigger=self._open_popup_for)
+        elif wid in ("display", "keep_awake", "screenshot", "clipboard", "timer", "notes", "recycle_bin", "power_plan", "weather"):
+            # Lazy-load extra popups only when clicked to keep startup RAM low
+            from winbar.popups import extras
+
+            if wid == "display":
+                popup = extras.DisplayPopup(self.tokens, self._brightness, lambda v: setattr(self, "_brightness", v))
+            elif wid == "keep_awake":
+                rem_txt = f"{self._keep_awake_sec // 60}m" if self._keep_awake_sec > 0 else ""
+
+                def _set_awake(mins: int | None) -> None:
+                    if mins == 0:
+                        self._keep_awake = False
+                        self._keep_awake_sec = 0
+                        set_keep_awake(False)
+                    elif mins == -1:
+                        self._keep_awake = True
+                        self._keep_awake_sec = 0
+                        set_keep_awake(True)
+                    elif mins and mins > 0:
+                        self._keep_awake = True
+                        self._keep_awake_sec = mins * 60
+                        set_keep_awake(True)
+
+                popup = extras.KeepAwakePopup(self.tokens, self._keep_awake, rem_txt, _set_awake)
+            elif wid == "screenshot":
+                popup = extras.ScreenshotPopup(self.tokens)
+            elif wid == "clipboard":
+                popup = extras.ClipboardPopup(self.tokens, self._clipboard_history, lambda: self._clipboard_history.clear())
+            elif wid == "timer":
+                def _start_timer(secs: int) -> None:
+                    self._timer_sec = secs
+                    self._timer_running = True
+                    self._refresh_all_visuals()
+
+                def _toggle_pause() -> None:
+                    self._timer_running = not self._timer_running
+
+                def _reset_timer() -> None:
+                    self._timer_sec = 0
+                    self._timer_running = False
+                    self._refresh_all_visuals()
+
+                popup = extras.TimerPopup(self.tokens, self._timer_sec, self._timer_running, _start_timer, _toggle_pause, _reset_timer)
+            elif wid == "notes":
+                popup = extras.NotesPopup(self.tokens)
+            elif wid == "recycle_bin":
+                popup = extras.RecycleBinPopup(self.tokens, lambda: None)
+            elif wid == "power_plan":
+                popup = extras.PowerPlanPopup(self.tokens)
+            elif wid == "weather":
+                popup = extras.WeatherPopup(self.tokens, self._weather_temp, self._weather_detail, self._poll_weather_async)
 
         if popup is not None:
             self._active_popup = popup

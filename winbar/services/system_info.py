@@ -732,3 +732,185 @@ def eval_math_expression(expr: str) -> str | None:
         return str(res)
     except Exception:
         return None
+
+
+# ---------------------------------------------------------------------------
+# Recycle Bin (SHQueryRecycleBinW / SHEmptyRecycleBinW)
+# ---------------------------------------------------------------------------
+class SHQUERYRBINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("i64Size", ctypes.c_int64),
+        ("i64NumItems", ctypes.c_int64),
+    ]
+
+
+_shell32 = ctypes.windll.shell32
+_shell32.SHQueryRecycleBinW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(SHQUERYRBINFO)]
+_shell32.SHQueryRecycleBinW.restype = ctypes.c_long
+_shell32.SHEmptyRecycleBinW.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.DWORD]
+_shell32.SHEmptyRecycleBinW.restype = ctypes.c_long
+
+
+def get_recycle_bin_info() -> tuple[int, int]:
+    """Return (item_count, total_bytes)."""
+    try:
+        info = SHQUERYRBINFO()
+        info.cbSize = ctypes.sizeof(SHQUERYRBINFO)
+        if _shell32.SHQueryRecycleBinW(None, ctypes.byref(info)) == 0:
+            return int(max(0, info.i64NumItems)), int(max(0, info.i64Size))
+    except Exception:
+        pass
+    return 0, 0
+
+
+def empty_recycle_bin() -> None:
+    try:
+        # SHERB_NOCONFIRMATION (1) | SHERB_NOPROGRESSUI (2) | SHERB_NOSOUND (4)
+        _shell32.SHEmptyRecycleBinW(None, None, 0x00000007)
+    except Exception:
+        pass
+
+
+def format_bytes(size: int) -> str:
+    val = float(max(0, size))
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if val < 1024.0 or unit == "TB":
+            return f"{val:.0f} {unit}" if unit == "B" else f"{val:.1f} {unit}"
+        val /= 1024.0
+    return "0 B"
+
+
+# ---------------------------------------------------------------------------
+# Key Locks (Caps Lock / Num Lock)
+# ---------------------------------------------------------------------------
+user32.GetKeyState.argtypes = [ctypes.c_int]
+user32.GetKeyState.restype = ctypes.c_short
+VK_CAPITAL = 0x14
+VK_NUMLOCK = 0x90
+
+
+def get_key_locks() -> tuple[bool, bool]:
+    """Return (caps_on, num_on)."""
+    try:
+        return bool(user32.GetKeyState(VK_CAPITAL) & 1), bool(user32.GetKeyState(VK_NUMLOCK) & 1)
+    except Exception:
+        return False, False
+
+
+# ---------------------------------------------------------------------------
+# Network Traffic (separate ↓ / ↑ live throughput string)
+# ---------------------------------------------------------------------------
+_TRAFFIC_PREV: tuple[int, int, float] | None = None
+
+
+def get_network_traffic_text() -> str:
+    global _TRAFFIC_PREV
+    try:
+        import time
+        import psutil
+
+        now = time.monotonic()
+        net = psutil.net_io_counters()
+        if not net:
+            return "↓0K  ↑0K"
+        rx, tx = int(net.bytes_recv), int(net.bytes_sent)
+        if _TRAFFIC_PREV is None:
+            _TRAFFIC_PREV = (rx, tx, now)
+            return "↓0K  ↑0K"
+        prx, ptx, pt = _TRAFFIC_PREV
+        dt = max(0.2, now - pt)
+        _TRAFFIC_PREV = (rx, tx, now)
+
+        def _fmt(bps: float) -> str:
+            bps = max(0.0, bps)
+            if bps >= 1024 * 1024:
+                return f"{bps / (1024 * 1024):.1f}M"
+            if bps >= 1024:
+                return f"{bps / 1024:.0f}K"
+            return f"{bps:.0f}B"
+
+        return f"↓{_fmt((rx - prx) / dt)}  ↑{_fmt((tx - ptx) / dt)}"
+    except Exception:
+        return "↓0K  ↑0K"
+
+
+# ---------------------------------------------------------------------------
+# Windows Power Plans (powercfg)
+# ---------------------------------------------------------------------------
+def get_power_plans() -> list[tuple[str, str, bool]]:
+    """Return list of (guid, name, is_active)."""
+    plans: list[tuple[str, str, bool]] = []
+    try:
+        out = subprocess.check_output(
+            ["powercfg", "/list"],
+            creationflags=CREATE_NO_WINDOW,
+            timeout=2.5,
+            text=True,
+            errors="ignore",
+        )
+        for line in out.splitlines():
+            m = re.search(r"Power Scheme GUID:\s*([0-9a-fA-F-]+)\s*\(([^)]+)\)\s*(\*?)", line)
+            if m:
+                plans.append((m.group(1), m.group(2).strip(), m.group(3) == "*"))
+    except Exception:
+        pass
+    return plans
+
+
+def set_power_plan(guid: str) -> None:
+    if not guid:
+        return
+    try:
+        subprocess.Popen(
+            ["powercfg", "/setactive", guid],
+            creationflags=CREATE_NO_WINDOW,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# Weather (wttr.in lightweight JSON — zero API keys needed)
+# ---------------------------------------------------------------------------
+def get_weather_summary() -> tuple[str, str]:
+    """Return (short_temp_str, detail_str) e.g. ('24°', 'Clear · Feels 25° · Humidity 52%')."""
+    try:
+        import json
+        import urllib.request
+
+        req = urllib.request.Request(
+            "https://wttr.in/?format=j1",
+            headers={"User-Agent": "WinBar/1.0"},
+        )
+        with urllib.request.urlopen(req, timeout=4.0) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        cur = data["current_condition"][0]
+        temp = cur.get("temp_C", "--")
+        feels = cur.get("FeelsLikeC", temp)
+        hum = cur.get("humidity", "--")
+        desc = cur.get("weatherDesc", [{}])[0].get("value", "").strip()
+        area = data.get("nearest_area", [{}])[0].get("areaName", [{}])[0].get("value", "")
+        detail = f"{area}: {desc} · Feels {feels}°C · Humidity {hum}%" if area else f"{desc} · Feels {feels}°C"
+        return f"{temp}°", detail
+    except Exception:
+        return "--°", "Weather unavailable"
+
+
+# ---------------------------------------------------------------------------
+# Screenshot / Snip Helpers
+# ---------------------------------------------------------------------------
+def launch_snip(mode: str = "region") -> None:
+    try:
+        if mode == "region":
+            open_windows_settings("ms-screenclip:")
+        elif mode == "record":
+            open_windows_settings("ms-screensketch:")
+        elif mode == "snipping":
+            subprocess.Popen(["SnippingTool.exe"], creationflags=CREATE_NO_WINDOW)
+        elif mode == "projection":
+            subprocess.Popen(["DisplaySwitch.exe"], creationflags=CREATE_NO_WINDOW)
+    except Exception:
+        pass
