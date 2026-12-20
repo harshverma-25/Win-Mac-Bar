@@ -7,6 +7,7 @@ so idle startup RAM stays untouched. Emits MediaState compatible with MediaPopup
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import urllib.request
 from dataclasses import dataclass
@@ -134,6 +135,52 @@ def _resolve_youtube_audio_url(video_url: str) -> tuple[str | None, str, float]:
         return None, "", 0.0
 
 
+def _extract_video_id(url: str) -> str | None:
+    m = re.search(r"(?:v=|youtu\.be/|/shorts/)([A-Za-z0-9_-]{11})", url)
+    return m.group(1) if m else None
+
+
+def fetch_related_youtube(video_url: str, exclude_urls: set[str] | None = None, limit: int = 12) -> list[TrackResult]:
+    """Fetch similar songs using YouTube's RD<VIDEO_ID> Radio Mix (fast, ~1.5-2s with playlistend)."""
+    vid = _extract_video_id(video_url)
+    if not vid:
+        return []
+    exclude = exclude_urls or set()
+    try:
+        import yt_dlp
+
+        opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "extract_flat": True,
+            "skip_download": True,
+            "playlistend": limit + 3,
+        }
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            mix = ydl.extract_info(f"https://www.youtube.com/watch?v={vid}&list=RD{vid}", download=False)
+        entries = (mix or {}).get("entries") or []
+        results: list[TrackResult] = []
+        for e in entries:
+            if not e:
+                continue
+            eid = e.get("id") or ""
+            url = e.get("url") or (f"https://www.youtube.com/watch?v={eid}" if eid else "")
+            if not url or url in exclude or (eid and any(eid in x for x in exclude)):
+                continue
+            title = (e.get("title") or "Untitled").strip()
+            artist = (e.get("uploader") or e.get("channel") or "YouTube").strip()
+            dur = float(e.get("duration") or 0.0)
+            thumbs = e.get("thumbnails") or []
+            thumb_url = thumbs[-1].get("url", "") if thumbs else ""
+            results.append(TrackResult(source="youtube", title=title, artist=artist, ref=url, duration=dur, thumb_url=thumb_url))
+            if len(results) >= limit:
+                break
+        return results
+    except Exception as exc:
+        logging.debug("Related YouTube radio fetch failed: %s", exc)
+        return []
+
+
 def _fetch_bytes(url: str) -> bytes | None:
     if not url:
         return None
@@ -152,6 +199,7 @@ class BuiltInMusicPlayer(QObject):
     state_changed = pyqtSignal(object)  # MediaState
     progress_changed = pyqtSignal(float, float)  # (pos_sec, dur_sec)
     _stream_ready = pyqtSignal(object, str, object)  # (TrackResult, stream_url, thumb_bytes)
+    _radio_ready = pyqtSignal(list, bool)  # (related_tracks, play_next)
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -160,8 +208,12 @@ class BuiltInMusicPlayer(QObject):
         self._state = MediaState()
         self._queue: list[TrackResult] = []
         self._queue_idx: int = -1
+        self._played_refs: set[str] = set()
+        self._autoplay_related = True
+        self._radio_fetching = False
         self._active = False
         self._stream_ready.connect(self._on_stream_ready)
+        self._radio_ready.connect(self._on_radio_ready)
 
     @property
     def is_active(self) -> bool:
@@ -191,12 +243,11 @@ class BuiltInMusicPlayer(QObject):
             return False
 
     def play_track(self, track: TrackResult, queue: list[TrackResult] | None = None) -> None:
+        self._played_refs.add(track.ref)
         if queue is not None:
-            self._queue = list(queue)
-            try:
-                self._queue_idx = self._queue.index(track)
-            except ValueError:
-                self._queue_idx = 0
+            # Start a fresh queue from the chosen track (radio will append similar songs automatically)
+            self._queue = [track]
+            self._queue_idx = 0
         else:
             if not self._queue:
                 self._queue = [track]
@@ -274,6 +325,32 @@ class BuiltInMusicPlayer(QObject):
         self._player.play()
         self.state_changed.emit(self._state)
 
+        # Prefetch similar songs in the background so playback continues seamlessly
+        if self._autoplay_related and len(self._queue) - self._queue_idx <= 3:
+            self._prefetch_radio(track.ref)
+
+    def _prefetch_radio(self, seed_url: str, play_next_when_ready: bool = False) -> None:
+        if self._radio_fetching:
+            return
+        self._radio_fetching = True
+        exclude = set(self._played_refs) | {t.ref for t in self._queue}
+
+        def _worker() -> None:
+            try:
+                related = fetch_related_youtube(seed_url, exclude_urls=exclude, limit=10)
+                self._radio_ready.emit(related, play_next_when_ready)
+            finally:
+                self._radio_fetching = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_radio_ready(self, related: list[TrackResult], play_next: bool) -> None:
+        if related:
+            self._queue.extend(related)
+            if play_next and self._active and self._queue_idx + 1 < len(self._queue):
+                self._queue_idx += 1
+                self.play_track(self._queue[self._queue_idx])
+
     def toggle_play_pause(self) -> None:
         if self._player is None:
             return
@@ -290,6 +367,15 @@ class BuiltInMusicPlayer(QObject):
 
     def next_track(self) -> None:
         if not self._queue:
+            return
+        if self._queue_idx + 1 < len(self._queue):
+            self._queue_idx += 1
+            self.play_track(self._queue[self._queue_idx])
+            return
+        # End of queue — fetch more similar songs from the last YouTube track automatically!
+        cur = self._queue[self._queue_idx]
+        if self._autoplay_related and cur.source == "youtube":
+            self._prefetch_radio(cur.ref, play_next_when_ready=True)
             return
         self._queue_idx = (self._queue_idx + 1) % len(self._queue)
         self.play_track(self._queue[self._queue_idx])
@@ -335,5 +421,6 @@ class BuiltInMusicPlayer(QObject):
     def _on_media_status(self, status) -> None:
         from PyQt6.QtMultimedia import QMediaPlayer
 
-        if status == QMediaPlayer.MediaStatus.EndOfMedia and len(self._queue) > 1:
+        if status == QMediaPlayer.MediaStatus.EndOfMedia:
             self.next_track()
+
