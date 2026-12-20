@@ -1,0 +1,62 @@
+name: Release Installer
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller pillow
+
+      - name: Build WinBar.exe (folder bundle for fast startup)
+        run: |
+          pyinstaller --noconfirm --clean --windowed --name WinBar `
+            --icon assets/winbar.ico `
+            --add-data "assets;assets" `
+            --hidden-import winbar.settings_window `
+            --hidden-import winbar.popups.extras `
+            winbar.py
+
+      - name: Build portable single-file WinBar.exe
+        run: |
+          pyinstaller --noconfirm --clean --onefile --windowed --name WinBar-Portable `
+            --icon assets/winbar.ico `
+            --add-data "assets;assets" `
+            --hidden-import winbar.settings_window `
+            --hidden-import winbar.popups.extras `
+            winbar.py
+
+      - name: Build Inno Setup installer
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          & $iscc installer\WinBar.iss
+
+      - name: Upload assets to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/installer/*.exe
+            dist/WinBar-Portable.exe
+          generate_release_notes: true
+

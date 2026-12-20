@@ -11,6 +11,7 @@ venv/
 # Build / dist
 dist/
 build/
+*.spec
 
 # Logs & temp
 *.log

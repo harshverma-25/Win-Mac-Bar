@@ -316,10 +316,14 @@ class ConfigManager(QObject):
         try:
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_REG_PATH, 0, winreg.KEY_SET_VALUE) as key:
                 if enabled:
-                    script = Path(__file__).resolve().parent.parent / "winbar.py"
-                    pythonw = Path(sys.executable).with_name("pythonw.exe")
-                    exe = str(pythonw if pythonw.exists() else Path(sys.executable))
-                    winreg.SetValueEx(key, RUN_REG_NAME, 0, winreg.REG_SZ, f'"{exe}" "{script}"')
+                    if getattr(sys, "frozen", False):
+                        cmd = f'"{sys.executable}"'
+                    else:
+                        script = Path(__file__).resolve().parent.parent / "winbar.py"
+                        pythonw = Path(sys.executable).with_name("pythonw.exe")
+                        exe = str(pythonw if pythonw.exists() else Path(sys.executable))
+                        cmd = f'"{exe}" "{script}"'
+                    winreg.SetValueEx(key, RUN_REG_NAME, 0, winreg.REG_SZ, cmd)
                 else:
                     try:
                         winreg.DeleteValue(key, RUN_REG_NAME)

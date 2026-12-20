@@ -492,7 +492,10 @@ class WinBarWindow(QWidget):
 
     def _restart_app(self) -> None:
         self.cleanup()
-        subprocess.Popen([sys.executable, str(os.path.abspath(sys.argv[0]))])
+        if getattr(sys, "frozen", False):
+            subprocess.Popen([sys.executable])
+        else:
+            subprocess.Popen([sys.executable, str(os.path.abspath(sys.argv[0]))])
         QApplication.quit()
 
     def _quit_app(self) -> None:

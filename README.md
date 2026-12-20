@@ -11,7 +11,12 @@ A clean, smooth **macOS-style top menu bar for Windows** built with Python and P
 - **macOS System Settings–Style Preferences:** Sidebar UI (`Layout`, `Appearance`, `Widgets`, `System`) with a **live mini-bar preview**, search filter, drag-and-drop + quick move buttons, visual style cards, color swatches, live clock preview, and Import/Export config.
 - **Smooth & Reliable:** Diffed live config updates (zero slider stutter), coalesced 500ms tick scheduler, `QThreadPool` async polling, hover-scrubbing between open popups, single-click outside auto-hide, fullscreen fade auto-hide, `TaskbarCreated` Explorer-restart recovery, tray icon, and crash-safe AppBar cleanup.
 
-## Setup & Run
+## Download & Install (Recommended)
+1. Go to the [**Releases**](https://github.com/harshverma-25/WinBar/releases) page.
+2. Download **`WinBar-Setup-v1.0.1.exe`** (proper Windows installer with Start Menu shortcut, optional auto-start, and uninstaller) — or **`WinBar-Portable.exe`** (no install needed).
+3. Run it and enjoy! *(No Python required.)*
+
+## Run from Source (Developers)
 ```powershell
 python -m venv .venv
 .venv\Scripts\python.exe -m pip install -r requirements.txt
