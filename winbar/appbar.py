@@ -140,8 +140,8 @@ def make_tool_window(hwnd: int) -> None:
         pass
 
 
-def set_window_rounded_region(hwnd: int, width: int, height: int, radius: int) -> None:
-    """Clip window (and its Acrylic blur!) to crisp rounded corners, or clear when radius <= 0."""
+def set_window_rounded_region(hwnd: int, width: int, height: int, radius: int, dpr: float = 1.0) -> None:
+    """Clip window (and its Acrylic blur!) using exact physical Win32 dimensions (HiDPI safe)."""
     if not hwnd:
         return
     try:
@@ -150,10 +150,20 @@ def set_window_rounded_region(hwnd: int, width: int, height: int, radius: int) -
             user32.SetWindowRgn(h, None, True)
             pref = ctypes.c_int(DWMWCP_DONOTROUND)
             dwmapi.DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE, ctypes.byref(pref), ctypes.sizeof(pref))
+            return
+
+        # Read the REAL physical window size directly from Win32 so 125%/150%/200% scaling never clips!
+        rc = RECT()
+        if user32.GetWindowRect(h, ctypes.byref(rc)):
+            pw = max(1, rc.right - rc.left)
+            ph = max(1, rc.bottom - rc.top)
         else:
-            d = int(radius * 2)
-            rgn = gdi32.CreateRoundRectRgn(0, 0, width + 1, height + 1, d, d)
-            user32.SetWindowRgn(h, rgn, True)
+            pw = max(1, int(round(width * dpr)))
+            ph = max(1, int(round(height * dpr)))
+
+        pd = max(2, int(round(min(radius * 2 * dpr, ph))))
+        rgn = gdi32.CreateRoundRectRgn(0, 0, pw + 1, ph + 1, pd, pd)
+        user32.SetWindowRgn(h, rgn, True)
     except Exception:
         pass
 

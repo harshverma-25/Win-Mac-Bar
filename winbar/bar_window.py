@@ -327,15 +327,16 @@ class WinBarWindow(QWidget):
         self.setGeometry(x, y, w, height)
 
         hwnd = int(self.winId())
+        dpr = self._dpr()
         if style == "islands":
             # Islands draw their own crisp frosted pills; don't blur the empty middle gap.
             apply_acrylic_blur(hwnd, self.tokens.bar_bg_rgb, 0.0, 0)
-            set_window_rounded_region(hwnd, w, height, 0)
+            set_window_rounded_region(hwnd, w, height, 0, dpr)
         elif style == "floating":
-            set_window_rounded_region(hwnd, w, height, radius)
+            set_window_rounded_region(hwnd, w, height, radius, dpr)
             apply_acrylic_blur(hwnd, self.tokens.bar_bg_rgb, opacity, blur)
         else:
-            set_window_rounded_region(hwnd, w, height, 0)
+            set_window_rounded_region(hwnd, w, height, 0, dpr)
             apply_acrylic_blur(hwnd, self.tokens.bar_bg_rgb, opacity, blur)
 
         if self._appbar is not None:
@@ -345,6 +346,17 @@ class WinBarWindow(QWidget):
                 self._appbar.unregister()
 
         self.update()
+
+    def resizeEvent(self, event) -> None:  # type: ignore[override]
+        super().resizeEvent(event)
+        if self.isVisible() and str(self.config.get("bar_style", "floating")) == "floating":
+            set_window_rounded_region(
+                int(self.winId()),
+                self.width(),
+                self.height(),
+                int(self.config.get("corner_radius", 10)),
+                self._dpr(),
+            )
 
     def _paint_glass_rect(self, p: QPainter, rect: QRectF, radius: float, is_island: bool = False) -> None:
         r, g, b = self.tokens.bar_bg_rgb
