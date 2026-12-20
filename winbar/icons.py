@@ -273,3 +273,55 @@ def render_language_badge(code: str, fg_color: str, dpr: float = 2.0) -> QPixmap
     pixmap.setDevicePixelRatio(dpr)
     return pixmap
 
+
+@lru_cache(maxsize=32)
+def render_avatar_pixmap(
+    image_path: str | None,
+    fallback_color: str,
+    size: int = 18,
+    dpr: float = 2.0,
+) -> QPixmap:
+    """Render Windows account picture as a razor-sharp circular avatar with hairline border."""
+    if not image_path:
+        return render_svg_pixmap("user", fallback_color, size, dpr)
+
+    src = QPixmap(image_path)
+    if src.isNull():
+        return render_svg_pixmap("user", fallback_color, size, dpr)
+
+    px = max(1, int(round(size * dpr)))
+    # Center-crop to square before scaling
+    sw, sh = src.width(), src.height()
+    side = min(sw, sh)
+    cx, cy = (sw - side) // 2, (sh - side) // 2
+    cropped = src.copy(cx, cy, side, side).scaled(
+        px,
+        px,
+        Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+        Qt.TransformationMode.SmoothTransformation,
+    )
+
+    out = QPixmap(px, px)
+    out.fill(Qt.GlobalColor.transparent)
+
+    p = QPainter(out)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+    clip = QPainterPath()
+    margin = max(1.0, dpr * 0.5)
+    clip.addEllipse(QRectF(margin, margin, px - margin * 2, px - margin * 2))
+    p.setClipPath(clip)
+    p.drawPixmap(0, 0, cropped)
+
+    p.setClipping(False)
+    ring = QColor(fallback_color)
+    ring.setAlphaF(0.28)
+    p.setPen(QPen(ring, max(1.0, dpr * 0.8)))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawEllipse(QRectF(margin, margin, px - margin * 2, px - margin * 2))
+
+    p.end()
+    out.setDevicePixelRatio(dpr)
+    return out
+

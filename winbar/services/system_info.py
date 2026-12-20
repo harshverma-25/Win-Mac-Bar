@@ -349,8 +349,68 @@ def send_media_key(vk: int) -> None:
 # ---------------------------------------------------------------------------
 # User & Power
 # ---------------------------------------------------------------------------
+_CACHED_AVATAR_PATH: str | None = None
+_AVATAR_CHECKED = False
+
+
 def get_username() -> str:
     return os.environ.get("USERNAME", "User")
+
+
+def _get_current_user_sid() -> str | None:
+    try:
+        out = subprocess.check_output(
+            ["whoami", "/user", "/fo", "csv", "/nh"],
+            creationflags=CREATE_NO_WINDOW,
+            timeout=2.0,
+            text=True,
+        ).strip()
+        parts = out.split(",")
+        if len(parts) >= 2:
+            return parts[1].strip().strip('"')
+    except Exception:
+        pass
+    return None
+
+
+def get_user_avatar_path() -> str | None:
+    """Return path to the user's Windows account picture (cached)."""
+    global _CACHED_AVATAR_PATH, _AVATAR_CHECKED
+    if _AVATAR_CHECKED:
+        return _CACHED_AVATAR_PATH
+    _AVATAR_CHECKED = True
+
+    import winreg
+    from pathlib import Path
+
+    sid = _get_current_user_sid()
+    if sid:
+        try:
+            key_path = rf"SOFTWARE\Microsoft\Windows\CurrentVersion\AccountPicture\Users\{sid}"
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key_path, 0, winreg.KEY_READ) as key:
+                for value_name in ("Image192", "Image240", "Image96", "Image448", "Image208", "Image64", "Image48", "Image40"):
+                    try:
+                        img_path, _ = winreg.QueryValueEx(key, value_name)
+                        if isinstance(img_path, str) and Path(img_path).is_file():
+                            _CACHED_AVATAR_PATH = img_path
+                            return _CACHED_AVATAR_PATH
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+
+        pub_dir = Path(os.environ.get("PUBLIC", r"C:\Users\Public")) / "AccountPictures" / sid
+        if pub_dir.is_dir():
+            imgs = sorted(
+                (p for p in pub_dir.iterdir() if p.suffix.lower() in (".jpg", ".jpeg", ".png")),
+                key=lambda p: p.stat().st_size,
+                reverse=True,
+            )
+            if imgs:
+                _CACHED_AVATAR_PATH = str(imgs[0])
+                return _CACHED_AVATAR_PATH
+
+    return None
 
 
 def open_windows_settings(uri: str) -> None:

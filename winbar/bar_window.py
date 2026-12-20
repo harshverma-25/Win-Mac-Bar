@@ -25,6 +25,7 @@ from winbar.appbar import (
 )
 from winbar.config import ConfigManager, WIDGET_CATALOG
 from winbar.icons import (
+    render_avatar_pixmap,
     render_battery_pixmap,
     render_language_badge,
     render_svg_pixmap,
@@ -49,6 +50,7 @@ from winbar.services.system_info import (
     get_brightness,
     get_input_language,
     get_network_status,
+    get_user_avatar_path,
     open_windows_settings,
 )
 from winbar.settings_window import SettingsWindow
@@ -415,13 +417,20 @@ class WinBarWindow(QWidget):
                     item.set_pixmap(render_svg_pixmap(icon_name, fg, 16, dpr))
                     item.set_text("")
 
-            elif wid in ("bluetooth", "media", "search", "control_center", "user", "overflow"):
+            elif wid == "user":
+                avatar_path = get_user_avatar_path()
+                key = ("user", avatar_path, fg, dpr)
+                if self._render_cache.get(wid) != key:
+                    self._render_cache[wid] = key
+                    item.set_pixmap(render_avatar_pixmap(avatar_path, fg, size=18, dpr=dpr))
+                    item.set_text("")
+
+            elif wid in ("bluetooth", "media", "search", "control_center", "overflow"):
                 size_map = {
                     "bluetooth": 16,
                     "media": 17,
                     "search": 16,
                     "control_center": 17,
-                    "user": 17,
                     "overflow": 17,
                 }
                 icon_map = {
@@ -429,7 +438,6 @@ class WinBarWindow(QWidget):
                     "media": "media_play",
                     "search": "search",
                     "control_center": "control_center",
-                    "user": "user",
                     "overflow": "overflow",
                 }
                 key = (wid, fg, dpr)

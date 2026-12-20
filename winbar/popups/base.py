@@ -1,16 +1,25 @@
-"""Base frosted macOS-style rounded glass popup with smooth hardware opacity+slide."""
+"""Base frosted macOS-style rounded glass popup with instant single-click outside auto-hide."""
 
 from __future__ import annotations
 
-from PyQt6.QtCore import QEasingCurve, QPoint, QPropertyAnimation, QRect, QRectF, Qt, pyqtSignal
-from PyQt6.QtGui import QColor, QGuiApplication, QPainter, QPainterPath, QPen
+import ctypes
+
+from PyQt6.QtCore import QEasingCurve, QEvent, QPoint, QPropertyAnimation, QRect, QRectF, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QColor, QCursor, QGuiApplication, QPainter, QPainterPath, QPen
 from PyQt6.QtWidgets import QVBoxLayout, QWidget
 
 from winbar.theme import MacThemeTokens
 
+_user32 = ctypes.windll.user32
+_user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+_user32.GetAsyncKeyState.restype = ctypes.c_short
+
+VK_LBUTTON = 0x01
+VK_RBUTTON = 0x02
+
 
 class MacPopup(QWidget):
-    """Frameless rounded glass card using hardware-composited opacity animation."""
+    """Frameless rounded glass card with hardware opacity animation & instant outside-click dismiss."""
 
     closed = pyqtSignal()
 
@@ -20,9 +29,14 @@ class MacPopup(QWidget):
         self._radius = 14
         self._anim_opacity: QPropertyAnimation | None = None
         self._anim_pos: QPropertyAnimation | None = None
+        self._closing = False
+        self._anchor_rect = QRect()
+        self._prev_btn_down = False
 
+        # Use Tool + WindowStaysOnTopHint (NOT Qt.Popup) so single-click dismissal works reliably
+        # even when the main bar has WS_EX_NOACTIVATE.
         self.setWindowFlags(
-            Qt.WindowType.Popup
+            Qt.WindowType.Tool
             | Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.NoDropShadowWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
@@ -34,6 +48,11 @@ class MacPopup(QWidget):
         self._root_layout = QVBoxLayout(self)
         self._root_layout.setContentsMargins(14, 14, 14, 14)
         self._root_layout.setSpacing(10)
+
+        # Lightweight 30ms watcher active ONLY while the popup is visible.
+        self._outside_timer = QTimer(self)
+        self._outside_timer.setInterval(30)
+        self._outside_timer.timeout.connect(self._check_outside_click)
 
     @property
     def body(self) -> QVBoxLayout:
@@ -71,10 +90,26 @@ class MacPopup(QWidget):
         self._anim_opacity = None
         self._anim_pos = None
 
+    def _check_outside_click(self) -> None:
+        if self._closing or not self.isVisible():
+            self._outside_timer.stop()
+            return
+        down = bool((_user32.GetAsyncKeyState(VK_LBUTTON) & 0x8000) or (_user32.GetAsyncKeyState(VK_RBUTTON) & 0x8000))
+        # Detect fresh press edge outside BOTH popup and anchor bar button
+        if down and not self._prev_btn_down:
+            pos = QCursor.pos()
+            if not self.frameGeometry().contains(pos) and not self._anchor_rect.contains(pos):
+                self._prev_btn_down = down
+                self.close()
+                return
+        self._prev_btn_down = down
+
     def show_below(self, anchor: QWidget, center: bool = False) -> None:
-        """Position cleanly beneath `anchor`, clamped to screen bounds, with silky reveal."""
+        """Position cleanly beneath `anchor`, activate, and enable instant outside-click dismiss."""
         self.adjustSize()
         anchor_global = anchor.mapToGlobal(QPoint(0, 0))
+        self._anchor_rect = QRect(anchor_global, anchor.size())
+
         screen = QGuiApplication.screenAt(anchor_global) or QGuiApplication.primaryScreen()
         geo: QRect = screen.geometry() if screen else QRect(0, 0, 1920, 1080)
 
@@ -90,9 +125,18 @@ class MacPopup(QWidget):
         start_pos = QPoint(target_x, target_y - 6)
 
         self._stop_anims()
+        self._closing = False
         self.move(start_pos)
         self.setWindowOpacity(0.0)
         self.show()
+        self.raise_()
+        self.activateWindow()
+
+        # Ignore the mouse button press that opened this popup
+        self._prev_btn_down = bool(
+            (_user32.GetAsyncKeyState(VK_LBUTTON) & 0x8000) or (_user32.GetAsyncKeyState(VK_RBUTTON) & 0x8000)
+        )
+        self._outside_timer.start()
 
         self._anim_opacity = QPropertyAnimation(self, b"windowOpacity", self)
         self._anim_opacity.setDuration(130)
@@ -109,12 +153,31 @@ class MacPopup(QWidget):
         self._anim_opacity.start()
         self._anim_pos.start()
 
+    def keyPressEvent(self, event) -> None:  # type: ignore[override]
+        if event.key() == Qt.Key.Key_Escape:
+            self.close()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def changeEvent(self, event) -> None:  # type: ignore[override]
+        if event.type() == QEvent.Type.ActivationChange and not self.isActiveWindow() and self.isVisible() and not self._closing:
+            # Close smoothly when user switches to another window (Alt+Tab, taskbar, etc.)
+            self.close()
+        super().changeEvent(event)
+
     def hideEvent(self, event) -> None:  # type: ignore[override]
+        self._outside_timer.stop()
         self._stop_anims()
-        self.closed.emit()
+        if not self._closing:
+            self._closing = True
+            self.closed.emit()
         super().hideEvent(event)
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
+        self._outside_timer.stop()
         self._stop_anims()
-        self.closed.emit()
+        if not self._closing:
+            self._closing = True
+            self.closed.emit()
         super().closeEvent(event)

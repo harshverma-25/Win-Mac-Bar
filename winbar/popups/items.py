@@ -24,7 +24,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from winbar.icons import render_svg_icon
+from winbar.icons import render_avatar_pixmap, render_svg_icon
 from winbar.popups.base import MacPopup
 from winbar.services.system_info import (
     BatteryStatus,
@@ -35,6 +35,7 @@ from winbar.services.system_info import (
     VolumeController,
     connect_wifi,
     format_seconds,
+    get_user_avatar_path,
     get_username,
     list_wifi_networks,
     lock_workstation,
@@ -461,8 +462,21 @@ class MediaPopup(MacPopup):
 # ---------------------------------------------------------------------------
 class UserPopup(MacPopup):
     def __init__(self, tokens: MacThemeTokens, on_open_settings: Callable[[], None], parent: QWidget | None = None) -> None:
-        super().__init__(tokens, width=220, parent=parent)
-        self.body.addWidget(_label(get_username(), tokens.fg, 13, bold=True))
+        super().__init__(tokens, width=230, parent=parent)
+        hdr = QHBoxLayout()
+        hdr.setSpacing(10)
+        avatar = QLabel()
+        avatar.setPixmap(render_avatar_pixmap(get_user_avatar_path(), tokens.fg, size=36, dpr=2.0))
+        avatar.setFixedSize(36, 36)
+        avatar.setStyleSheet("background: transparent;")
+        hdr.addWidget(avatar)
+
+        name_col = QVBoxLayout()
+        name_col.setSpacing(1)
+        name_col.addWidget(_label(get_username(), tokens.fg, 13, bold=True))
+        name_col.addWidget(_label("Windows Account", tokens.fg_muted, 11))
+        hdr.addLayout(name_col, 1)
+        self.body.addLayout(hdr)
 
         items = [
             ("WinBar Settings…", "settings", on_open_settings),
