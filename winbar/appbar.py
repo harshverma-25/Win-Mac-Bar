@@ -17,8 +17,18 @@ ABE_TOP = 1
 
 # DWM & Acrylic constants
 WCA_ACCENT_POLICY = 19
+ACCENT_DISABLED = 0
 ACCENT_ENABLE_BLURBEHIND = 3
 ACCENT_ENABLE_ACRYLICBLURBEHIND = 4
+
+DWMWA_WINDOW_CORNER_PREFERENCE = 33
+DWMWA_SYSTEMBACKDROP_TYPE = 38
+DWMWCP_DEFAULT = 0
+DWMWCP_DONOTROUND = 1
+DWMWCP_ROUND = 2
+DWMWCP_ROUNDSMALL = 3
+DWMSBT_NONE = 1
+DWMSBT_TRANSIENTWINDOW = 3  # Acrylic
 
 GWL_EXSTYLE = -20
 WS_EX_TOOLWINDOW = 0x00000080
@@ -74,6 +84,16 @@ class MONITORINFO(ctypes.Structure):
 
 shell32 = ctypes.windll.shell32
 user32 = ctypes.windll.user32
+gdi32 = ctypes.windll.gdi32
+dwmapi = ctypes.windll.dwmapi
+
+dwmapi.DwmSetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
+
+gdi32.CreateRoundRectRgn.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+gdi32.CreateRoundRectRgn.restype = wintypes.HANDLE
+user32.SetWindowRgn.argtypes = [wintypes.HWND, wintypes.HANDLE, wintypes.BOOL]
+user32.SetWindowRgn.restype = ctypes.c_int
 
 # Explicit 64-bit safe function signatures
 shell32.SHAppBarMessage.argtypes = [wintypes.DWORD, ctypes.POINTER(APPBARDATA)]
@@ -120,16 +140,63 @@ def make_tool_window(hwnd: int) -> None:
         pass
 
 
-def apply_acrylic_blur(hwnd: int, rgb: tuple[int, int, int], alpha: float) -> None:
-    """Apply native Windows Acrylic / Blur-behind glass effect safely."""
-    if _set_wca is None or not hwnd:
+def set_window_rounded_region(hwnd: int, width: int, height: int, radius: int) -> None:
+    """Clip window (and its Acrylic blur!) to crisp rounded corners, or clear when radius <= 0."""
+    if not hwnd:
         return
+    try:
+        h = wintypes.HWND(hwnd)
+        if radius <= 0:
+            user32.SetWindowRgn(h, None, True)
+            pref = ctypes.c_int(DWMWCP_DONOTROUND)
+            dwmapi.DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE, ctypes.byref(pref), ctypes.sizeof(pref))
+        else:
+            d = int(radius * 2)
+            rgn = gdi32.CreateRoundRectRgn(0, 0, width + 1, height + 1, d, d)
+            user32.SetWindowRgn(h, rgn, True)
+    except Exception:
+        pass
+
+
+def apply_acrylic_blur(hwnd: int, rgb: tuple[int, int, int], alpha: float, blur_strength: int = 75) -> None:
+    """Apply real Windows 11 Acrylic / Blur-behind frosted glass effect.
+
+    Uses a light tint alpha so wallpaper colors & text blur through cleanly instead of
+    turning into a flat dark strip.
+    """
+    if not hwnd:
+        return
+    h = wintypes.HWND(hwnd)
+
+    # Clear legacy WCA when user disables blur completely
+    if blur_strength <= 0:
+        if _set_wca is not None:
+            policy = ACCENT_POLICY(ACCENT_DISABLED, 0, 0, 0)
+            data = WINDOWCOMPOSITIONATTRIBDATA(WCA_ACCENT_POLICY, ctypes.pointer(policy), ctypes.sizeof(policy))
+            try:
+                _set_wca(h, ctypes.byref(data))
+            except Exception:
+                pass
+        return
+
+    # Hint Windows 11 DWM Acrylic backdrop (best quality where supported)
+    try:
+        backdrop = ctypes.c_int(DWMSBT_TRANSIENTWINDOW)
+        dwmapi.DwmSetWindowAttribute(h, DWMWA_SYSTEMBACKDROP_TYPE, ctypes.byref(backdrop), ctypes.sizeof(backdrop))
+    except Exception:
+        pass
+
+    if _set_wca is None:
+        return
+
     r, g, b = rgb
-    a = max(0, min(255, int(round(alpha * 255))))
-    # GradientColor format is 0xAABBGGRR
+    # Keep Acrylic tint low so real wallpaper blurs through visibly (never flat opaque)
+    eff_alpha = max(0.06, min(0.88, alpha * (blur_strength / 100.0)))
+    a = max(0, min(255, int(round(eff_alpha * 255))))
     gradient = (a << 24) | (b << 16) | (g << 8) | r
+
     policy = ACCENT_POLICY()
-    policy.AccentState = ACCENT_ENABLE_ACRYLICBLURBEHIND
+    policy.AccentState = ACCENT_ENABLE_ACRYLICBLURBEHIND if blur_strength >= 30 else ACCENT_ENABLE_BLURBEHIND
     policy.AccentFlags = 2
     policy.GradientColor = gradient
     policy.AnimationId = 0
@@ -139,7 +206,6 @@ def apply_acrylic_blur(hwnd: int, rgb: tuple[int, int, int], alpha: float) -> No
     data.Data = ctypes.pointer(policy)
     data.SizeOfData = ctypes.sizeof(policy)
     try:
-        h = wintypes.HWND(hwnd)
         if not _set_wca(h, ctypes.byref(data)):
             policy.AccentState = ACCENT_ENABLE_BLURBEHIND
             _set_wca(h, ctypes.byref(data))

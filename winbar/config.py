@@ -18,24 +18,30 @@ RUN_REG_NAME = "WinBar"
 
 # Human-readable metadata for every supported widget.
 WIDGET_CATALOG: dict[str, dict[str, str]] = {
-    "user": {"label": "User Profile", "desc": "Account icon with Lock & Power menu"},
-    "language": {"label": "Input Source", "desc": "Keyboard layout badge (A / EN) & switcher"},
-    "media": {"label": "Now Playing", "desc": "Play/pause icon & media controls popup"},
-    "dnd": {"label": "Focus / DND", "desc": "Do Not Disturb moon toggle"},
-    "bluetooth": {"label": "Bluetooth", "desc": "Bluetooth status & device list"},
-    "volume": {"label": "Sound / Volume", "desc": "Speaker icon, scroll & slider popup"},
-    "battery": {"label": "Battery", "desc": "Dynamic battery icon, optional % & info"},
-    "wifi": {"label": "Wi-Fi", "desc": "Signal strength icon & network popup"},
-    "search": {"label": "Spotlight Search", "desc": "Quick app & web launcher overlay"},
-    "overflow": {"label": "Hidden Items (•••)", "desc": "Expands widgets placed in Hidden"},
-    "control_center": {"label": "Control Center", "desc": "macOS tiles, brightness & volume sliders"},
-    "clock": {"label": "Date & Time", "desc": "Clock & interactive monthly calendar"},
+    "active_app": {"label": "Active App", "desc": "Currently focused app name in bold (left side)", "icon": "airplay"},
+    "user": {"label": "User Profile", "desc": "Windows account avatar with Lock & Power menu", "icon": "user"},
+    "language": {"label": "Input Source", "desc": "Keyboard layout badge (A / EN) & switcher", "icon": "airplay"},
+    "media": {"label": "Now Playing", "desc": "Play/pause icon & media controls popup", "icon": "media_play"},
+    "sys_stats": {"label": "System Stats", "desc": "Compact CPU / RAM % & live network speed", "icon": "brightness"},
+    "dnd": {"label": "Focus / DND", "desc": "Do Not Disturb moon toggle", "icon": "dnd"},
+    "bluetooth": {"label": "Bluetooth", "desc": "Bluetooth status & device settings", "icon": "bluetooth"},
+    "volume": {"label": "Sound / Volume", "desc": "Speaker icon, scroll & slider popup", "icon": "volume_high"},
+    "battery": {"label": "Battery", "desc": "Dynamic battery icon, optional % & info", "icon": "battery"},
+    "wifi": {"label": "Wi-Fi", "desc": "Signal strength icon & network popup", "icon": "wifi_3"},
+    "search": {"label": "Spotlight Search", "desc": "Quick app & web launcher overlay", "icon": "search"},
+    "overflow": {"label": "Hidden Items (•••)", "desc": "Dropdown for widgets placed in Hidden", "icon": "overflow"},
+    "control_center": {"label": "Control Center", "desc": "macOS tiles, brightness & volume sliders", "icon": "control_center"},
+    "clock": {"label": "Date & Time", "desc": "Clock & interactive monthly calendar", "icon": "clock"},
 }
 
 DEFAULT_CONFIG: dict[str, Any] = {
-    "bar_height": 28,
+    "bar_style": "floating",  # "docked" | "floating" | "islands"
+    "bar_height": 30,
+    "corner_radius": 10,
+    "blur_strength": 75,  # 0..100
     "item_spacing": 2,
-    "bar_opacity": 0.72,
+    "bar_opacity": 0.48,  # lower tint so real Acrylic blur shines through cleanly
+    "adaptive_contrast": False,
     "show_battery_percent": True,
     "clock_24h": False,
     "clock_show_weekday": True,
@@ -46,7 +52,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "font_family": "SF Pro Text",
     "font_size": 13,
     "layout": {
-        "left": [],
+        "left": [
+            "active_app",
+        ],
         "right": [
             "media",
             "dnd",
@@ -60,6 +68,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "clock",
         ],
         "hidden": [
+            "sys_stats",
             "language",
             "user",
         ],
@@ -99,12 +108,19 @@ class ConfigManager(QObject):
 
         for wid in WIDGET_CATALOG:
             if wid not in seen:
-                layout["hidden"].append(wid)
+                if wid == "active_app":
+                    layout["left"].insert(0, wid)
+                else:
+                    layout["hidden"].append(wid)
 
+        if merged["bar_style"] not in ("docked", "floating", "islands"):
+            merged["bar_style"] = "floating"
         merged["layout"] = layout
-        merged["bar_height"] = max(22, min(40, int(merged["bar_height"])))
+        merged["bar_height"] = max(24, min(40, int(merged["bar_height"])))
+        merged["corner_radius"] = max(0, min(18, int(merged["corner_radius"])))
+        merged["blur_strength"] = max(0, min(100, int(merged["blur_strength"])))
         merged["item_spacing"] = max(0, min(16, int(merged["item_spacing"])))
-        merged["bar_opacity"] = max(0.25, min(1.0, float(merged["bar_opacity"])))
+        merged["bar_opacity"] = max(0.15, min(1.0, float(merged["bar_opacity"])))
         merged["font_size"] = max(11, min(16, int(merged["font_size"])))
         return merged
 
@@ -179,4 +195,3 @@ class ConfigManager(QObject):
                         pass
         except OSError:
             pass
-

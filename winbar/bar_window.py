@@ -1,4 +1,4 @@
-"""Main frameless macOS-style top menu bar window — crash-proof & butter-smooth."""
+"""Main frameless macOS-style top menu bar window — Docked, Floating, & Islands modes."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from typing import Any, Callable
 
 from PyQt6 import sip
 from PyQt6.QtCore import QRectF, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QColor, QGuiApplication, QPainter, QPen, QPixmap
+from PyQt6.QtGui import QColor, QFont, QGuiApplication, QPainter, QPainterPath, QPen, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
     QHBoxLayout,
@@ -22,6 +22,7 @@ from winbar.appbar import (
     apply_acrylic_blur,
     is_foreground_fullscreen,
     make_tool_window,
+    set_window_rounded_region,
 )
 from winbar.config import ConfigManager, WIDGET_CATALOG
 from winbar.icons import (
@@ -46,15 +47,19 @@ from winbar.services.system_info import (
     NetworkStatus,
     VolumeController,
     cycle_input_language,
+    get_active_app_name,
     get_battery_status,
     get_brightness,
     get_input_language,
     get_network_status,
+    get_system_stats_text,
     get_user_avatar_path,
     open_windows_settings,
 )
 from winbar.settings_window import SettingsWindow
 from winbar.theme import (
+    DARK_TOKENS,
+    LIGHT_TOKENS,
     MacThemeTokens,
     ThemeWatcher,
     make_bar_font,
@@ -93,7 +98,6 @@ class BarItem(QWidget):
 
         self._layout.addWidget(self.icon_label)
         self._layout.addWidget(self.text_label)
-        # Match macOS exact layout: "80% [battery]"
         if widget_id == "battery":
             self._layout.setDirection(QHBoxLayout.Direction.RightToLeft)
 
@@ -158,18 +162,18 @@ class BarItem(QWidget):
             p = QPainter(self)
             p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             if self._tokens.is_dark:
-                fill = QColor(255, 255, 255, 58 if self._active else 34)
+                fill = QColor(255, 255, 255, 58 if self._active else 32)
             else:
                 fill = QColor(0, 0, 0, 38 if self._active else 20)
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(fill)
-            p.drawRoundedRect(QRectF(self.rect()).adjusted(1, 2, -1, -2), 5.0, 5.0)
+            p.drawRoundedRect(QRectF(self.rect()).adjusted(1, 3, -1, -3), 6.0, 6.0)
             p.end()
         super().paintEvent(event)
 
 
 class WinBarWindow(QWidget):
-    """Main top-edge macOS menu bar clone for Windows."""
+    """Main top-edge macOS menu bar clone supporting Docked, Floating, and Islands styles."""
 
     _async_state_ready = pyqtSignal(object, object)  # (NetworkStatus, int | None)
 
@@ -188,10 +192,12 @@ class WinBarWindow(QWidget):
         self._brightness = 75
         self._dnd_on = False
         self._lang = "A"
+        self._active_app = "Desktop"
+        self._sys_stats = ""
         self._hidden_by_fullscreen = False
         self._poll_in_flight = False
 
-        # Safe popup / window references (always checked with sip.isdeleted)
+        # Safe popup / window references
         self._active_popup: QWidget | None = None
         self._active_popup_wid: str | None = None
         self._settings_win: SettingsWindow | None = None
@@ -199,7 +205,6 @@ class WinBarWindow(QWidget):
         self._items: dict[str, BarItem] = {}
         self._render_cache: dict[str, Any] = {}
 
-        # Frameless always-on-top translucent tool window
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
@@ -210,19 +215,30 @@ class WinBarWindow(QWidget):
 
         self._font_family = resolve_ui_font_family(str(config.get("font_family", "SF Pro Text")))
         self._bar_font = make_bar_font(self._font_family, int(config.get("font_size", 13)))
+        self._bar_font_bold = make_bar_font(
+            self._font_family, int(config.get("font_size", 13)), QFont.Weight.DemiBold
+        )
+        self._stats_font = make_bar_font(
+            self._font_family, max(11, int(config.get("font_size", 13)) - 1), QFont.Weight.Medium
+        )
 
         root = QHBoxLayout(self)
         root.setContentsMargins(10, 0, 10, 0)
         root.setSpacing(0)
 
-        self.left_box = QHBoxLayout()
-        self.left_box.setContentsMargins(0, 0, 0, 0)
-        self.right_box = QHBoxLayout()
-        self.right_box.setContentsMargins(0, 0, 0, 0)
+        self.left_island = QWidget(self)
+        self.left_island.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.left_box = QHBoxLayout(self.left_island)
+        self.left_box.setContentsMargins(4, 0, 4, 0)
 
-        root.addLayout(self.left_box)
+        self.right_island = QWidget(self)
+        self.right_island.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.right_box = QHBoxLayout(self.right_island)
+        self.right_box.setContentsMargins(4, 0, 4, 0)
+
+        root.addWidget(self.left_island)
         root.addStretch(1)
-        root.addLayout(self.right_box)
+        root.addWidget(self.right_island)
 
         self.theme_watcher.theme_changed.connect(self._on_theme_changed)
         self.config.changed.connect(self._on_config_changed)
@@ -238,6 +254,11 @@ class WinBarWindow(QWidget):
         self._clock_timer.timeout.connect(self._update_clock)
         self._clock_timer.start()
 
+        self._app_timer = QTimer(self)
+        self._app_timer.setInterval(450)
+        self._app_timer.timeout.connect(self._update_active_app)
+        self._app_timer.start()
+
         self._fast_timer = QTimer(self)
         self._fast_timer.setInterval(2000)
         self._fast_timer.timeout.connect(self._poll_fast)
@@ -252,6 +273,11 @@ class WinBarWindow(QWidget):
         self._fs_timer.setInterval(800)
         self._fs_timer.timeout.connect(self._check_fullscreen)
         self._fs_timer.start()
+
+        self._contrast_timer = QTimer(self)
+        self._contrast_timer.setInterval(2500)
+        self._contrast_timer.timeout.connect(self._check_adaptive_contrast)
+        self._contrast_timer.start()
 
     def _dpr(self) -> float:
         screen = QGuiApplication.primaryScreen()
@@ -286,30 +312,88 @@ class WinBarWindow(QWidget):
         if not screen:
             return
         geo = screen.geometry()
-        height = int(self.config.get("bar_height", 28))
-        self.setGeometry(geo.x(), geo.y(), geo.width(), height)
+        height = int(self.config.get("bar_height", 30))
+        style = str(self.config.get("bar_style", "floating"))
+        radius = int(self.config.get("corner_radius", 10))
+        blur = int(self.config.get("blur_strength", 75))
+        opacity = float(self.config.get("bar_opacity", 0.48))
+
+        top_margin = 5 if style in ("floating", "islands") else 0
+        side_margin = 10 if style in ("floating", "islands") else 0
+        w = max(200, geo.width() - side_margin * 2)
+        x = geo.x() + side_margin
+        y = geo.y() + top_margin
+
+        self.setGeometry(x, y, w, height)
 
         hwnd = int(self.winId())
-        opacity = float(self.config.get("bar_opacity", 0.72))
-        apply_acrylic_blur(hwnd, self.tokens.bar_bg_rgb, opacity)
+        if style == "islands":
+            # Islands draw their own crisp frosted pills; don't blur the empty middle gap.
+            apply_acrylic_blur(hwnd, self.tokens.bar_bg_rgb, 0.0, 0)
+            set_window_rounded_region(hwnd, w, height, 0)
+        elif style == "floating":
+            set_window_rounded_region(hwnd, w, height, radius)
+            apply_acrylic_blur(hwnd, self.tokens.bar_bg_rgb, opacity, blur)
+        else:
+            set_window_rounded_region(hwnd, w, height, 0)
+            apply_acrylic_blur(hwnd, self.tokens.bar_bg_rgb, opacity, blur)
 
         if self._appbar is not None:
             if bool(self.config.get("reserve_screen_space", True)) and not self._hidden_by_fullscreen:
-                self._appbar.register(geo.x(), geo.y(), geo.width(), height)
+                self._appbar.register(geo.x(), geo.y(), geo.width(), height + top_margin * 2)
             else:
                 self._appbar.unregister()
 
+        self.update()
+
+    def _paint_glass_rect(self, p: QPainter, rect: QRectF, radius: float, is_island: bool = False) -> None:
+        r, g, b = self.tokens.bar_bg_rgb
+        base_opacity = float(self.config.get("bar_opacity", 0.48))
+        # When Acrylic blur is active on Docked/Floating, paint a lighter glass tint so real
+        # wallpaper blur shines through instead of turning into a flat dark charcoal bar.
+        blur_active = int(self.config.get("blur_strength", 75)) > 0 and not is_island
+        alpha = base_opacity * 0.45 if blur_active else max(0.58, base_opacity)
+
+        bg = QColor(r, g, b)
+        bg.setAlphaF(max(0.08, min(0.95, alpha)))
+
+        path = QPainterPath()
+        if radius > 0:
+            path.addRoundedRect(rect, radius, radius)
+        else:
+            path.addRect(rect)
+        p.fillPath(path, bg)
+
+        # Delicate 1px inner hairline border (~8-12% white in dark mode, subtle black in light)
+        if self.tokens.is_dark:
+            hairline = QColor(255, 255, 255, 26)
+        else:
+            hairline = QColor(0, 0, 0, 22)
+
+        p.setPen(QPen(hairline, 1.0))
+        if radius > 0:
+            p.drawPath(path)
+        else:
+            p.drawLine(int(rect.left()), int(rect.bottom()), int(rect.right()), int(rect.bottom()))
+
     def paintEvent(self, event) -> None:  # type: ignore[override]
         p = QPainter(self)
-        r, g, b = self.tokens.bar_bg_rgb
-        alpha = float(self.config.get("bar_opacity", 0.72))
-        bg = QColor(r, g, b)
-        bg.setAlphaF(alpha)
-        p.fillRect(self.rect(), bg)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        style = str(self.config.get("bar_style", "floating"))
+        radius = float(self.config.get("corner_radius", 10))
 
-        border = QColor(255, 255, 255, 28) if self.tokens.is_dark else QColor(0, 0, 0, 26)
-        p.setPen(QPen(border, 1))
-        p.drawLine(0, self.height() - 1, self.width(), self.height() - 1)
+        if style == "islands":
+            for island in (self.left_island, self.right_island):
+                if island.isVisible() and island.width() > 10:
+                    rect = QRectF(island.geometry()).adjusted(0.5, 0.5, -0.5, -0.5)
+                    self._paint_glass_rect(p, rect, min(radius, rect.height() / 2.0), is_island=True)
+        elif style == "floating":
+            rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+            self._paint_glass_rect(p, rect, min(radius, rect.height() / 2.0))
+        else:
+            rect = QRectF(self.rect()).adjusted(0, 0, 0, -0.5)
+            self._paint_glass_rect(p, rect, 0.0)
+
         p.end()
 
     def _clear_box(self, box: QHBoxLayout) -> None:
@@ -331,17 +415,25 @@ class WinBarWindow(QWidget):
         self.left_box.setSpacing(spacing)
         self.right_box.setSpacing(spacing)
 
-        height = int(self.config.get("bar_height", 28))
-        self._bar_font = make_bar_font(self._font_family, int(self.config.get("font_size", 13)))
+        height = int(self.config.get("bar_height", 30))
+        fsz = int(self.config.get("font_size", 13))
+        self._bar_font = make_bar_font(self._font_family, fsz)
+        self._bar_font_bold = make_bar_font(self._font_family, fsz, QFont.Weight.DemiBold)
+        self._stats_font = make_bar_font(self._font_family, max(11, fsz - 1), QFont.Weight.Medium)
         layout_cfg = self.config.get("layout", {})
 
         for zone, box in (("left", self.left_box), ("right", self.right_box)):
             for wid in layout_cfg.get(zone, []):
                 if wid not in WIDGET_CATALOG:
                     continue
-                item = BarItem(wid, self)
+                item = BarItem(wid, self.left_island if zone == "left" else self.right_island)
                 item.setFixedHeight(height)
-                item.text_label.setFont(self._bar_font)
+                if wid == "active_app":
+                    item.text_label.setFont(self._bar_font_bold)
+                elif wid == "sys_stats":
+                    item.text_label.setFont(self._stats_font)
+                else:
+                    item.text_label.setFont(self._bar_font)
                 item.set_tokens(self.tokens)
                 item.clicked.connect(self._on_item_clicked)
                 if wid == "volume":
@@ -349,6 +441,8 @@ class WinBarWindow(QWidget):
                 box.addWidget(item)
                 self._items[wid] = item
 
+        self.left_island.setVisible(self.left_box.count() > 0)
+        self.right_island.setVisible(self.right_box.count() > 0)
         self._refresh_all_visuals()
 
     def _refresh_all_visuals(self) -> None:
@@ -360,7 +454,15 @@ class WinBarWindow(QWidget):
                 continue
             item.set_tokens(self.tokens)
 
-            if wid == "battery":
+            if wid == "active_app":
+                item.hide_icon()
+                item.set_text(self._active_app)
+
+            elif wid == "sys_stats":
+                item.hide_icon()
+                item.set_text(self._sys_stats or "CPU --%  RAM --%")
+
+            elif wid == "battery":
                 show_pct = bool(self.config.get("show_battery_percent", True))
                 key = (self._battery.has_battery, self._battery.percent, self._battery.charging, show_pct, fg, dpr)
                 if self._render_cache.get(wid) != key:
@@ -476,10 +578,23 @@ class WinBarWindow(QWidget):
         date_part = " ".join(parts)
         item.set_text(f"{date_part}  {t_str}" if date_part else t_str)
 
+    def _update_active_app(self) -> None:
+        if "active_app" not in self._items:
+            return
+        name = get_active_app_name()
+        if name != self._active_app:
+            self._active_app = name
+            item = self._items.get("active_app")
+            if item is not None and not sip.isdeleted(item):
+                item.set_text(name)
+                self.update()
+
     def _poll_fast(self) -> None:
         self._battery = get_battery_status()
         self._volume, self._muted = self.volume_ctrl.get_state()
         self._lang = get_input_language()
+        if "sys_stats" in self._items:
+            self._sys_stats = get_system_stats_text()
         self._refresh_all_visuals()
 
     def _poll_slow_async(self) -> None:
@@ -503,6 +618,35 @@ class WinBarWindow(QWidget):
         if br is not None:
             self._brightness = br
         self._refresh_all_visuals()
+
+    def _check_adaptive_contrast(self) -> None:
+        if not bool(self.config.get("adaptive_contrast", False)) or self._hidden_by_fullscreen:
+            return
+        try:
+            screen = QGuiApplication.primaryScreen()
+            if not screen:
+                return
+            sample_y = self.geometry().bottom() + 4
+            pm = screen.grabWindow(0, 0, sample_y, min(640, screen.geometry().width()), 4)
+            img = pm.toImage()
+            if img.isNull():
+                return
+            w, h = img.width(), img.height()
+            step = max(1, w // 24)
+            total = 0.0
+            count = 0
+            for x in range(0, w, step):
+                c = img.pixelColor(x, h // 2)
+                lum = 0.2126 * c.red() + 0.7152 * c.green() + 0.0722 * c.blue()
+                total += lum
+                count += 1
+            avg_lum = total / max(1, count)
+            want_dark = avg_lum < 138.0
+            target = DARK_TOKENS if want_dark else LIGHT_TOKENS
+            if target is not self.tokens:
+                self._on_theme_changed(target)
+        except Exception:
+            pass
 
     def _check_fullscreen(self) -> None:
         if not bool(self.config.get("auto_hide_fullscreen", True)):
@@ -560,7 +704,6 @@ class WinBarWindow(QWidget):
         if sip.isdeleted(item):
             return
         wid = item.widget_id
-        # Clicking the same icon while its popup is open cleanly toggles it closed.
         if self._popup_is_alive() and self._active_popup_wid == wid:
             self._close_active_popup()
             return
@@ -583,6 +726,9 @@ class WinBarWindow(QWidget):
             return
         if wid == "bluetooth":
             open_windows_settings("ms-settings:bluetooth")
+            return
+        if wid == "active_app":
+            self.open_settings()
             return
 
         popup: QWidget | None = None

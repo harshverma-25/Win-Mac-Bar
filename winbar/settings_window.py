@@ -1,11 +1,14 @@
-"""macOS-style GUI Preferences window with live drag-and-drop Left/Right/Hidden ranking."""
+"""macOS-style GUI Preferences window with live drag-and-drop, modern controls, and custom icon."""
 
 from __future__ import annotations
 
-from PyQt6.QtCore import Qt, pyqtSignal
-from PyQt6.QtGui import QFont
+from pathlib import Path
+
+from PyQt6.QtCore import QSize, Qt, pyqtSignal
+from PyQt6.QtGui import QFont, QIcon
 from PyQt6.QtWidgets import (
     QAbstractItemView,
+    QButtonGroup,
     QCheckBox,
     QFormLayout,
     QHBoxLayout,
@@ -13,14 +16,31 @@ from PyQt6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QPushButton,
+    QScrollArea,
     QSlider,
     QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
-from winbar.config import ConfigManager, WIDGET_CATALOG
+from winbar.config import CONFIG_DIR, ConfigManager, WIDGET_CATALOG
+from winbar.icons import render_battery_pixmap, render_svg_icon, render_svg_pixmap
 from winbar.theme import MacThemeTokens
+
+_CHECK_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
+  <path d="M3.5 8.2L6.6 11.3L12.5 4.8" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>"""
+
+
+def _ensure_check_icon_path() -> str:
+    try:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        path = CONFIG_DIR / "check_white.svg"
+        if not path.exists():
+            path.write_text(_CHECK_SVG, encoding="utf-8")
+        return path.as_posix()
+    except Exception:
+        return ""
 
 
 class _ZoneList(QListWidget):
@@ -37,9 +57,11 @@ class _ZoneList(QListWidget):
         self.setDragDropMode(QAbstractItemView.DragDropMode.DragDrop)
         self.setDefaultDropAction(Qt.DropAction.MoveAction)
         self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.setMinimumWidth(190)
-        self.setMinimumHeight(290)
-        self.setSpacing(3)
+        self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.setIconSize(QSize(15, 15))
+        self.setMinimumWidth(205)
+        self.setMinimumHeight(330)
+        self.setSpacing(2)
 
     def dropEvent(self, event) -> None:  # type: ignore[override]
         super().dropEvent(event)
@@ -57,22 +79,31 @@ class SettingsWindow(QWidget):
         self.config = config
         self.tokens = tokens
         self.setWindowTitle("WinBar Settings")
-        self.resize(700, 540)
+        self.setWindowIcon(render_svg_icon("control_center", "#FFFFFF" if tokens.is_dark else "#1D1D1F", 24))
+        self.resize(740, 610)
         self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(18, 16, 18, 16)
+        root.setContentsMargins(20, 18, 20, 18)
         root.setSpacing(12)
+
+        hdr = QHBoxLayout()
+        hdr.setSpacing(10)
+        logo = QLabel()
+        logo.setPixmap(render_svg_pixmap("control_center", tokens.fg, 22, 2.0))
+        hdr.addWidget(logo)
 
         title = QLabel("WinBar Preferences")
         tf = QFont()
-        tf.setPixelSize(18)
+        tf.setPixelSize(19)
         tf.setWeight(QFont.Weight.DemiBold)
         title.setFont(tf)
-        root.addWidget(title)
+        hdr.addWidget(title)
+        hdr.addStretch()
+        root.addLayout(hdr)
 
-        sub = QLabel("Drag icons between Left Side, Right Side, and Hidden (•••). Drag up/down to change rank. Changes apply live.")
-        sub.setStyleSheet(f"color: {tokens.fg_muted}; font-size: 12px;")
+        sub = QLabel("Drag icons between Left Side, Right Side, and Hidden (•••). Drag up/down to reorder. Changes apply live.")
+        sub.setStyleSheet(f"color: {tokens.fg_muted}; font-size: 12px; background: transparent;")
         root.addWidget(sub)
 
         self.tabs = QTabWidget()
@@ -81,11 +112,12 @@ class SettingsWindow(QWidget):
         root.addWidget(self.tabs, 1)
 
         footer = QHBoxLayout()
-        reset_btn = QPushButton("Reset to macOS Defaults")
+        reset_btn = QPushButton("Restore defaults")
         reset_btn.clicked.connect(self._on_reset)
         footer.addWidget(reset_btn)
         footer.addStretch()
         done_btn = QPushButton("Done")
+        done_btn.setObjectName("primaryBtn")
         done_btn.setDefault(True)
         done_btn.clicked.connect(self.close)
         footer.addWidget(done_btn)
@@ -93,10 +125,20 @@ class SettingsWindow(QWidget):
 
         self._apply_style(tokens)
 
+    def _widget_icon(self, wid: str) -> QIcon:
+        fg = self.tokens.fg
+        if wid == "battery":
+            return QIcon(render_battery_pixmap(80, fg, charging=False, dpr=2.0))
+        if wid == "clock":
+            return render_svg_icon("dnd_outline", fg, 15, 2.0)
+        meta = WIDGET_CATALOG.get(wid, {})
+        icon_name = meta.get("icon", "overflow")
+        return render_svg_icon(icon_name, fg, 15, 2.0)
+
     def _build_layout_tab(self) -> QWidget:
         page = QWidget()
         row = QHBoxLayout(page)
-        row.setContentsMargins(10, 12, 10, 10)
+        row.setContentsMargins(12, 12, 12, 12)
         row.setSpacing(12)
 
         self.left_list = _ZoneList("left")
@@ -118,6 +160,7 @@ class SettingsWindow(QWidget):
             f.setPixelSize(12)
             f.setWeight(QFont.Weight.DemiBold)
             lbl.setFont(f)
+            lbl.setStyleSheet("background: transparent;")
             col.addWidget(lbl)
             col.addWidget(lst, 1)
             row.addLayout(col, 1)
@@ -135,7 +178,8 @@ class SettingsWindow(QWidget):
             lst.clear()
             for wid in layout.get(zone, []):
                 meta = WIDGET_CATALOG.get(wid, {"label": wid, "desc": ""})
-                item = QListWidgetItem(f"{meta['label']}")
+                # Crisp drag handle cue + icon preview
+                item = QListWidgetItem(self._widget_icon(wid), f"⋮⋮  {meta['label']}")
                 item.setToolTip(meta.get("desc", ""))
                 item.setData(Qt.ItemDataRole.UserRole, wid)
                 lst.addItem(item)
@@ -148,55 +192,84 @@ class SettingsWindow(QWidget):
         )
 
     def _build_general_tab(self) -> QWidget:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+
         page = QWidget()
         form = QFormLayout(page)
-        form.setContentsMargins(16, 16, 16, 16)
-        form.setSpacing(14)
+        form.setContentsMargins(18, 16, 18, 16)
+        form.setSpacing(12)
 
-        # Bar Height
-        h_row = QHBoxLayout()
-        self.height_slider = QSlider(Qt.Orientation.Horizontal)
-        self.height_slider.setRange(24, 36)
-        self.height_slider.setValue(int(self.config.get("bar_height", 28)))
-        h_lbl = QLabel(f"{self.height_slider.value()} px")
-        h_lbl.setFixedWidth(48)
-        self.height_slider.valueChanged.connect(lambda v: (h_lbl.setText(f"{v} px"), self.config.update(bar_height=v)))
-        h_row.addWidget(self.height_slider, 1)
-        h_row.addWidget(h_lbl)
-        form.addRow("Bar Height", h_row)
+        # Bar Style segmented toggle (Docked / Floating / Islands)
+        style_row = QHBoxLayout()
+        style_row.setSpacing(6)
+        self._style_group = QButtonGroup(self)
+        self._style_group.setExclusive(True)
+        self._style_btns: dict[str, QPushButton] = {}
+        current_style = str(self.config.get("bar_style", "floating"))
+        for key, label in (("docked", "Docked"), ("floating", "Floating"), ("islands", "Islands")):
+            btn = QPushButton(label)
+            btn.setCheckable(True)
+            btn.setChecked(key == current_style)
+            btn.setObjectName("segBtn")
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda _c, k=key: self.config.update(bar_style=k))
+            self._style_group.addButton(btn)
+            self._style_btns[key] = btn
+            style_row.addWidget(btn)
+        style_row.addStretch()
+        form.addRow("Bar Style", style_row)
 
-        # Icon Spacing
-        s_row = QHBoxLayout()
-        self.space_slider = QSlider(Qt.Orientation.Horizontal)
-        self.space_slider.setRange(0, 14)
-        self.space_slider.setValue(int(self.config.get("item_spacing", 2)))
-        s_lbl = QLabel(f"{self.space_slider.value()} px")
-        s_lbl.setFixedWidth(48)
-        self.space_slider.valueChanged.connect(lambda v: (s_lbl.setText(f"{v} px"), self.config.update(item_spacing=v)))
-        s_row.addWidget(self.space_slider, 1)
-        s_row.addWidget(s_lbl)
-        form.addRow("Icon Spacing", s_row)
+        def _add_slider(label: str, min_v: int, max_v: int, val: int, suffix: str, on_change) -> QSlider:
+            r = QHBoxLayout()
+            sl = QSlider(Qt.Orientation.Horizontal)
+            sl.setRange(min_v, max_v)
+            sl.setValue(val)
+            vl = QLabel(f"{val}{suffix}")
+            vl.setFixedWidth(50)
+            vl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            vl.setStyleSheet("background: transparent;")
+            sl.valueChanged.connect(lambda v: (vl.setText(f"{v}{suffix}"), on_change(v)))
+            r.addWidget(sl, 1)
+            r.addWidget(vl)
+            form.addRow(label, r)
+            return sl
 
-        # Glass Opacity
-        o_row = QHBoxLayout()
-        self.opacity_slider = QSlider(Qt.Orientation.Horizontal)
-        self.opacity_slider.setRange(30, 100)
-        self.opacity_slider.setValue(int(round(float(self.config.get("bar_opacity", 0.72)) * 100)))
-        o_lbl = QLabel(f"{self.opacity_slider.value()}%")
-        o_lbl.setFixedWidth(48)
-        self.opacity_slider.valueChanged.connect(
-            lambda v: (o_lbl.setText(f"{v}%"), self.config.update(bar_opacity=v / 100.0))
+        self.height_slider = _add_slider(
+            "Bar Height", 24, 40, int(self.config.get("bar_height", 30)), " px",
+            lambda v: self.config.update(bar_height=v),
         )
-        o_row.addWidget(self.opacity_slider, 1)
-        o_row.addWidget(o_lbl)
-        form.addRow("Glass Opacity", o_row)
+        self.radius_slider = _add_slider(
+            "Corner Radius", 0, 18, int(self.config.get("corner_radius", 10)), " px",
+            lambda v: self.config.update(corner_radius=v),
+        )
+        self.blur_slider = _add_slider(
+            "Blur Strength", 0, 100, int(self.config.get("blur_strength", 75)), "%",
+            lambda v: self.config.update(blur_strength=v),
+        )
+        self.space_slider = _add_slider(
+            "Icon Spacing", 0, 14, int(self.config.get("item_spacing", 2)), " px",
+            lambda v: self.config.update(item_spacing=v),
+        )
+        self.opacity_slider = _add_slider(
+            "Glass Opacity", 15, 100, int(round(float(self.config.get("bar_opacity", 0.48)) * 100)), "%",
+            lambda v: self.config.update(bar_opacity=v / 100.0),
+        )
 
-        # Toggles
+        # Smart adaptive contrast
+        self.cb_adaptive = QCheckBox("Smart adaptive contrast (auto-flip text on light wallpapers)")
+        self.cb_adaptive.setChecked(bool(self.config.get("adaptive_contrast", False)))
+        self.cb_adaptive.toggled.connect(lambda c: self.config.update(adaptive_contrast=c))
+        form.addRow("Theme", self.cb_adaptive)
+
+        # Battery
         self.cb_bat_pct = QCheckBox("Show battery percentage next to icon")
         self.cb_bat_pct.setChecked(bool(self.config.get("show_battery_percent", True)))
         self.cb_bat_pct.toggled.connect(lambda c: self.config.update(show_battery_percent=c))
         form.addRow("Battery", self.cb_bat_pct)
 
+        # Clock (notice escaped && so ampersands always render!)
         self.cb_24h = QCheckBox("Use 24-hour clock format")
         self.cb_24h.setChecked(bool(self.config.get("clock_24h", False)))
         self.cb_24h.toggled.connect(lambda c: self.config.update(clock_24h=c))
@@ -207,7 +280,7 @@ class SettingsWindow(QWidget):
         self.cb_weekday.toggled.connect(lambda c: self.config.update(clock_show_weekday=c))
         form.addRow("", self.cb_weekday)
 
-        self.cb_date = QCheckBox("Show month & day (e.g. Oct 19)")
+        self.cb_date = QCheckBox("Show month && day (e.g. Oct 19)")
         self.cb_date.setChecked(bool(self.config.get("clock_show_date", True)))
         self.cb_date.toggled.connect(lambda c: self.config.update(clock_show_date=c))
         form.addRow("", self.cb_date)
@@ -217,12 +290,13 @@ class SettingsWindow(QWidget):
         self.cb_sec.toggled.connect(lambda c: self.config.update(clock_show_seconds=c))
         form.addRow("", self.cb_sec)
 
+        # Behavior
         self.cb_appbar = QCheckBox("Reserve top screen space (maximized windows sit below WinBar)")
         self.cb_appbar.setChecked(bool(self.config.get("reserve_screen_space", True)))
         self.cb_appbar.toggled.connect(lambda c: self.config.update(reserve_screen_space=c))
         form.addRow("Behavior", self.cb_appbar)
 
-        self.cb_autohide = QCheckBox("Auto-hide in fullscreen apps & games")
+        self.cb_autohide = QCheckBox("Auto-hide in fullscreen apps && games")
         self.cb_autohide.setChecked(bool(self.config.get("auto_hide_fullscreen", True)))
         self.cb_autohide.toggled.connect(lambda c: self.config.update(auto_hide_fullscreen=c))
         form.addRow("", self.cb_autohide)
@@ -232,14 +306,21 @@ class SettingsWindow(QWidget):
         self.cb_startup.toggled.connect(ConfigManager.set_startup_enabled)
         form.addRow("", self.cb_startup)
 
-        return page
+        scroll.setWidget(page)
+        return scroll
 
     def _on_reset(self) -> None:
         self.config.reset_defaults()
         self._populate_lists()
-        self.height_slider.setValue(int(self.config.get("bar_height", 28)))
+        style = str(self.config.get("bar_style", "floating"))
+        if style in self._style_btns:
+            self._style_btns[style].setChecked(True)
+        self.height_slider.setValue(int(self.config.get("bar_height", 30)))
+        self.radius_slider.setValue(int(self.config.get("corner_radius", 10)))
+        self.blur_slider.setValue(int(self.config.get("blur_strength", 75)))
         self.space_slider.setValue(int(self.config.get("item_spacing", 2)))
-        self.opacity_slider.setValue(int(round(float(self.config.get("bar_opacity", 0.72)) * 100)))
+        self.opacity_slider.setValue(int(round(float(self.config.get("bar_opacity", 0.48)) * 100)))
+        self.cb_adaptive.setChecked(bool(self.config.get("adaptive_contrast", False)))
         self.cb_bat_pct.setChecked(bool(self.config.get("show_battery_percent", True)))
         self.cb_24h.setChecked(bool(self.config.get("clock_24h", False)))
         self.cb_weekday.setChecked(bool(self.config.get("clock_show_weekday", True)))
@@ -249,9 +330,16 @@ class SettingsWindow(QWidget):
         self.cb_autohide.setChecked(bool(self.config.get("auto_hide_fullscreen", True)))
 
     def _apply_style(self, t: MacThemeTokens) -> None:
-        bg = "#1E1E22" if t.is_dark else "#F5F5F7"
-        card = "#2A2A30" if t.is_dark else "#FFFFFF"
-        border = "rgba(255,255,255,0.12)" if t.is_dark else "rgba(0,0,0,0.10)"
+        bg = "#1C1C20" if t.is_dark else "#F5F5F7"
+        card = "#25252B" if t.is_dark else "#FFFFFF"
+        border = "rgba(255, 255, 255, 0.10)" if t.is_dark else "rgba(0, 0, 0, 0.10)"
+        cb_border = "rgba(255, 255, 255, 0.30)" if t.is_dark else "rgba(0, 0, 0, 0.28)"
+        sb_handle = "rgba(255, 255, 255, 0.22)" if t.is_dark else "rgba(0, 0, 0, 0.22)"
+        sb_hover = "rgba(255, 255, 255, 0.36)" if t.is_dark else "rgba(0, 0, 0, 0.36)"
+        accent = t.accent_blue
+        check_path = _ensure_check_icon_path()
+        check_img = f"image: url({check_path});" if check_path else ""
+
         self.setStyleSheet(
             f"""
             QWidget {{
@@ -259,25 +347,33 @@ class SettingsWindow(QWidget):
                 color: {t.fg};
                 font-size: 13px;
             }}
+            QScrollArea {{
+                background: transparent;
+                border: none;
+            }}
             QListWidget {{
                 background-color: {card};
                 border: 1px solid {border};
                 border-radius: 10px;
-                padding: 6px;
+                padding: 5px;
                 outline: none;
             }}
             QListWidget::item {{
-                padding: 5px 10px;
+                padding: 5px 8px;
                 border-radius: 7px;
                 margin-bottom: 1px;
+                font-size: 12.5px;
+            }}
+            QListWidget::item:hover {{
+                background-color: {t.pill_hover};
             }}
             QListWidget::item:selected {{
-                background-color: {t.accent_blue};
+                background-color: {accent};
                 color: #FFFFFF;
             }}
             QTabWidget::pane {{
                 border: 1px solid {border};
-                border-radius: 10px;
+                border-radius: 12px;
                 background-color: {card};
             }}
             QTabBar::tab {{
@@ -302,9 +398,83 @@ class SettingsWindow(QWidget):
             QPushButton:hover {{
                 background-color: {t.tile_bg_hover};
             }}
+            QPushButton#primaryBtn {{
+                background-color: {accent};
+                color: #FFFFFF;
+                border: none;
+                font-weight: 600;
+            }}
+            QPushButton#segBtn {{
+                padding: 5px 14px;
+                border-radius: 7px;
+                background-color: {t.tile_bg};
+                border: 1px solid {border};
+            }}
+            QPushButton#segBtn:checked {{
+                background-color: {accent};
+                color: #FFFFFF;
+                border: 1px solid {accent};
+                font-weight: 600;
+            }}
+            /* Consistent modern rounded checkboxes */
             QCheckBox {{
-                spacing: 8px;
+                spacing: 9px;
                 background: transparent;
+            }}
+            QCheckBox::indicator {{
+                width: 17px;
+                height: 17px;
+                border-radius: 5px;
+                border: 1.5px solid {cb_border};
+                background-color: transparent;
+            }}
+            QCheckBox::indicator:hover {{
+                border-color: {accent};
+            }}
+            QCheckBox::indicator:checked {{
+                background-color: {accent};
+                border: 1.5px solid {accent};
+                {check_img}
+            }}
+            /* Sleek matching sliders */
+            QSlider::groove:horizontal {{
+                height: 6px;
+                border-radius: 3px;
+                background: {t.slider_track};
+            }}
+            QSlider::sub-page:horizontal {{
+                height: 6px;
+                border-radius: 3px;
+                background: {accent};
+            }}
+            QSlider::handle:horizontal {{
+                width: 16px;
+                height: 16px;
+                margin: -5px 0;
+                border-radius: 8px;
+                background: #FFFFFF;
+                border: 1px solid rgba(0, 0, 0, 0.18);
+            }}
+            /* Slim rounded translucent scrollbar (no boxy arrows or patterned track) */
+            QScrollBar:vertical {{
+                background: transparent;
+                width: 7px;
+                margin: 4px 1px;
+                border: none;
+            }}
+            QScrollBar::handle:vertical {{
+                background: {sb_handle};
+                min-height: 28px;
+                border-radius: 3px;
+            }}
+            QScrollBar::handle:vertical:hover {{
+                background: {sb_hover};
+            }}
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,
+            QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
+                background: transparent;
+                height: 0px;
+                border: none;
             }}
             """
         )

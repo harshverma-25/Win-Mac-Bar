@@ -449,3 +449,93 @@ def shutdown_pc() -> None:
         subprocess.Popen(["shutdown", "/s", "/t", "0"], creationflags=CREATE_NO_WINDOW)
     except Exception:
         pass
+
+
+# ---------------------------------------------------------------------------
+# Active Foreground App Name & Compact System Stats
+# ---------------------------------------------------------------------------
+_APP_NAME_MAP: dict[str, str] = {
+    "code": "VS Code",
+    "code - insiders": "VS Code",
+    "chrome": "Chrome",
+    "msedge": "Edge",
+    "firefox": "Firefox",
+    "brave": "Brave",
+    "opera": "Opera",
+    "explorer": "Explorer",
+    "windowsterminal": "Terminal",
+    "powershell": "PowerShell",
+    "cmd": "Command Prompt",
+    "spotify": "Spotify",
+    "discord": "Discord",
+    "telegram": "Telegram",
+    "whatsapp": "WhatsApp",
+    "slack": "Slack",
+    "notion": "Notion",
+    "figma": "Figma",
+    "notepad": "Notepad",
+    "applicationframehost": "Settings",
+    "systemsettings": "Settings",
+}
+
+_LAST_APP_NAME = "Desktop"
+_OWN_PID = os.getpid()
+
+
+def get_active_app_name() -> str:
+    """Return a clean short display name for the currently focused Windows app."""
+    global _LAST_APP_NAME
+    try:
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return _LAST_APP_NAME
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if not pid.value or pid.value == _OWN_PID:
+            return _LAST_APP_NAME
+
+        import psutil
+
+        proc = psutil.Process(pid.value)
+        raw = proc.name()
+        stem = os.path.splitext(raw)[0].strip()
+        if not stem or stem.lower() in ("searchhost", "shellexperiencehost", "startmenuexperiencehost"):
+            return _LAST_APP_NAME
+        mapped = _APP_NAME_MAP.get(stem.lower())
+        if mapped:
+            _LAST_APP_NAME = mapped
+        else:
+            _LAST_APP_NAME = stem[:18].replace("_", " ").strip().title() or "Desktop"
+        return _LAST_APP_NAME
+    except Exception:
+        return _LAST_APP_NAME
+
+
+_NET_PREV_BYTES: tuple[int, int, float] | None = None
+
+
+def get_system_stats_text() -> str:
+    """Return compact live CPU % · RAM % · download speed string."""
+    global _NET_PREV_BYTES
+    try:
+        import time
+        import psutil
+
+        cpu = int(round(psutil.cpu_percent(interval=None)))
+        ram = int(round(psutil.virtual_memory().percent))
+        now = time.monotonic()
+        net = psutil.net_io_counters()
+        rx = net.bytes_recv if net else 0
+        speed_txt = ""
+        if _NET_PREV_BYTES is not None:
+            prev_rx, _, prev_t = _NET_PREV_BYTES
+            dt = max(0.1, now - prev_t)
+            bps = max(0.0, (rx - prev_rx) / dt)
+            if bps >= 1024 * 1024:
+                speed_txt = f"  ↓{bps / (1024 * 1024):.1f}M/s"
+            elif bps >= 1024:
+                speed_txt = f"  ↓{bps / 1024:.0f}K/s"
+        _NET_PREV_BYTES = (rx, net.bytes_sent if net else 0, now)
+        return f"CPU {cpu}%  RAM {ram}%{speed_txt}"
+    except Exception:
+        return "CPU --%  RAM --%"
