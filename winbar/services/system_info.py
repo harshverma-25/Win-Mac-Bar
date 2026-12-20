@@ -1,4 +1,4 @@
-"""Clean, thread-safe Windows system services (Battery, Volume, Brightness, Wi-Fi, BT, DND, Language, Media)."""
+"""Clean, crash-proof, 64-bit safe Windows system services."""
 
 from __future__ import annotations
 
@@ -6,12 +6,34 @@ import ctypes
 import os
 import re
 import subprocess
-from dataclasses import dataclass
 from ctypes import wintypes
+from dataclasses import dataclass
 
 CREATE_NO_WINDOW = 0x08000000
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
+
+# Explicit 64-bit safe signatures
+user32.GetForegroundWindow.argtypes = []
+user32.GetForegroundWindow.restype = wintypes.HWND
+
+user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+
+user32.GetKeyboardLayout.argtypes = [wintypes.DWORD]
+user32.GetKeyboardLayout.restype = wintypes.HANDLE
+
+user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+user32.PostMessageW.restype = wintypes.BOOL
+
+user32.keybd_event.argtypes = [ctypes.c_ubyte, ctypes.c_ubyte, wintypes.DWORD, ctypes.c_size_t]
+user32.keybd_event.restype = None
+
+user32.LockWorkStation.argtypes = []
+user32.LockWorkStation.restype = wintypes.BOOL
+
+kernel32.GetLocaleInfoW.argtypes = [wintypes.LCID, wintypes.DWORD, wintypes.LPWSTR, ctypes.c_int]
+kernel32.GetLocaleInfoW.restype = ctypes.c_int
 
 
 # ---------------------------------------------------------------------------
@@ -28,7 +50,11 @@ class SYSTEM_POWER_STATUS(ctypes.Structure):
     ]
 
 
-@dataclass
+kernel32.GetSystemPowerStatus.argtypes = [ctypes.POINTER(SYSTEM_POWER_STATUS)]
+kernel32.GetSystemPowerStatus.restype = wintypes.BOOL
+
+
+@dataclass(frozen=True)
 class BatteryStatus:
     has_battery: bool = True
     percent: int = 100
@@ -38,22 +64,27 @@ class BatteryStatus:
 
 
 def get_battery_status() -> BatteryStatus:
-    sps = SYSTEM_POWER_STATUS()
-    if not kernel32.GetSystemPowerStatus(ctypes.byref(sps)):
+    try:
+        sps = SYSTEM_POWER_STATUS()
+        if not kernel32.GetSystemPowerStatus(ctypes.byref(sps)):
+            return BatteryStatus(has_battery=False)
+        flag = sps.BatteryFlag & 0xFF
+        raw_pct = sps.BatteryLifePercent & 0xFF
+        no_bat = bool(flag & 128) or raw_pct == 255
+        if no_bat:
+            return BatteryStatus(has_battery=False, percent=100, plugged_in=(sps.ACLineStatus == 1))
+        pct = max(0, min(100, int(raw_pct)))
+        charging = bool(flag & 8) or (sps.ACLineStatus == 1 and pct < 100)
+        secs = int(sps.BatteryLifeTime) if sps.BatteryLifeTime != 0xFFFFFFFF else -1
+        return BatteryStatus(
+            has_battery=True,
+            percent=pct,
+            charging=charging,
+            plugged_in=(sps.ACLineStatus == 1),
+            seconds_left=secs,
+        )
+    except Exception:
         return BatteryStatus(has_battery=False)
-    no_bat = bool(sps.BatteryFlag & 128) or sps.BatteryLifePercent == 255
-    if no_bat:
-        return BatteryStatus(has_battery=False, percent=100, plugged_in=sps.ACLineStatus == 1)
-    pct = max(0, min(100, int(sps.BatteryLifePercent)))
-    charging = bool(sps.BatteryFlag & 8) or (sps.ACLineStatus == 1 and pct < 100)
-    secs = int(sps.BatteryLifeTime) if sps.BatteryLifeTime != 0xFFFFFFFF else -1
-    return BatteryStatus(
-        has_battery=True,
-        percent=pct,
-        charging=charging,
-        plugged_in=(sps.ACLineStatus == 1),
-        seconds_left=secs,
-    )
 
 
 def format_seconds(secs: int) -> str:
@@ -61,34 +92,40 @@ def format_seconds(secs: int) -> str:
         return ""
     h, rem = divmod(secs, 3600)
     m = rem // 60
-    if h > 0:
-        return f"{h}h {m:02d}m"
-    return f"{m}m"
+    return f"{h}h {m:02d}m" if h > 0 else f"{m}m"
 
 
 # ---------------------------------------------------------------------------
-# Volume (pycaw)
+# Volume (pycaw) — main-thread safe with graceful re-init
 # ---------------------------------------------------------------------------
 class VolumeController:
-    """Thread-friendly Windows master volume controller using pycaw."""
+    """Windows master volume controller using pycaw with automatic COM recovery."""
 
     def __init__(self) -> None:
         self._endpoint = None
-        self._init_done = False
+        self._com_initialized = False
+        self._last_good: tuple[int, bool] = (50, False)
 
     def _ensure(self):
-        if self._init_done and self._endpoint is not None:
+        if self._endpoint is not None:
             return self._endpoint
-        self._init_done = True
         try:
             import comtypes
             from ctypes import POINTER, cast
             from comtypes import CLSCTX_ALL
             from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume
 
-            comtypes.CoInitialize()
+            if not self._com_initialized:
+                try:
+                    comtypes.CoInitialize()
+                except Exception:
+                    pass
+                self._com_initialized = True
+
             devices = AudioUtilities.GetSpeakers()
-            if hasattr(devices, "EndpointVolume"):
+            if devices is None:
+                return None
+            if hasattr(devices, "EndpointVolume") and devices.EndpointVolume is not None:
                 self._endpoint = devices.EndpointVolume
             else:
                 interface = devices.Activate(IAudioEndpointVolume._iid_, CLSCTX_ALL, None)
@@ -100,14 +137,15 @@ class VolumeController:
     def get_state(self) -> tuple[int, bool]:
         ep = self._ensure()
         if ep is None:
-            return 50, False
+            return self._last_good
         try:
             vol = int(round(ep.GetMasterVolumeLevelScalar() * 100))
             muted = bool(ep.GetMute())
-            return max(0, min(100, vol)), muted
+            self._last_good = (max(0, min(100, vol)), muted)
+            return self._last_good
         except Exception:
             self._endpoint = None
-            return 50, False
+            return self._last_good
 
     def set_volume(self, percent: int) -> None:
         ep = self._ensure()
@@ -118,20 +156,22 @@ class VolumeController:
             ep.SetMasterVolumeLevelScalar(clamped, None)
             if clamped > 0 and ep.GetMute():
                 ep.SetMute(0, None)
+            self._last_good = (max(0, min(100, int(percent))), False)
         except Exception:
             self._endpoint = None
 
     def toggle_mute(self) -> bool:
         ep = self._ensure()
         if ep is None:
-            return False
+            return self._last_good[1]
         try:
             new_mute = not bool(ep.GetMute())
             ep.SetMute(1 if new_mute else 0, None)
+            self._last_good = (self._last_good[0], new_mute)
             return new_mute
         except Exception:
             self._endpoint = None
-            return False
+            return self._last_good[1]
 
 
 # ---------------------------------------------------------------------------
@@ -148,7 +188,7 @@ def get_brightness() -> int | None:
                 "(Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness -ErrorAction Stop).CurrentBrightness",
             ],
             creationflags=CREATE_NO_WINDOW,
-            timeout=2.5,
+            timeout=3.0,
             text=True,
         ).strip()
         line = out.splitlines()[0].strip() if out else ""
@@ -166,7 +206,7 @@ def set_brightness(percent: int) -> None:
                 "-NoProfile",
                 "-NonInteractive",
                 "-Command",
-                f"$m = Get-WmiObject -Namespace root/WMI -Class WmiMonitorBrightnessMethods -ErrorAction SilentlyContinue; if ($m) {{ $m.WmiSetBrightness(1, {val}) | Out-Null }}",
+                f"$m = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods -ErrorAction SilentlyContinue; if ($m) {{ Invoke-CimMethod -InputObject $m -MethodName WmiSetBrightness -Arguments @{{Timeout=1; Brightness={val}}} | Out-Null }}",
             ],
             creationflags=CREATE_NO_WINDOW,
             stdout=subprocess.DEVNULL,
@@ -179,12 +219,12 @@ def set_brightness(percent: int) -> None:
 # ---------------------------------------------------------------------------
 # Wi-Fi / Network
 # ---------------------------------------------------------------------------
-@dataclass
+@dataclass(frozen=True)
 class NetworkStatus:
     connected: bool = False
-    kind: str = "wifi"  # "wifi", "ethernet", "none"
+    kind: str = "wifi"
     ssid: str = ""
-    signal: int = 0  # 0..100
+    signal: int = 0
 
 
 def get_network_status() -> NetworkStatus:
@@ -192,7 +232,7 @@ def get_network_status() -> NetworkStatus:
         out = subprocess.check_output(
             ["netsh", "wlan", "show", "interfaces"],
             creationflags=CREATE_NO_WINDOW,
-            timeout=2.5,
+            timeout=3.0,
             text=True,
             errors="ignore",
         )
@@ -213,12 +253,11 @@ def get_network_status() -> NetworkStatus:
 
 
 def list_wifi_networks() -> list[tuple[str, int]]:
-    """Return list of (ssid, signal_percent) sorted strongest-first."""
     try:
         out = subprocess.check_output(
             ["netsh", "wlan", "show", "networks", "mode=bssid"],
             creationflags=CREATE_NO_WINDOW,
-            timeout=3.0,
+            timeout=3.5,
             text=True,
             errors="ignore",
         )
@@ -242,6 +281,8 @@ def list_wifi_networks() -> list[tuple[str, int]]:
 
 
 def connect_wifi(ssid: str) -> None:
+    if not ssid:
+        return
     try:
         subprocess.Popen(
             ["netsh", "wlan", "connect", f"name={ssid}"],
@@ -257,31 +298,38 @@ def connect_wifi(ssid: str) -> None:
 # Input Language
 # ---------------------------------------------------------------------------
 LOCALE_SISO639LANGNAME = 0x00000059
-LOCALE_SISO3166CTRYNAME = 0x0000005A
 WM_INPUTLANGCHANGEREQUEST = 0x0050
 INPUTLANGCHANGE_FORWARD = 0x0002
 
 
 def get_input_language() -> str:
-    hwnd = user32.GetForegroundWindow()
-    tid = user32.GetWindowThreadProcessId(hwnd, None) if hwnd else 0
-    hkl = user32.GetKeyboardLayout(tid)
-    lang_id = hkl & 0xFFFF
-    buf = ctypes.create_unicode_buffer(16)
-    if kernel32.GetLocaleInfoW(lang_id, LOCALE_SISO639LANGNAME, buf, 16):
-        code = buf.value.upper()
-        return "A" if code == "EN" else code[:2]
+    try:
+        hwnd = user32.GetForegroundWindow()
+        tid = user32.GetWindowThreadProcessId(hwnd, None) if hwnd else 0
+        hkl = user32.GetKeyboardLayout(tid)
+        if not hkl:
+            return "A"
+        lang_id = int(hkl) & 0xFFFF
+        buf = ctypes.create_unicode_buffer(16)
+        if kernel32.GetLocaleInfoW(lang_id, LOCALE_SISO639LANGNAME, buf, 16):
+            code = buf.value.upper()
+            return "A" if code == "EN" else (code[:2] or "A")
+    except Exception:
+        pass
     return "A"
 
 
 def cycle_input_language() -> None:
-    hwnd = user32.GetForegroundWindow()
-    if hwnd:
-        user32.PostMessageW(hwnd, WM_INPUTLANGCHANGEREQUEST, INPUTLANGCHANGE_FORWARD, 0)
+    try:
+        hwnd = user32.GetForegroundWindow()
+        if hwnd:
+            user32.PostMessageW(hwnd, WM_INPUTLANGCHANGEREQUEST, INPUTLANGCHANGE_FORWARD, 0)
+    except Exception:
+        pass
 
 
 # ---------------------------------------------------------------------------
-# Media Controls
+# Media Controls (64-bit safe)
 # ---------------------------------------------------------------------------
 VK_MEDIA_NEXT_TRACK = 0xB0
 VK_MEDIA_PREV_TRACK = 0xB1
@@ -290,8 +338,12 @@ KEYEVENTF_KEYUP = 0x0002
 
 
 def send_media_key(vk: int) -> None:
-    user32.keybd_event(vk, 0, 0, 0)
-    user32.keybd_event(vk, 0, KEYEVENTF_KEYUP, 0)
+    try:
+        code = ctypes.c_ubyte(vk & 0xFF)
+        user32.keybd_event(code, 0, 0, 0)
+        user32.keybd_event(code, 0, KEYEVENTF_KEYUP, 0)
+    except Exception:
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -309,20 +361,31 @@ def open_windows_settings(uri: str) -> None:
 
 
 def lock_workstation() -> None:
-    user32.LockWorkStation()
+    try:
+        user32.LockWorkStation()
+    except Exception:
+        pass
 
 
 def sleep_pc() -> None:
-    subprocess.Popen(
-        ["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"],
-        creationflags=CREATE_NO_WINDOW,
-    )
+    try:
+        subprocess.Popen(
+            ["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"],
+            creationflags=CREATE_NO_WINDOW,
+        )
+    except Exception:
+        pass
 
 
 def restart_pc() -> None:
-    subprocess.Popen(["shutdown", "/r", "/t", "0"], creationflags=CREATE_NO_WINDOW)
+    try:
+        subprocess.Popen(["shutdown", "/r", "/t", "0"], creationflags=CREATE_NO_WINDOW)
+    except Exception:
+        pass
 
 
 def shutdown_pc() -> None:
-    subprocess.Popen(["shutdown", "/s", "/t", "0"], creationflags=CREATE_NO_WINDOW)
-
+    try:
+        subprocess.Popen(["shutdown", "/s", "/t", "0"], creationflags=CREATE_NO_WINDOW)
+    except Exception:
+        pass

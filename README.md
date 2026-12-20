@@ -19,3 +19,4 @@ python -m venv .venv
 Or double-click `run_winbar.bat`.
 
 > Tip: Drop `SF Pro` `.ttf`/`.otf` files into `assets/fonts/` and WinBar will automatically load them on startup.
+

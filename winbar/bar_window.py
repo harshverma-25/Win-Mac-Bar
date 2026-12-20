@@ -1,12 +1,13 @@
-"""Main frameless macOS-style top menu bar window with live widgets, pill hover, and AppBar."""
+"""Main frameless macOS-style top menu bar window — crash-proof & butter-smooth."""
 
 from __future__ import annotations
 
 import datetime
 import threading
-from typing import Callable
+from typing import Any, Callable
 
-from PyQt6.QtCore import QPoint, QRectF, Qt, QTimer, pyqtSignal
+from PyQt6 import sip
+from PyQt6.QtCore import QRectF, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QGuiApplication, QPainter, QPen, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
@@ -90,10 +91,13 @@ class BarItem(QWidget):
 
         self._layout.addWidget(self.icon_label)
         self._layout.addWidget(self.text_label)
+        # Match macOS exact layout: "80% [battery]"
         if widget_id == "battery":
             self._layout.setDirection(QHBoxLayout.Direction.RightToLeft)
 
     def set_tokens(self, tokens: MacThemeTokens) -> None:
+        if self._tokens is tokens:
+            return
         self._tokens = tokens
         self.text_label.setStyleSheet(f"color: {tokens.fg}; background: transparent;")
         self.update()
@@ -105,17 +109,22 @@ class BarItem(QWidget):
 
     def set_pixmap(self, pm: QPixmap) -> None:
         self.icon_label.setPixmap(pm)
-        self.icon_label.show()
+        if not self.icon_label.isVisible():
+            self.icon_label.show()
 
     def hide_icon(self) -> None:
-        self.icon_label.hide()
+        if self.icon_label.isVisible():
+            self.icon_label.hide()
 
     def set_text(self, text: str) -> None:
         if text:
-            self.text_label.setText(text)
-            self.text_label.show()
+            if self.text_label.text() != text:
+                self.text_label.setText(text)
+            if not self.text_label.isVisible():
+                self.text_label.show()
         else:
-            self.text_label.hide()
+            if self.text_label.isVisible():
+                self.text_label.hide()
 
     def set_wheel_handler(self, fn: Callable[[int], None]) -> None:
         self._on_wheel = fn
@@ -160,7 +169,7 @@ class BarItem(QWidget):
 class WinBarWindow(QWidget):
     """Main top-edge macOS menu bar clone for Windows."""
 
-    _async_state_ready = pyqtSignal()
+    _async_state_ready = pyqtSignal(object, object)  # (NetworkStatus, int | None)
 
     def __init__(self, config: ConfigManager) -> None:
         super().__init__()
@@ -169,7 +178,7 @@ class WinBarWindow(QWidget):
         self.tokens = self.theme_watcher.tokens
         self.volume_ctrl = VolumeController()
 
-        # Cached system states (updated off the paint path for 100% smoothness)
+        # Cached system states
         self._battery = BatteryStatus()
         self._network = NetworkStatus()
         self._volume = 50
@@ -178,10 +187,15 @@ class WinBarWindow(QWidget):
         self._dnd_on = False
         self._lang = "A"
         self._hidden_by_fullscreen = False
+        self._poll_in_flight = False
+
+        # Safe popup / window references (always checked with sip.isdeleted)
         self._active_popup: QWidget | None = None
+        self._active_popup_wid: str | None = None
         self._settings_win: SettingsWindow | None = None
         self._appbar: AppBarController | None = None
         self._items: dict[str, BarItem] = {}
+        self._render_cache: dict[str, Any] = {}
 
         # Frameless always-on-top translucent tool window
         self.setWindowFlags(
@@ -210,10 +224,9 @@ class WinBarWindow(QWidget):
 
         self.theme_watcher.theme_changed.connect(self._on_theme_changed)
         self.config.changed.connect(self._on_config_changed)
-        self._async_state_ready.connect(self._refresh_all_visuals)
+        self._async_state_ready.connect(self._apply_async_state)
 
         self._rebuild_widgets()
-        self._reposition_and_blur()
         self._poll_fast()
         self._poll_slow_async()
 
@@ -234,7 +247,7 @@ class WinBarWindow(QWidget):
         self._slow_timer.start()
 
         self._fs_timer = QTimer(self)
-        self._fs_timer.setInterval(750)
+        self._fs_timer.setInterval(800)
         self._fs_timer.timeout.connect(self._check_fullscreen)
         self._fs_timer.start()
 
@@ -242,11 +255,28 @@ class WinBarWindow(QWidget):
         screen = QGuiApplication.primaryScreen()
         return float(screen.devicePixelRatio()) if screen else 1.0
 
+    def _close_active_popup(self) -> None:
+        popup = self._active_popup
+        self._active_popup = None
+        self._active_popup_wid = None
+        if popup is not None and not sip.isdeleted(popup):
+            try:
+                popup.close()
+            except RuntimeError:
+                pass
+
+    def _popup_is_alive(self) -> bool:
+        return self._active_popup is not None and not sip.isdeleted(self._active_popup)
+
+    def _settings_is_alive(self) -> bool:
+        return self._settings_win is not None and not sip.isdeleted(self._settings_win)
+
     def showEvent(self, event) -> None:  # type: ignore[override]
         super().showEvent(event)
         hwnd = int(self.winId())
         make_tool_window(hwnd)
-        self._appbar = AppBarController(hwnd)
+        if self._appbar is None:
+            self._appbar = AppBarController(hwnd)
         self._reposition_and_blur()
 
     def _reposition_and_blur(self) -> None:
@@ -275,7 +305,6 @@ class WinBarWindow(QWidget):
         bg.setAlphaF(alpha)
         p.fillRect(self.rect(), bg)
 
-        # Crisp subtle bottom hairline just like macOS menu bar
         border = QColor(255, 255, 255, 28) if self.tokens.is_dark else QColor(0, 0, 0, 26)
         p.setPen(QPen(border, 1))
         p.drawLine(0, self.height() - 1, self.width(), self.height() - 1)
@@ -285,14 +314,16 @@ class WinBarWindow(QWidget):
         while box.count():
             item = box.takeAt(0)
             w = item.widget()
-            if w is not None:
+            if w is not None and not sip.isdeleted(w):
                 w.setParent(None)
                 w.deleteLater()
 
     def _rebuild_widgets(self) -> None:
+        self._close_active_popup()
         self._clear_box(self.left_box)
         self._clear_box(self.right_box)
         self._items.clear()
+        self._render_cache.clear()
 
         spacing = int(self.config.get("item_spacing", 2))
         self.left_box.setSpacing(spacing)
@@ -323,22 +354,29 @@ class WinBarWindow(QWidget):
         fg = self.tokens.fg
 
         for wid, item in self._items.items():
+            if sip.isdeleted(item):
+                continue
             item.set_tokens(self.tokens)
+
             if wid == "battery":
-                if self._battery.has_battery:
-                    item.set_pixmap(
-                        render_battery_pixmap(
-                            self._battery.percent,
-                            fg,
-                            charging=self._battery.charging,
-                            dpr=dpr,
+                show_pct = bool(self.config.get("show_battery_percent", True))
+                key = (self._battery.has_battery, self._battery.percent, self._battery.charging, show_pct, fg, dpr)
+                if self._render_cache.get(wid) != key:
+                    self._render_cache[wid] = key
+                    if self._battery.has_battery:
+                        item.set_pixmap(
+                            render_battery_pixmap(
+                                self._battery.percent,
+                                fg,
+                                charging=self._battery.charging,
+                                dpr=dpr,
+                            )
                         )
-                    )
-                    show_pct = bool(self.config.get("show_battery_percent", True))
-                    item.set_text(f"{self._battery.percent}%" if show_pct else "")
-                else:
-                    item.set_pixmap(render_battery_pixmap(100, fg, charging=True, dpr=dpr))
-                    item.set_text("")
+                        item.set_text(f"{self._battery.percent}%" if show_pct else "")
+                    else:
+                        item.set_pixmap(render_battery_pixmap(100, fg, charging=True, dpr=dpr))
+                        item.set_text("")
+
             elif wid == "wifi":
                 if not self._network.connected:
                     icon_name = "wifi_off"
@@ -348,8 +386,12 @@ class WinBarWindow(QWidget):
                     icon_name = "wifi_2"
                 else:
                     icon_name = "wifi_1"
-                item.set_pixmap(render_svg_pixmap(icon_name, fg, 17, dpr))
-                item.set_text("")
+                key = (icon_name, fg, dpr)
+                if self._render_cache.get(wid) != key:
+                    self._render_cache[wid] = key
+                    item.set_pixmap(render_svg_pixmap(icon_name, fg, 17, dpr))
+                    item.set_text("")
+
             elif wid == "volume":
                 if self._muted or self._volume == 0:
                     icon_name = "volume_mute"
@@ -359,39 +401,57 @@ class WinBarWindow(QWidget):
                     icon_name = "volume_mid"
                 else:
                     icon_name = "volume_high"
-                item.set_pixmap(render_svg_pixmap(icon_name, fg, 17, dpr))
-                item.set_text("")
-            elif wid == "bluetooth":
-                item.set_pixmap(render_svg_pixmap("bluetooth", fg, 16, dpr))
-                item.set_text("")
+                key = (icon_name, fg, dpr)
+                if self._render_cache.get(wid) != key:
+                    self._render_cache[wid] = key
+                    item.set_pixmap(render_svg_pixmap(icon_name, fg, 17, dpr))
+                    item.set_text("")
+
             elif wid == "dnd":
-                item.set_pixmap(render_svg_pixmap("dnd" if self._dnd_on else "dnd_outline", fg, 16, dpr))
-                item.set_text("")
-            elif wid == "media":
-                item.set_pixmap(render_svg_pixmap("media_play", fg, 17, dpr))
-                item.set_text("")
-            elif wid == "search":
-                item.set_pixmap(render_svg_pixmap("search", fg, 16, dpr))
-                item.set_text("")
-            elif wid == "control_center":
-                item.set_pixmap(render_svg_pixmap("control_center", fg, 17, dpr))
-                item.set_text("")
-            elif wid == "user":
-                item.set_pixmap(render_svg_pixmap("user", fg, 17, dpr))
-                item.set_text("")
-            elif wid == "overflow":
-                item.set_pixmap(render_svg_pixmap("overflow", fg, 17, dpr))
-                item.set_text("")
+                icon_name = "dnd" if self._dnd_on else "dnd_outline"
+                key = (icon_name, fg, dpr)
+                if self._render_cache.get(wid) != key:
+                    self._render_cache[wid] = key
+                    item.set_pixmap(render_svg_pixmap(icon_name, fg, 16, dpr))
+                    item.set_text("")
+
+            elif wid in ("bluetooth", "media", "search", "control_center", "user", "overflow"):
+                size_map = {
+                    "bluetooth": 16,
+                    "media": 17,
+                    "search": 16,
+                    "control_center": 17,
+                    "user": 17,
+                    "overflow": 17,
+                }
+                icon_map = {
+                    "bluetooth": "bluetooth",
+                    "media": "media_play",
+                    "search": "search",
+                    "control_center": "control_center",
+                    "user": "user",
+                    "overflow": "overflow",
+                }
+                key = (wid, fg, dpr)
+                if self._render_cache.get(wid) != key:
+                    self._render_cache[wid] = key
+                    item.set_pixmap(render_svg_pixmap(icon_map[wid], fg, size_map[wid], dpr))
+                    item.set_text("")
+
             elif wid == "language":
-                item.set_pixmap(render_language_badge(self._lang, fg, dpr))
-                item.set_text("")
+                key = (self._lang, fg, dpr)
+                if self._render_cache.get(wid) != key:
+                    self._render_cache[wid] = key
+                    item.set_pixmap(render_language_badge(self._lang, fg, dpr))
+                    item.set_text("")
+
             elif wid == "clock":
                 item.hide_icon()
                 self._update_clock()
 
     def _update_clock(self) -> None:
         item = self._items.get("clock")
-        if item is None:
+        if item is None or sip.isdeleted(item):
             return
         now = datetime.datetime.now()
         parts: list[str] = []
@@ -415,15 +475,26 @@ class WinBarWindow(QWidget):
         self._refresh_all_visuals()
 
     def _poll_slow_async(self) -> None:
+        if self._poll_in_flight:
+            return
+        self._poll_in_flight = True
+
         def _worker() -> None:
-            net = get_network_status()
-            br = get_brightness()
-            self._network = net
-            if br is not None:
-                self._brightness = br
-            self._async_state_ready.emit()
+            try:
+                net = get_network_status()
+                br = get_brightness()
+                if not sip.isdeleted(self):
+                    self._async_state_ready.emit(net, br)
+            finally:
+                self._poll_in_flight = False
 
         threading.Thread(target=_worker, daemon=True).start()
+
+    def _apply_async_state(self, net: NetworkStatus, br: int | None) -> None:
+        self._network = net
+        if br is not None:
+            self._brightness = br
+        self._refresh_all_visuals()
 
     def _check_fullscreen(self) -> None:
         if not bool(self.config.get("auto_hide_fullscreen", True)):
@@ -434,13 +505,22 @@ class WinBarWindow(QWidget):
             return
 
         ignore = {int(self.winId())}
-        if self._active_popup is not None and self._active_popup.isVisible():
-            ignore.add(int(self._active_popup.winId()))
-        if self._settings_win is not None and self._settings_win.isVisible():
-            ignore.add(int(self._settings_win.winId()))
+        if self._popup_is_alive() and self._active_popup is not None:
+            try:
+                if self._active_popup.isVisible():
+                    ignore.add(int(self._active_popup.winId()))
+            except RuntimeError:
+                pass
+        if self._settings_is_alive() and self._settings_win is not None:
+            try:
+                if self._settings_win.isVisible():
+                    ignore.add(int(self._settings_win.winId()))
+            except RuntimeError:
+                pass
 
         fs = is_foreground_fullscreen(ignore)
         if fs and not self._hidden_by_fullscreen:
+            self._close_active_popup()
             self._hidden_by_fullscreen = True
             self.hide()
         elif not fs and self._hidden_by_fullscreen:
@@ -458,6 +538,7 @@ class WinBarWindow(QWidget):
 
     def _on_theme_changed(self, tokens: MacThemeTokens) -> None:
         self.tokens = tokens
+        self._render_cache.clear()
         self._reposition_and_blur()
         self._refresh_all_visuals()
         self.update()
@@ -468,15 +549,21 @@ class WinBarWindow(QWidget):
         self.update()
 
     def _on_item_clicked(self, item: BarItem) -> None:
+        if sip.isdeleted(item):
+            return
         wid = item.widget_id
+        # Clicking the same icon while its popup is open cleanly toggles it closed.
+        if self._popup_is_alive() and self._active_popup_wid == wid:
+            self._close_active_popup()
+            return
         self._open_popup_for(wid, anchor=item)
 
     def _open_popup_for(self, wid: str, anchor: BarItem | None = None) -> None:
-        if self._active_popup is not None:
-            self._active_popup.close()
-            self._active_popup = None
+        self._close_active_popup()
 
-        anchor_widget = anchor or self._items.get("overflow") or self
+        anchor_widget: QWidget = (
+            anchor if (anchor is not None and not sip.isdeleted(anchor)) else self._items.get("overflow") or self
+        )
 
         if wid == "dnd":
             self._dnd_on = not self._dnd_on
@@ -531,21 +618,35 @@ class WinBarWindow(QWidget):
 
         if popup is not None:
             self._active_popup = popup
-            if anchor is not None:
+            self._active_popup_wid = wid
+
+            if anchor is not None and not sip.isdeleted(anchor):
                 anchor.set_active(True)
-                popup.destroyed.connect(lambda: anchor.set_active(False))
-            popup.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+
+            def _cleanup() -> None:
+                if self._active_popup is popup:
+                    self._active_popup = None
+                    self._active_popup_wid = None
+                if anchor is not None and not sip.isdeleted(anchor):
+                    anchor.set_active(False)
+
+            popup.destroyed.connect(_cleanup)
+            if hasattr(popup, "closed"):
+                popup.closed.connect(_cleanup)  # type: ignore[attr-defined]
+
             if wid == "search":
-                popup.show_below(anchor_widget, center=True)
+                popup.show_below(anchor_widget, center=True)  # type: ignore[attr-defined]
             else:
-                popup.show_below(anchor_widget)
+                popup.show_below(anchor_widget)  # type: ignore[attr-defined]
 
     def open_settings(self) -> None:
-        if self._settings_win is not None and self._settings_win.isVisible():
+        if self._settings_is_alive() and self._settings_win is not None and self._settings_win.isVisible():
             self._settings_win.raise_()
             self._settings_win.activateWindow()
             return
         self._settings_win = SettingsWindow(self.config, self.tokens)
+        self._settings_win.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        self._settings_win.destroyed.connect(lambda: setattr(self, "_settings_win", None))
         self._settings_win.show()
         self._settings_win.raise_()
         self._settings_win.activateWindow()
@@ -568,6 +669,7 @@ class WinBarWindow(QWidget):
             QApplication.quit()
 
     def cleanup(self) -> None:
+        self._close_active_popup()
         if self._appbar is not None:
             self._appbar.unregister()
 

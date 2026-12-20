@@ -1,4 +1,7 @@
-"""Win32 AppBar reservation, DWM Acrylic glass blur, and fullscreen detection."""
+"""Win32 AppBar reservation, DWM Acrylic glass blur, and fullscreen detection.
+
+All Win32 calls declare explicit 64-bit argtypes/restype to prevent handle truncation crashes.
+"""
 
 from __future__ import annotations
 
@@ -14,13 +17,13 @@ ABE_TOP = 1
 
 # DWM & Acrylic constants
 WCA_ACCENT_POLICY = 19
-ACCENT_DISABLED = 0
 ACCENT_ENABLE_BLURBEHIND = 3
 ACCENT_ENABLE_ACRYLICBLURBEHIND = 4
 
 GWL_EXSTYLE = -20
 WS_EX_TOOLWINDOW = 0x00000080
 WS_EX_NOACTIVATE = 0x08000000
+MONITOR_DEFAULTTONEAREST = 2
 
 
 class RECT(ctypes.Structure):
@@ -71,25 +74,55 @@ class MONITORINFO(ctypes.Structure):
 
 shell32 = ctypes.windll.shell32
 user32 = ctypes.windll.user32
-dwmapi = ctypes.windll.dwmapi
+
+# Explicit 64-bit safe function signatures
+shell32.SHAppBarMessage.argtypes = [wintypes.DWORD, ctypes.POINTER(APPBARDATA)]
+shell32.SHAppBarMessage.restype = ctypes.c_size_t
+
+user32.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+user32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
+
+user32.GetForegroundWindow.argtypes = []
+user32.GetForegroundWindow.restype = wintypes.HWND
+
+user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+user32.GetClassNameW.restype = ctypes.c_int
+
+user32.IsIconic.argtypes = [wintypes.HWND]
+user32.IsIconic.restype = wintypes.BOOL
+
+user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(RECT)]
+user32.GetWindowRect.restype = wintypes.BOOL
+
+user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+user32.MonitorFromWindow.restype = wintypes.HANDLE
+
+user32.GetMonitorInfoW.argtypes = [wintypes.HANDLE, ctypes.POINTER(MONITORINFO)]
+user32.GetMonitorInfoW.restype = wintypes.BOOL
 
 try:
     _set_wca = user32.SetWindowCompositionAttribute
     _set_wca.argtypes = [wintypes.HWND, ctypes.POINTER(WINDOWCOMPOSITIONATTRIBDATA)]
-    _set_wca.restype = ctypes.c_bool
+    _set_wca.restype = wintypes.BOOL
 except AttributeError:
     _set_wca = None
 
 
 def make_tool_window(hwnd: int) -> None:
     """Keep WinBar out of Alt+Tab and taskbar."""
-    style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-    user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)
+    try:
+        h = wintypes.HWND(hwnd)
+        style = user32.GetWindowLongPtrW(h, GWL_EXSTYLE)
+        user32.SetWindowLongPtrW(h, GWL_EXSTYLE, style | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)
+    except Exception:
+        pass
 
 
 def apply_acrylic_blur(hwnd: int, rgb: tuple[int, int, int], alpha: float) -> None:
-    """Apply native Windows Acrylic / Blur-behind glass effect."""
-    if _set_wca is None:
+    """Apply native Windows Acrylic / Blur-behind glass effect safely."""
+    if _set_wca is None or not hwnd:
         return
     r, g, b = rgb
     a = max(0, min(255, int(round(alpha * 255))))
@@ -97,7 +130,7 @@ def apply_acrylic_blur(hwnd: int, rgb: tuple[int, int, int], alpha: float) -> No
     gradient = (a << 24) | (b << 16) | (g << 8) | r
     policy = ACCENT_POLICY()
     policy.AccentState = ACCENT_ENABLE_ACRYLICBLURBEHIND
-    policy.AccentFlags = 2  # Draw all borders smoothly
+    policy.AccentFlags = 2
     policy.GradientColor = gradient
     policy.AnimationId = 0
 
@@ -106,9 +139,10 @@ def apply_acrylic_blur(hwnd: int, rgb: tuple[int, int, int], alpha: float) -> No
     data.Data = ctypes.pointer(policy)
     data.SizeOfData = ctypes.sizeof(policy)
     try:
-        if not _set_wca(hwnd, ctypes.byref(data)):
+        h = wintypes.HWND(hwnd)
+        if not _set_wca(h, ctypes.byref(data)):
             policy.AccentState = ACCENT_ENABLE_BLURBEHIND
-            _set_wca(hwnd, ctypes.byref(data))
+            _set_wca(h, ctypes.byref(data))
     except Exception:
         pass
 
@@ -121,64 +155,76 @@ class AppBarController:
         self._registered = False
 
     def register(self, x: int, y: int, width: int, height: int) -> None:
-        abd = APPBARDATA()
-        abd.cbSize = ctypes.sizeof(APPBARDATA)
-        abd.hWnd = self._hwnd
-        abd.uEdge = ABE_TOP
-        if not self._registered:
-            shell32.SHAppBarMessage(ABM_NEW, ctypes.byref(abd))
-            self._registered = True
+        if not self._hwnd:
+            return
+        try:
+            abd = APPBARDATA()
+            abd.cbSize = ctypes.sizeof(APPBARDATA)
+            abd.hWnd = wintypes.HWND(self._hwnd)
+            abd.uEdge = ABE_TOP
+            if not self._registered:
+                shell32.SHAppBarMessage(ABM_NEW, ctypes.byref(abd))
+                self._registered = True
 
-        abd.rc.left = x
-        abd.rc.top = y
-        abd.rc.right = x + width
-        abd.rc.bottom = y + height
-        shell32.SHAppBarMessage(ABM_QUERYPOS, ctypes.byref(abd))
-        abd.rc.bottom = abd.rc.top + height
-        shell32.SHAppBarMessage(ABM_SETPOS, ctypes.byref(abd))
+            abd.rc.left = x
+            abd.rc.top = y
+            abd.rc.right = x + width
+            abd.rc.bottom = y + height
+            shell32.SHAppBarMessage(ABM_QUERYPOS, ctypes.byref(abd))
+            abd.rc.bottom = abd.rc.top + height
+            shell32.SHAppBarMessage(ABM_SETPOS, ctypes.byref(abd))
+        except Exception:
+            pass
 
     def unregister(self) -> None:
-        if not self._registered:
+        if not self._registered or not self._hwnd:
             return
-        abd = APPBARDATA()
-        abd.cbSize = ctypes.sizeof(APPBARDATA)
-        abd.hWnd = self._hwnd
-        shell32.SHAppBarMessage(ABM_REMOVE, ctypes.byref(abd))
-        self._registered = False
+        try:
+            abd = APPBARDATA()
+            abd.cbSize = ctypes.sizeof(APPBARDATA)
+            abd.hWnd = wintypes.HWND(self._hwnd)
+            shell32.SHAppBarMessage(ABM_REMOVE, ctypes.byref(abd))
+        except Exception:
+            pass
+        finally:
+            self._registered = False
 
 
 def is_foreground_fullscreen(ignore_hwnds: set[int] | None = None) -> bool:
-    """Return True if the active foreground window covers the entire primary monitor."""
-    hwnd = user32.GetForegroundWindow()
-    if not hwnd or (ignore_hwnds and hwnd in ignore_hwnds):
-        return False
+    """Return True if the active foreground window covers its entire monitor."""
+    try:
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return False
+        if ignore_hwnds and int(hwnd) in ignore_hwnds:
+            return False
 
-    # Ignore desktop / shell windows
-    buf = ctypes.create_unicode_buffer(64)
-    user32.GetClassNameW(hwnd, buf, 64)
-    if buf.value in ("Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"):
-        return False
+        buf = ctypes.create_unicode_buffer(64)
+        user32.GetClassNameW(hwnd, buf, 64)
+        if buf.value in ("Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"):
+            return False
 
-    if user32.IsIconic(hwnd):
-        return False
+        if user32.IsIconic(hwnd):
+            return False
 
-    rect = RECT()
-    if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
-        return False
+        rect = RECT()
+        if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            return False
 
-    monitor = user32.MonitorFromWindow(hwnd, 2)  # MONITOR_DEFAULTTONEAREST
-    if not monitor:
-        return False
-    mi = MONITORINFO()
-    mi.cbSize = ctypes.sizeof(MONITORINFO)
-    if not user32.GetMonitorInfoW(monitor, ctypes.byref(mi)):
-        return False
+        monitor = user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+        if not monitor:
+            return False
+        mi = MONITORINFO()
+        mi.cbSize = ctypes.sizeof(MONITORINFO)
+        if not user32.GetMonitorInfoW(monitor, ctypes.byref(mi)):
+            return False
 
-    m = mi.rcMonitor
-    return (
-        rect.left <= m.left
-        and rect.top <= m.top
-        and rect.right >= m.right
-        and rect.bottom >= m.bottom
-    )
-
+        m = mi.rcMonitor
+        return (
+            rect.left <= m.left
+            and rect.top <= m.top
+            and rect.right >= m.right
+            and rect.bottom >= m.bottom
+        )
+    except Exception:
+        return False

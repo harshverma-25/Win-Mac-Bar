@@ -1,12 +1,17 @@
-"""Interactive macOS-style popups for WinBar."""
+"""Interactive macOS-style popups for WinBar (100% non-blocking & crash-safe)."""
 
 from __future__ import annotations
 
 import calendar
 import datetime
+import subprocess
+import threading
+import urllib.parse
+import webbrowser
 from typing import Callable
 
-from PyQt6.QtCore import Qt, QTimer
+from PyQt6 import sip
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QFont
 from PyQt6.QtWidgets import (
     QGridLayout,
@@ -114,7 +119,7 @@ def _label(text: str, color: str, size: int = 12, bold: bool = False) -> QLabel:
 
 
 # ---------------------------------------------------------------------------
-# Control Center Popup (exact macOS Bento layout)
+# Control Center Popup
 # ---------------------------------------------------------------------------
 class ControlCenterPopup(MacPopup):
     def __init__(
@@ -132,7 +137,6 @@ class ControlCenterPopup(MacPopup):
     ) -> None:
         super().__init__(tokens, width=316, parent=parent)
 
-        # Top row: Connectivity tiles (left) + DND tile (right)
         top_grid = QGridLayout()
         top_grid.setSpacing(8)
 
@@ -141,15 +145,15 @@ class ControlCenterPopup(MacPopup):
         wifi_btn.setIcon(render_svg_icon("wifi_3" if net_status.connected else "wifi_off", "#FFFFFF" if net_status.connected else tokens.fg, 16))
         wifi_btn.setStyleSheet(_tile_style(tokens, active=net_status.connected))
         wifi_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        wifi_btn.clicked.connect(lambda: (open_windows_settings("ms-settings:network-wifi"), self.close()))
+        wifi_btn.clicked.connect(lambda: (self.close(), open_windows_settings("ms-settings:network-wifi")))
 
         bt_btn = QPushButton("  Bluetooth")
         bt_btn.setIcon(render_svg_icon("bluetooth", tokens.fg, 16))
         bt_btn.setStyleSheet(_tile_style(tokens, active=False))
         bt_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        bt_btn.clicked.connect(lambda: (open_windows_settings("ms-settings:bluetooth"), self.close()))
+        bt_btn.clicked.connect(lambda: (self.close(), open_windows_settings("ms-settings:bluetooth")))
 
-        dnd_btn = QPushButton("  Focus" if not dnd_on else "  Do Not Disturb")
+        dnd_btn = QPushButton("  Do Not Disturb" if dnd_on else "  Focus")
         dnd_btn.setIcon(render_svg_icon("dnd" if dnd_on else "dnd_outline", "#FFFFFF" if dnd_on else tokens.fg, 16))
         dnd_btn.setStyleSheet(_tile_style(tokens, active=dnd_on))
         dnd_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -176,7 +180,7 @@ class ControlCenterPopup(MacPopup):
         b_slider.setValue(brightness)
         b_slider.setStyleSheet(_slider_style(tokens))
         b_val = _label(f"{brightness}%", tokens.fg_muted, 11)
-        b_val.setFixedWidth(34)
+        b_val.setFixedWidth(36)
         b_val.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
 
         def _on_b(v: int) -> None:
@@ -208,7 +212,7 @@ class ControlCenterPopup(MacPopup):
         v_slider.setValue(0 if muted else vol)
         v_slider.setStyleSheet(_slider_style(tokens))
         v_val = _label(f"{0 if muted else vol}%", tokens.fg_muted, 11)
-        v_val.setFixedWidth(34)
+        v_val.setFixedWidth(36)
         v_val.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
 
         def _on_v(v: int) -> None:
@@ -223,7 +227,6 @@ class ControlCenterPopup(MacPopup):
         sl.addLayout(v_row)
         self.body.addWidget(snd_card)
 
-        # Bottom shortcut to WinBar Settings
         settings_btn = QPushButton("  WinBar Settings…")
         settings_btn.setIcon(render_svg_icon("settings", tokens.fg, 15))
         settings_btn.setStyleSheet(_action_row_style(tokens))
@@ -233,37 +236,58 @@ class ControlCenterPopup(MacPopup):
 
 
 # ---------------------------------------------------------------------------
-# Wi-Fi Popup
+# Wi-Fi Popup (loads nearby networks asynchronously so opening is instant!)
 # ---------------------------------------------------------------------------
 class WifiPopup(MacPopup):
+    _networks_loaded = pyqtSignal(list)
+
     def __init__(self, tokens: MacThemeTokens, status: NetworkStatus, parent: QWidget | None = None) -> None:
-        super().__init__(tokens, width=280, parent=parent)
+        super().__init__(tokens, width=285, parent=parent)
         self.body.addWidget(_label("Wi-Fi", tokens.fg, 13, bold=True))
 
-        if status.connected:
-            sub = f"Connected to {status.ssid}  ({status.signal}%)"
-        else:
-            sub = "Not connected"
+        sub = f"Connected to {status.ssid}  ({status.signal}%)" if status.connected else "Not connected"
         self.body.addWidget(_label(sub, tokens.fg_muted, 12))
 
-        nets = list_wifi_networks()
-        if nets:
-            self.body.addWidget(_label("Available Networks", tokens.fg_muted, 11, bold=True))
-            for ssid, sig in nets[:6]:
-                btn = QPushButton(f"  {ssid}   ({sig}%)")
-                icon_name = "wifi_3" if sig >= 65 else ("wifi_2" if sig >= 35 else "wifi_1")
-                btn.setIcon(render_svg_icon(icon_name, tokens.fg, 15))
-                btn.setStyleSheet(_action_row_style(tokens))
-                btn.setCursor(Qt.CursorShape.PointingHandCursor)
-                btn.clicked.connect(lambda _, s=ssid: (connect_wifi(s), self.close()))
-                self.body.addWidget(btn)
+        self._net_box = QVBoxLayout()
+        self._net_box.setSpacing(2)
+        self._loading = _label("Scanning networks…", tokens.fg_muted, 11)
+        self._net_box.addWidget(self._loading)
+        self.body.addLayout(self._net_box)
 
         more = QPushButton("  Network Settings…")
         more.setIcon(render_svg_icon("settings", tokens.fg, 14))
         more.setStyleSheet(_action_row_style(tokens))
         more.setCursor(Qt.CursorShape.PointingHandCursor)
-        more.clicked.connect(lambda: (open_windows_settings("ms-settings:network-wifi"), self.close()))
+        more.clicked.connect(lambda: (self.close(), open_windows_settings("ms-settings:network-wifi")))
         self.body.addWidget(more)
+
+        self._networks_loaded.connect(self._populate_networks)
+
+        def _scan() -> None:
+            nets = list_wifi_networks()
+            if not sip.isdeleted(self):
+                self._networks_loaded.emit(nets)
+
+        threading.Thread(target=_scan, daemon=True).start()
+
+    def _populate_networks(self, nets: list[tuple[str, int]]) -> None:
+        if sip.isdeleted(self):
+            return
+        self._loading.hide()
+        if not nets:
+            self._net_box.addWidget(_label("No networks found", self.tokens.fg_muted, 11))
+            self.adjustSize()
+            return
+        self._net_box.addWidget(_label("Available Networks", self.tokens.fg_muted, 11, bold=True))
+        for ssid, sig in nets[:6]:
+            btn = QPushButton(f"  {ssid}   ({sig}%)")
+            icon_name = "wifi_3" if sig >= 65 else ("wifi_2" if sig >= 35 else "wifi_1")
+            btn.setIcon(render_svg_icon(icon_name, self.tokens.fg, 15))
+            btn.setStyleSheet(_action_row_style(self.tokens))
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda _, s=ssid: (self.close(), connect_wifi(s)))
+            self._net_box.addWidget(btn)
+        self.adjustSize()
 
 
 # ---------------------------------------------------------------------------
@@ -278,7 +302,7 @@ class BatteryPopup(MacPopup):
         on_toggle_percent: Callable[[], None],
         parent: QWidget | None = None,
     ) -> None:
-        super().__init__(tokens, width=250, parent=parent)
+        super().__init__(tokens, width=255, parent=parent)
         hdr = QHBoxLayout()
         hdr.addWidget(_label("Battery", tokens.fg, 13, bold=True))
         hdr.addStretch()
@@ -300,14 +324,14 @@ class BatteryPopup(MacPopup):
         toggle_btn = QPushButton("✓  Show Percentage" if show_percent else "    Show Percentage")
         toggle_btn.setStyleSheet(_action_row_style(tokens))
         toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        toggle_btn.clicked.connect(lambda: (on_toggle_percent(), self.close()))
+        toggle_btn.clicked.connect(lambda: (self.close(), on_toggle_percent()))
         self.body.addWidget(toggle_btn)
 
         pwr_btn = QPushButton("  Battery Settings…")
         pwr_btn.setIcon(render_svg_icon("settings", tokens.fg, 14))
         pwr_btn.setStyleSheet(_action_row_style(tokens))
         pwr_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        pwr_btn.clicked.connect(lambda: (open_windows_settings("ms-settings:batterysaver"), self.close()))
+        pwr_btn.clicked.connect(lambda: (self.close(), open_windows_settings("ms-settings:batterysaver")))
         self.body.addWidget(pwr_btn)
 
 
@@ -322,7 +346,7 @@ class VolumePopup(MacPopup):
         on_volume_changed: Callable[[int], None],
         parent: QWidget | None = None,
     ) -> None:
-        super().__init__(tokens, width=265, parent=parent)
+        super().__init__(tokens, width=268, parent=parent)
         vol, muted = volume_ctrl.get_state()
         hdr = QHBoxLayout()
         hdr.addWidget(_label("Sound", tokens.fg, 13, bold=True))
@@ -355,7 +379,7 @@ class VolumePopup(MacPopup):
         snd_btn.setIcon(render_svg_icon("settings", tokens.fg, 14))
         snd_btn.setStyleSheet(_action_row_style(tokens))
         snd_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        snd_btn.clicked.connect(lambda: (open_windows_settings("ms-settings:sound"), self.close()))
+        snd_btn.clicked.connect(lambda: (self.close(), open_windows_settings("ms-settings:sound")))
         self.body.addWidget(snd_btn)
 
 
@@ -364,7 +388,7 @@ class VolumePopup(MacPopup):
 # ---------------------------------------------------------------------------
 class CalendarPopup(MacPopup):
     def __init__(self, tokens: MacThemeTokens, parent: QWidget | None = None) -> None:
-        super().__init__(tokens, width=278, parent=parent)
+        super().__init__(tokens, width=280, parent=parent)
         now = datetime.datetime.now()
         self.body.addWidget(_label(now.strftime("%A, %B %d, %Y"), tokens.fg, 13, bold=True))
 
@@ -397,7 +421,7 @@ class CalendarPopup(MacPopup):
         dt_btn.setIcon(render_svg_icon("settings", tokens.fg, 14))
         dt_btn.setStyleSheet(_action_row_style(tokens))
         dt_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        dt_btn.clicked.connect(lambda: (open_windows_settings("ms-settings:dateandtime"), self.close()))
+        dt_btn.clicked.connect(lambda: (self.close(), open_windows_settings("ms-settings:dateandtime")))
         self.body.addWidget(dt_btn)
 
 
@@ -420,10 +444,10 @@ class MediaPopup(MacPopup):
         ):
             btn = QPushButton()
             btn.setIcon(render_svg_icon(icon_name, tokens.fg, 22))
-            btn.setFixedSize(42, 36)
+            btn.setFixedSize(44, 38)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.setStyleSheet(
-                f"QPushButton {{ background: {tokens.tile_bg}; border: none; border-radius: 9px; }}"
+                f"QPushButton {{ background: {tokens.tile_bg}; border: none; border-radius: 10px; }}"
                 f"QPushButton:hover {{ background: {tokens.tile_bg_hover}; }}"
             )
             btn.clicked.connect(lambda _, key=vk: send_media_key(key))
@@ -441,7 +465,7 @@ class UserPopup(MacPopup):
         self.body.addWidget(_label(get_username(), tokens.fg, 13, bold=True))
 
         items = [
-            ("WinBar Settings…", "settings", lambda: on_open_settings()),
+            ("WinBar Settings…", "settings", on_open_settings),
             ("Lock Screen", "lock", lock_workstation),
             ("Sleep", "dnd", sleep_pc),
             ("Restart…", "power", restart_pc),
@@ -477,10 +501,6 @@ class SearchPopup(MacPopup):
             self.close()
             if not q:
                 return
-            import subprocess
-            import urllib.parse
-            import webbrowser
-
             if "." in q and " " not in q:
                 url = q if q.startswith(("http://", "https://")) else f"https://{q}"
                 webbrowser.open(url)
@@ -494,11 +514,11 @@ class SearchPopup(MacPopup):
         row.addWidget(icon)
         row.addWidget(inp, 1)
         self.body.addLayout(row)
-        QTimer.singleShot(40, inp.setFocus)
+        QTimer.singleShot(50, lambda: None if sip.isdeleted(inp) else inp.setFocus())
 
 
 # ---------------------------------------------------------------------------
-# Overflow (•••) Popup for hidden widgets
+# Overflow (•••) Popup
 # ---------------------------------------------------------------------------
 class OverflowPopup(MacPopup):
     def __init__(
@@ -519,4 +539,3 @@ class OverflowPopup(MacPopup):
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.clicked.connect(lambda _, w=wid: (self.close(), on_trigger(w)))
             self.body.addWidget(btn)
-

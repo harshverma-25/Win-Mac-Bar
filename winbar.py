@@ -4,16 +4,39 @@ from __future__ import annotations
 
 import atexit
 import ctypes
+import logging
 import signal
 import sys
+import threading
 from pathlib import Path
 
 from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QFontDatabase
+from PyQt6.QtGui import QFontDatabase, QGuiApplication
 from PyQt6.QtWidgets import QApplication
 
 from winbar.bar_window import WinBarWindow
-from winbar.config import ConfigManager
+from winbar.config import CONFIG_DIR, ConfigManager
+
+
+def _setup_logging() -> None:
+    try:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        logging.basicConfig(
+            filename=str(CONFIG_DIR / "winbar.log"),
+            level=logging.INFO,
+            format="%(asctime)s [%(levelname)s] %(message)s",
+        )
+    except Exception:
+        pass
+
+    def _excepthook(exc_type, exc_value, exc_tb) -> None:
+        logging.exception("Unhandled exception", exc_info=(exc_type, exc_value, exc_tb))
+
+    def _thread_excepthook(args: threading.ExceptHookArgs) -> None:
+        logging.exception("Unhandled thread exception", exc_info=(args.exc_type, args.exc_value, args.exc_traceback))
+
+    sys.excepthook = _excepthook
+    threading.excepthook = _thread_excepthook
 
 
 def _load_bundled_fonts() -> None:
@@ -33,9 +56,15 @@ def _acquire_single_instance() -> int | None:
 
 
 def main() -> int:
+    _setup_logging()
+
     mutex = _acquire_single_instance()
     if mutex is None:
         return 0
+
+    QGuiApplication.setHighDpiScaleFactorRoundingPolicy(
+        Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
+    )
 
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
@@ -60,4 +89,3 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-

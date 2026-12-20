@@ -1,16 +1,18 @@
-"""Base frosted macOS-style rounded glass popup window with smooth fade+slide animations."""
+"""Base frosted macOS-style rounded glass popup with smooth hardware opacity+slide."""
 
 from __future__ import annotations
 
-from PyQt6.QtCore import QEasingCurve, QPoint, QPropertyAnimation, QRect, QRectF, Qt
+from PyQt6.QtCore import QEasingCurve, QPoint, QPropertyAnimation, QRect, QRectF, Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QGuiApplication, QPainter, QPainterPath, QPen
-from PyQt6.QtWidgets import QGraphicsOpacityEffect, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import QVBoxLayout, QWidget
 
 from winbar.theme import MacThemeTokens
 
 
 class MacPopup(QWidget):
-    """Frameless rounded glass card that positions cleanly below a bar item."""
+    """Frameless rounded glass card using hardware-composited opacity animation."""
+
+    closed = pyqtSignal()
 
     def __init__(self, theme_tokens: MacThemeTokens, width: int = 310, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -26,15 +28,12 @@ class MacPopup(QWidget):
             | Qt.WindowType.WindowStaysOnTopHint
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self.setFixedWidth(width)
 
         self._root_layout = QVBoxLayout(self)
         self._root_layout.setContentsMargins(14, 14, 14, 14)
         self._root_layout.setSpacing(10)
-
-        self._opacity_fx = QGraphicsOpacityEffect(self)
-        self._opacity_fx.setOpacity(1.0)
-        self.setGraphicsEffect(self._opacity_fx)
 
     @property
     def body(self) -> QVBoxLayout:
@@ -53,10 +52,10 @@ class MacPopup(QWidget):
         path.addRoundedRect(rect, self._radius, self._radius)
 
         if self.tokens.is_dark:
-            bg = QColor(34, 34, 40, 236)
+            bg = QColor(34, 34, 40, 238)
             border = QColor(255, 255, 255, 42)
         else:
-            bg = QColor(248, 248, 252, 242)
+            bg = QColor(248, 248, 252, 244)
             border = QColor(0, 0, 0, 28)
 
         p.fillPath(path, bg)
@@ -64,36 +63,45 @@ class MacPopup(QWidget):
         p.drawPath(path)
         p.end()
 
+    def _stop_anims(self) -> None:
+        for anim in (self._anim_opacity, self._anim_pos):
+            if anim is not None:
+                anim.stop()
+                anim.deleteLater()
+        self._anim_opacity = None
+        self._anim_pos = None
+
     def show_below(self, anchor: QWidget, center: bool = False) -> None:
-        """Position cleanly beneath `anchor` widget, clamped to screen bounds, with smooth reveal."""
+        """Position cleanly beneath `anchor`, clamped to screen bounds, with silky reveal."""
         self.adjustSize()
-        screen = QGuiApplication.screenAt(anchor.mapToGlobal(QPoint(0, 0))) or QGuiApplication.primaryScreen()
+        anchor_global = anchor.mapToGlobal(QPoint(0, 0))
+        screen = QGuiApplication.screenAt(anchor_global) or QGuiApplication.primaryScreen()
         geo: QRect = screen.geometry() if screen else QRect(0, 0, 1920, 1080)
 
-        global_pos = anchor.mapToGlobal(QPoint(0, anchor.height()))
+        bottom_pos = anchor.mapToGlobal(QPoint(0, anchor.height()))
         if center:
-            target_x = global_pos.x() + (anchor.width() - self.width()) // 2
+            target_x = bottom_pos.x() + (anchor.width() - self.width()) // 2
         else:
-            # Right-align under the icon just like macOS Control Center / menu extras
-            target_x = global_pos.x() + anchor.width() - self.width()
+            target_x = bottom_pos.x() + anchor.width() - self.width()
 
         target_x = max(geo.left() + 8, min(geo.right() - self.width() - 8, target_x))
-        target_y = global_pos.y() + 6
+        target_y = bottom_pos.y() + 6
         end_pos = QPoint(target_x, target_y)
-        start_pos = QPoint(target_x, target_y - 8)
+        start_pos = QPoint(target_x, target_y - 6)
 
+        self._stop_anims()
         self.move(start_pos)
-        self._opacity_fx.setOpacity(0.0)
+        self.setWindowOpacity(0.0)
         self.show()
 
-        self._anim_opacity = QPropertyAnimation(self._opacity_fx, b"opacity", self)
-        self._anim_opacity.setDuration(140)
+        self._anim_opacity = QPropertyAnimation(self, b"windowOpacity", self)
+        self._anim_opacity.setDuration(130)
         self._anim_opacity.setStartValue(0.0)
         self._anim_opacity.setEndValue(1.0)
         self._anim_opacity.setEasingCurve(QEasingCurve.Type.OutCubic)
 
         self._anim_pos = QPropertyAnimation(self, b"pos", self)
-        self._anim_pos.setDuration(160)
+        self._anim_pos.setDuration(150)
         self._anim_pos.setStartValue(start_pos)
         self._anim_pos.setEndValue(end_pos)
         self._anim_pos.setEasingCurve(QEasingCurve.Type.OutCubic)
@@ -101,6 +109,12 @@ class MacPopup(QWidget):
         self._anim_opacity.start()
         self._anim_pos.start()
 
-    def closeEvent(self, event) -> None:  # type: ignore[override]
-        super().closeEvent(event)
+    def hideEvent(self, event) -> None:  # type: ignore[override]
+        self._stop_anims()
+        self.closed.emit()
+        super().hideEvent(event)
 
+    def closeEvent(self, event) -> None:  # type: ignore[override]
+        self._stop_anims()
+        self.closed.emit()
+        super().closeEvent(event)
