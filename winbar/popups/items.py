@@ -527,34 +527,385 @@ class CalendarPopup(MacPopup):
 
 
 # ---------------------------------------------------------------------------
-# Media Popup
+# Media Popup (Real Windows SMTC: Multi-App, Album Art, Seek Bar & Empty State)
 # ---------------------------------------------------------------------------
-class MediaPopup(MacPopup):
-    def __init__(self, tokens: MacThemeTokens, parent: QWidget | None = None) -> None:
-        super().__init__(tokens, width=250, parent=parent)
-        self.body.addWidget(_label("Now Playing", tokens.fg, 13, bold=True))
-        self.body.addWidget(_label("Control active media playback", tokens.fg_muted, 11))
+class _SeekBar(QWidget):
+    """Thin macOS-style seekable progress bar."""
 
-        row = QHBoxLayout()
-        row.setSpacing(10)
-        row.addStretch()
-        for icon_name, vk in (
-            ("media_prev", VK_MEDIA_PREV_TRACK),
-            ("media_play", VK_MEDIA_PLAY_PAUSE),
-            ("media_next", VK_MEDIA_NEXT_TRACK),
-        ):
-            btn = QPushButton()
-            btn.setIcon(render_svg_icon(icon_name, tokens.fg, 22))
-            btn.setFixedSize(44, 38)
+    seek_requested = pyqtSignal(float)  # fraction 0.0 .. 1.0
+
+    def __init__(self, tokens: MacThemeTokens, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._tokens = tokens
+        self._ratio = 0.0
+        self._dragging = False
+        self.setFixedHeight(14)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def set_ratio(self, ratio: float) -> None:
+        if not self._dragging:
+            self._ratio = max(0.0, min(1.0, ratio))
+            self.update()
+
+    def _ratio_from_x(self, x: float) -> float:
+        if self.width() <= 0:
+            return 0.0
+        return max(0.0, min(1.0, x / self.width()))
+
+    def mousePressEvent(self, event) -> None:  # type: ignore[override]
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._dragging = True
+            self._ratio = self._ratio_from_x(event.position().x())
+            self.update()
+
+    def mouseMoveEvent(self, event) -> None:  # type: ignore[override]
+        if self._dragging:
+            self._ratio = self._ratio_from_x(event.position().x())
+            self.update()
+
+    def mouseReleaseEvent(self, event) -> None:  # type: ignore[override]
+        if self._dragging and event.button() == Qt.MouseButton.LeftButton:
+            self._dragging = False
+            self._ratio = self._ratio_from_x(event.position().x())
+            self.update()
+            self.seek_requested.emit(self._ratio)
+
+    def paintEvent(self, event) -> None:  # type: ignore[override]
+        from PyQt6.QtCore import QRectF
+        from PyQt6.QtGui import QColor, QPainter
+
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        h = 4.0
+        y = (self.height() - h) / 2.0
+        track_c = QColor(255, 255, 255, 44) if self._tokens.is_dark else QColor(0, 0, 0, 34)
+        fill_c = QColor(self._tokens.fg)
+
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(track_c)
+        p.drawRoundedRect(QRectF(0, y, self.width(), h), h / 2.0, h / 2.0)
+
+        fw = self.width() * self._ratio
+        if fw > 0:
+            p.setBrush(fill_c)
+            p.drawRoundedRect(QRectF(0, y, fw, h), h / 2.0, h / 2.0)
+        if self._dragging:
+            kx = max(4.0, min(self.width() - 4.0, fw))
+            p.drawEllipse(QRectF(kx - 5.0, self.height() / 2.0 - 5.0, 10.0, 10.0))
+        p.end()
+
+
+class MediaPopup(MacPopup):
+    _search_results_ready = pyqtSignal(list)
+
+    def __init__(
+        self,
+        tokens: MacThemeTokens,
+        media_service=None,
+        local_player=None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(tokens, width=320, parent=parent)
+        self._svc = media_service
+        self._local = local_player
+        self._thumb_cache_key: tuple[str, str, str] | None = None
+        self._thumb_cache_pm = None
+        self._search_results: list = []
+
+        # Built-in search bar (Local ~/Music + YouTube / YT Music stream)
+        s_row = QHBoxLayout()
+        s_row.setSpacing(6)
+        s_icon = QLabel()
+        s_icon.setPixmap(render_svg_icon("search", tokens.fg_muted, 14).pixmap(14, 14))
+        self._search_inp = QLineEdit()
+        self._search_inp.setPlaceholderText("Play any song (YouTube or Music folder)…")
+        self._search_inp.setClearButtonEnabled(True)
+        self._search_inp.setStyleSheet(
+            f"QLineEdit {{ background: {tokens.tile_bg}; color: {tokens.fg}; border: none; border-radius: 8px; padding: 6px 9px; font-size: 12px; }}"
+        )
+        self._search_inp.returnPressed.connect(self._run_search)
+        s_row.addWidget(s_icon)
+        s_row.addWidget(self._search_inp, 1)
+        self.body.addLayout(s_row)
+
+        self._results_box = QVBoxLayout()
+        self._results_box.setSpacing(2)
+        self.body.addLayout(self._results_box)
+
+        self._content_box = QVBoxLayout()
+        self._content_box.setContentsMargins(0, 0, 0, 0)
+        self._content_box.setSpacing(10)
+        self.body.addLayout(self._content_box)
+
+        self._seek_bar: _SeekBar | None = None
+        self._elapsed_lbl: QLabel | None = None
+        self._total_lbl: QLabel | None = None
+        self._play_btn: QPushButton | None = None
+        self._rendered_mode: str = ""
+        self._rendered_sessions: list[tuple[str, str]] = []
+        self._search_results_ready.connect(self._populate_search_results)
+
+        if self._svc is not None:
+            self._svc.state_changed.connect(self._refresh_from_sources)
+            self._svc.progress_changed.connect(self._on_progress_smtc)
+        if self._local is not None:
+            self._local.state_changed.connect(self._refresh_from_sources)
+            self._local.progress_changed.connect(self._on_progress_local)
+        self._refresh_from_sources()
+
+    def _active_source(self):
+        if self._local is not None and self._local.is_active:
+            return self._local
+        return self._svc
+
+    def _refresh_from_sources(self, _state=None) -> None:
+        if sip.isdeleted(self):
+            return
+        src = self._active_source()
+        if src is not None and src.state.has_session:
+            self._on_state(src.state)
+        else:
+            self._render_empty()
+
+    def _on_progress_smtc(self, pos: float, dur: float) -> None:
+        if self._local is not None and self._local.is_active:
+            return
+        self._on_progress(pos, dur)
+
+    def _on_progress_local(self, pos: float, dur: float) -> None:
+        if self._local is not None and self._local.is_active:
+            self._on_progress(pos, dur)
+
+    def _clear_layout_box(self, lay) -> None:
+        while lay.count():
+            it = lay.takeAt(0)
+            w = it.widget()
+            if w is not None and not sip.isdeleted(w):
+                w.setParent(None)
+                w.deleteLater()
+            elif it.layout() is not None:
+                self._clear_layout_box(it.layout())
+
+    def _run_search(self) -> None:
+        q = self._search_inp.text().strip()
+        if not q:
+            self._clear_layout_box(self._results_box)
+            self.adjustSize()
+            return
+        self._clear_layout_box(self._results_box)
+        self._results_box.addWidget(_label("Searching…", self.tokens.fg_muted, 11))
+        self.adjustSize()
+
+        def _worker() -> None:
+            from winbar.services.local_player import search_local_music, search_youtube
+
+            local_hits = search_local_music(q, limit=3)
+            yt_hits = search_youtube(q, limit=5)
+            combined = local_hits + yt_hits
+            if not sip.isdeleted(self):
+                self._search_results_ready.emit(combined)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _populate_search_results(self, results: list) -> None:
+        if sip.isdeleted(self):
+            return
+        self._clear_layout_box(self._results_box)
+        self._search_results = results
+        if not results:
+            self._results_box.addWidget(_label("No songs found", self.tokens.fg_muted, 11))
+            self.adjustSize()
+            return
+        for tr in results[:6]:
+            tag = "Local" if tr.source == "local" else "Stream"
+            label = self._elide(f"{tr.title} — {tr.artist}", 230)
+            btn = QPushButton(f"  {label}")
+            btn.setIcon(render_svg_icon("music_note" if tr.source == "local" else "media_play", self.tokens.fg, 14))
+            btn.setToolTip(f"[{tag}] {tr.title} — {tr.artist}")
+            btn.setStyleSheet(_action_row_style(self.tokens))
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.setStyleSheet(
-                f"QPushButton {{ background: {tokens.tile_bg}; border: none; border-radius: 10px; }}"
-                f"QPushButton:hover {{ background: {tokens.tile_bg_hover}; }}"
+
+            def _play(_c=False, track=tr) -> None:
+                if self._local is not None:
+                    self._local.play_track(track, queue=self._search_results)
+                    self._clear_layout_box(self._results_box)
+                    self._search_inp.clear()
+
+            btn.clicked.connect(_play)
+            self._results_box.addWidget(btn)
+        self.adjustSize()
+
+    def _clear_content(self) -> None:
+        self._clear_layout_box(self._content_box)
+        self._seek_bar = None
+        self._elapsed_lbl = None
+        self._total_lbl = None
+        self._play_btn = None
+
+    def _render_empty(self) -> None:
+        from winbar.services.media_service import open_music_folder, open_spotify
+
+        self._clear_content()
+        self._rendered_mode = "empty"
+        self._rendered_sessions = []
+
+        self._content_box.addWidget(_label("Nothing Playing", self.tokens.fg, 13, bold=True))
+        self._content_box.addWidget(_label("Start music in Spotify, your browser, or a local player.", self.tokens.fg_muted, 11))
+
+        sp_btn = QPushButton("  Open Spotify")
+        sp_btn.setIcon(render_svg_icon("media_play", self.tokens.fg, 15))
+        sp_btn.setStyleSheet(_action_row_style(self.tokens))
+        sp_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        sp_btn.clicked.connect(lambda: (self.close(), open_spotify()))
+        self._content_box.addWidget(sp_btn)
+
+        mf_btn = QPushButton("  Open Music Folder")
+        mf_btn.setIcon(render_svg_icon("folder", self.tokens.fg, 15))
+        mf_btn.setStyleSheet(_action_row_style(self.tokens))
+        mf_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        mf_btn.clicked.connect(lambda: (self.close(), open_music_folder()))
+        self._content_box.addWidget(mf_btn)
+        self.adjustSize()
+
+    def _elide(self, text: str, max_px: int, bold: bool = False) -> str:
+        from PyQt6.QtGui import QFontMetrics
+
+        f = QFont()
+        f.setPixelSize(13 if bold else 11)
+        f.setWeight(QFont.Weight.DemiBold if bold else QFont.Weight.Normal)
+        return QFontMetrics(f).elidedText(text, Qt.TextElideMode.ElideRight, max_px)
+
+    def _on_state(self, state) -> None:
+        if sip.isdeleted(self):
+            return
+        if not state.has_session:
+            if self._rendered_mode != "empty":
+                self._render_empty()
+            return
+
+        from winbar.icons import render_album_art_pixmap
+        from winbar.services.media_service import format_duration
+
+        self._clear_content()
+        self._rendered_mode = "active"
+        self._rendered_sessions = list(state.sessions)
+
+        # Source switcher pills (only shown when 2+ SMTC sessions exist)
+        if len(state.sessions) >= 2:
+            sw_row = QHBoxLayout()
+            sw_row.setSpacing(6)
+            for aid, label in state.sessions[:4]:
+                active = aid == state.app_id
+                pill = QPushButton(label)
+                pill.setCursor(Qt.CursorShape.PointingHandCursor)
+                pill.setStyleSheet(
+                    f"QPushButton {{ background: {self.tokens.tile_active_bg if active else self.tokens.tile_bg};"
+                    f" color: {'#FFFFFF' if active else self.tokens.fg}; border: none; border-radius: 7px;"
+                    f" padding: 3px 9px; font-size: 11px; font-weight: {'600' if active else '400'}; }}"
+                )
+                pill.clicked.connect(lambda _, a=aid: self._svc.select_session(a) if self._svc else None)
+                sw_row.addWidget(pill)
+            sw_row.addStretch()
+            self._content_box.addLayout(sw_row)
+
+        # Header: 48x48 rounded album art + title + artist + source app
+        hdr = QHBoxLayout()
+        hdr.setSpacing(12)
+        if self._thumb_cache_key != state.track_key or self._thumb_cache_pm is None:
+            self._thumb_cache_key = state.track_key
+            self._thumb_cache_pm = render_album_art_pixmap(state.thumbnail_bytes, self.tokens.fg, size=48, radius=9, dpr=2.0)
+
+        art_lbl = QLabel()
+        art_lbl.setFixedSize(48, 48)
+        art_lbl.setPixmap(self._thumb_cache_pm)
+        art_lbl.setStyleSheet("background: transparent;")
+        hdr.addWidget(art_lbl)
+
+        meta_col = QVBoxLayout()
+        meta_col.setSpacing(2)
+        meta_col.addWidget(_label(self._elide(state.title or "Unknown Title", 190, bold=True), self.tokens.fg, 13, bold=True))
+        if state.artist:
+            meta_col.addWidget(_label(self._elide(state.artist, 190), self.tokens.fg_muted, 11))
+        meta_col.addWidget(_label(state.app_name or "Media", self.tokens.fg_muted, 10))
+        hdr.addLayout(meta_col, 1)
+        self._content_box.addLayout(hdr)
+
+        # Seekable thin progress bar + timestamps
+        ctrl_src = self._active_source()
+        if state.duration > 0:
+            sb = _SeekBar(self.tokens)
+            sb.set_ratio(state.position / state.duration)
+            sb.seek_requested.connect(lambda frac, dur=state.duration: ctrl_src.seek(frac * dur) if ctrl_src else None)
+            self._seek_bar = sb
+            self._content_box.addWidget(sb)
+
+            t_row = QHBoxLayout()
+            el = _label(format_duration(state.position), self.tokens.fg_muted, 10)
+            tot = _label(format_duration(state.duration), self.tokens.fg_muted, 10)
+            self._elapsed_lbl = el
+            self._total_lbl = tot
+            t_row.addWidget(el)
+            t_row.addStretch()
+            t_row.addWidget(tot)
+            self._content_box.addLayout(t_row)
+
+        # Transport controls: Prev, large Play/Pause, Next
+        ctrl = QHBoxLayout()
+        ctrl.setSpacing(12)
+        ctrl.addStretch()
+
+        def _ctrl_btn(icon_name: str, sz: int, w: int, h: int, on_click) -> QPushButton:
+            b = QPushButton()
+            b.setIcon(render_svg_icon(icon_name, self.tokens.fg, sz))
+            b.setFixedSize(w, h)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setStyleSheet(
+                f"QPushButton {{ background: {self.tokens.tile_bg}; border: none; border-radius: {h // 2}px; }}"
+                f"QPushButton:hover {{ background: {self.tokens.tile_bg_hover}; }}"
             )
-            btn.clicked.connect(lambda _, key=vk: send_media_key(key))
-            row.addWidget(btn)
-        row.addStretch()
-        self.body.addLayout(row)
+            b.clicked.connect(on_click)
+            return b
+
+        prev_btn = _ctrl_btn("media_prev", 17, 36, 36, lambda: ctrl_src.prev_track() if ctrl_src else send_media_key(VK_MEDIA_PREV_TRACK))
+        play_icon = "media_pause" if state.is_playing else "media_play"
+        play_btn = _ctrl_btn(play_icon, 24, 46, 46, lambda: ctrl_src.toggle_play_pause() if ctrl_src else send_media_key(VK_MEDIA_PLAY_PAUSE))
+        next_btn = _ctrl_btn("media_next", 17, 36, 36, lambda: ctrl_src.next_track() if ctrl_src else send_media_key(VK_MEDIA_NEXT_TRACK))
+        self._play_btn = play_btn
+
+        ctrl.addWidget(prev_btn)
+        ctrl.addWidget(play_btn)
+        ctrl.addWidget(next_btn)
+        ctrl.addStretch()
+        self._content_box.addLayout(ctrl)
+
+        self.adjustSize()
+
+    def _on_progress(self, pos: float, dur: float) -> None:
+        if sip.isdeleted(self):
+            return
+        from winbar.services.media_service import format_duration
+
+        if self._seek_bar is not None and not sip.isdeleted(self._seek_bar) and dur > 0:
+            self._seek_bar.set_ratio(pos / dur)
+        if self._elapsed_lbl is not None and not sip.isdeleted(self._elapsed_lbl):
+            self._elapsed_lbl.setText(format_duration(pos))
+        if self._total_lbl is not None and not sip.isdeleted(self._total_lbl) and dur > 0:
+            self._total_lbl.setText(format_duration(dur))
+
+    def closeEvent(self, event) -> None:  # type: ignore[override]
+        if self._svc is not None:
+            try:
+                self._svc.state_changed.disconnect(self._refresh_from_sources)
+                self._svc.progress_changed.disconnect(self._on_progress_smtc)
+            except Exception:
+                pass
+        if self._local is not None:
+            try:
+                self._local.state_changed.disconnect(self._refresh_from_sources)
+                self._local.progress_changed.disconnect(self._on_progress_local)
+            except Exception:
+                pass
+        super().closeEvent(event)
 
 
 # ---------------------------------------------------------------------------

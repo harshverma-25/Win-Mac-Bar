@@ -32,6 +32,8 @@ jobs:
             --add-data "assets;assets" `
             --hidden-import winbar.settings_window `
             --hidden-import winbar.popups.extras `
+            --hidden-import winbar.services.media_service `
+            --hidden-import winbar.services.local_player `
             winbar.py
 
       - name: Build portable single-file WinBar.exe
@@ -41,6 +43,8 @@ jobs:
             --add-data "assets;assets" `
             --hidden-import winbar.settings_window `
             --hidden-import winbar.popups.extras `
+            --hidden-import winbar.services.media_service `
+            --hidden-import winbar.services.local_player `
             winbar.py
 
       - name: Build Inno Setup installer

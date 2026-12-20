@@ -2,3 +2,6 @@ PyQt6>=6.10.0
 pycaw>=20260927
 comtypes>=1.4.0
 psutil>=6.0.0
+winrt-Windows.Media.Control
+winrt-Windows.Storage.Streams
+yt-dlp

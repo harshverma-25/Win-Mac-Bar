@@ -69,6 +69,8 @@ from winbar.popups.items import (
     VolumePopup,
     WifiPopup,
 )
+from winbar.services.local_player import BuiltInMusicPlayer
+from winbar.services.media_service import MediaService, MediaState
 from winbar.services.system_info import (
     BatteryStatus,
     NetworkStatus,
@@ -331,6 +333,11 @@ class WinBarWindow(QWidget):
         )
         self.tokens = self.theme_watcher.tokens
         self.volume_ctrl = VolumeController()
+        self._media_service = MediaService(self)
+        self._local_player = BuiltInMusicPlayer(self)
+        self._media_state = MediaState()
+        self._media_service.state_changed.connect(self._on_media_state_changed)
+        self._local_player.state_changed.connect(self._on_local_media_state_changed)
         self._pool = QThreadPool.globalInstance()
 
         # Cached system states
@@ -562,6 +569,8 @@ class WinBarWindow(QWidget):
             except Exception:
                 self._hotkey_registered = False
         self._reposition_and_blur()
+        # Lazy-start SMTC worker after the bar window is shown so startup stays instant
+        QTimer.singleShot(250, self._media_service.start)
 
     def _current_radius(self) -> int:
         style = str(self.config.get("bar_style", "floating"))
@@ -899,10 +908,32 @@ class WinBarWindow(QWidget):
                     item.set_text("")
                     item.setToolTip("Windows Account & Power")
 
-            elif wid in ("bluetooth", "media", "search", "control_center", "overflow"):
+            elif wid == "media":
+                ms = self._media_state
+                if ms.has_session and ms.title:
+                    icon_name = "media_pause" if ms.is_playing else "media_play"
+                    raw_label = f"{ms.title} — {ms.artist}" if ms.artist else ms.title
+                    from PyQt6.QtGui import QFontMetrics
+                    label_txt = QFontMetrics(self._bar_font).elidedText(raw_label, Qt.TextElideMode.ElideRight, 165)
+                    key = ("media", icon_name, label_txt, ms.is_playing, fg, dpr)
+                    if self._render_cache.get(wid) != key:
+                        self._render_cache[wid] = key
+                        item.set_pixmap(render_bar_icon_pixmap(icon_name, fg, dpr))
+                        item.set_text(label_txt)
+                    item.set_feature_on(ms.is_playing)
+                    item.setToolTip(f"{ms.app_name}: {raw_label}")
+                else:
+                    key = ("media_idle", fg, dpr)
+                    if self._render_cache.get(wid) != key:
+                        self._render_cache[wid] = key
+                        item.set_pixmap(render_bar_icon_pixmap("media_play", fg, dpr))
+                        item.set_text("")
+                    item.set_feature_on(False)
+                    item.setToolTip("Now Playing — click to open media controls")
+
+            elif wid in ("bluetooth", "search", "control_center", "overflow"):
                 icon_map = {
                     "bluetooth": "bluetooth",
-                    "media": "media_play",
                     "search": "search",
                     "control_center": "control_center",
                     "overflow": "overflow",
@@ -1146,6 +1177,20 @@ class WinBarWindow(QWidget):
         self._muted = False
         self._refresh_all_visuals()
 
+    def _on_media_state_changed(self, state: MediaState) -> None:
+        if state.is_playing and self._local_player.is_active:
+            self._local_player.pause()
+        if not self._local_player.is_active:
+            self._media_state = state
+            self._refresh_all_visuals()
+
+    def _on_local_media_state_changed(self, state: MediaState) -> None:
+        if self._local_player.is_active:
+            self._media_state = state
+        else:
+            self._media_state = self._media_service.state
+        self._refresh_all_visuals()
+
     def _on_theme_changed(self, tokens: MacThemeTokens) -> None:
         self.tokens = tokens
         self._render_cache.clear()
@@ -1270,7 +1315,7 @@ class WinBarWindow(QWidget):
         elif wid == "clock":
             popup = CalendarPopup(self.tokens)
         elif wid == "media":
-            popup = MediaPopup(self.tokens)
+            popup = MediaPopup(self.tokens, media_service=self._media_service, local_player=self._local_player)
         elif wid == "user":
             popup = UserPopup(self.tokens, on_open_settings=self.open_settings)
         elif wid == "search":
@@ -1393,6 +1438,10 @@ class WinBarWindow(QWidget):
 
     def cleanup(self) -> None:
         self._close_active_popup()
+        if hasattr(self, "_local_player"):
+            self._local_player.stop()
+        if hasattr(self, "_media_service"):
+            self._media_service.stop()
         if self._keep_awake:
             self._keep_awake = False
             set_keep_awake(False)

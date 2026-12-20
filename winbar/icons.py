@@ -58,6 +58,7 @@ OPTICAL_SIZES: dict[str, tuple[float, float]] = {
     "palette": (14.0, 14.0),
     "layout_icon": (14.0, 14.0),
     "widgets_icon": (14.0, 14.0),
+    "music_note": (14.0, 14.0),
 }
 
 UNIFORM_BAR_ICON_HEIGHT = 20.0
@@ -289,6 +290,11 @@ SVG_ICONS: dict[str, str] = {
   <rect x="4.0" y="4.5" width="16.0" height="15.0" rx="3.0" stroke="CURRENT" stroke-width="2.0"/>
   <path d="M12 8.2L15.6 12.2H13.4V15.8H10.6V12.2H8.4L12 8.2Z" fill="CURRENT"/>
 </svg>""",
+    "music_note": """<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <path d="M9.5 17.5V6.2L19.0 4.0V15.5" stroke="CURRENT" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="7.0" cy="17.5" r="2.6" fill="CURRENT"/>
+  <circle cx="16.5" cy="15.5" r="2.6" fill="CURRENT"/>
+</svg>""",
 }
 
 
@@ -499,6 +505,64 @@ def render_avatar_pixmap(
     p.setPen(QPen(ring, max(1.0, dpr * 0.75)))
     p.setBrush(Qt.BrushStyle.NoBrush)
     p.drawEllipse(QRectF(ox + 0.5, oy + 0.5, px - 1.0, px - 1.0))
+
+    p.end()
+    out.setDevicePixelRatio(dpr)
+    return out
+
+
+def render_album_art_pixmap(
+    raw_bytes: bytes | None,
+    fallback_color: str,
+    size: int = 48,
+    radius: int = 9,
+    dpr: float = 2.0,
+) -> QPixmap:
+    """Decode raw SMTC album-art bytes directly via QImage.fromData (no Pillow) into a rounded QPixmap."""
+    px = max(1, int(round(size * dpr)))
+    out = QPixmap(px, px)
+    out.fill(Qt.GlobalColor.transparent)
+
+    p = QPainter(out)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+    clip = QPainterPath()
+    clip.addRoundedRect(QRectF(0, 0, px, px), radius * dpr, radius * dpr)
+
+    decoded = False
+    if raw_bytes:
+        from PyQt6.QtGui import QImage
+
+        img = QImage.fromData(QByteArray(raw_bytes))
+        if not img.isNull():
+            sw, sh = img.width(), img.height()
+            side = min(sw, sh)
+            cx, cy = (sw - side) // 2, (sh - side) // 2
+            scaled = img.copy(cx, cy, side, side).scaled(
+                px,
+                px,
+                Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            p.setClipPath(clip)
+            p.drawImage(0, 0, scaled)
+            decoded = True
+
+    if not decoded:
+        bg = QColor(fallback_color)
+        bg.setAlphaF(0.12)
+        p.fillPath(clip, bg)
+        note = render_svg_pixmap("music_note", fallback_color, int(size * 0.48), dpr)
+        nw, nh = note.width(), note.height()
+        p.drawPixmap((px - nw) // 2, (px - nh) // 2, note)
+
+    p.setClipping(False)
+    ring = QColor(fallback_color)
+    ring.setAlphaF(0.18)
+    p.setPen(QPen(ring, max(1.0, dpr * 0.6)))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawRoundedRect(QRectF(0.5, 0.5, px - 1.0, px - 1.0), radius * dpr, radius * dpr)
 
     p.end()
     out.setDevicePixelRatio(dpr)
