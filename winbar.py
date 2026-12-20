@@ -76,6 +76,18 @@ def main() -> int:
     bar = WinBarWindow(config)
     atexit.register(bar.cleanup)
 
+    # Guarantee ghost AppBar cleanup even on unexpected uncaught exception
+    orig_hook = sys.excepthook
+
+    def _safe_excepthook(exc_type, exc_value, exc_tb) -> None:
+        try:
+            bar.cleanup()
+        except Exception:
+            pass
+        orig_hook(exc_type, exc_value, exc_tb)
+
+    sys.excepthook = _safe_excepthook
+
     def _handle_signal(_sig, _frame) -> None:
         bar.cleanup()
         app.quit()

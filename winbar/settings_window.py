@@ -201,6 +201,22 @@ class SettingsWindow(QWidget):
         form.setContentsMargins(18, 16, 18, 16)
         form.setSpacing(12)
 
+        # Built-in one-click Theme Presets
+        preset_row = QHBoxLayout()
+        preset_row.setSpacing(6)
+        presets = {
+            "Classic macOS": dict(bar_style="docked", bar_height=28, corner_radius=0, blur_strength=70, bar_opacity=0.52),
+            "Floating Pill": dict(bar_style="floating", bar_height=30, corner_radius=10, blur_strength=75, bar_opacity=0.46),
+            "Minimal Islands": dict(bar_style="islands", bar_height=30, corner_radius=12, blur_strength=80, bar_opacity=0.55),
+        }
+        for p_name, p_vals in presets.items():
+            pb = QPushButton(p_name)
+            pb.setCursor(Qt.CursorShape.PointingHandCursor)
+            pb.clicked.connect(lambda _c, vals=p_vals: self._apply_preset(vals))
+            preset_row.addWidget(pb)
+        preset_row.addStretch()
+        form.addRow("Presets", preset_row)
+
         # Bar Style segmented toggle (Docked / Floating / Islands)
         style_row = QHBoxLayout()
         style_row.setSpacing(6)
@@ -334,6 +350,16 @@ class SettingsWindow(QWidget):
 
         scroll.setWidget(page)
         return scroll
+
+    def _apply_preset(self, vals: dict) -> None:
+        self.config.update(**vals)
+        style = str(self.config.get("bar_style", "floating"))
+        if style in self._style_btns:
+            self._style_btns[style].setChecked(True)
+        self.height_slider.setValue(int(self.config.get("bar_height", 30)))
+        self.radius_slider.setValue(int(self.config.get("corner_radius", 10)))
+        self.blur_slider.setValue(int(self.config.get("blur_strength", 75)))
+        self.opacity_slider.setValue(int(round(float(self.config.get("bar_opacity", 0.48)) * 100)))
 
     def _on_reset(self) -> None:
         self.config.reset_defaults()

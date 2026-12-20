@@ -77,11 +77,12 @@ from winbar.services.system_info import (
     get_brightness,
     get_input_language,
     get_network_status,
+    get_privacy_indicators,
     get_system_stats_text,
     get_user_avatar_path,
     open_windows_settings,
+    set_keep_awake,
 )
-from winbar.settings_window import SettingsWindow
 from winbar.theme import (
     DARK_TOKENS,
     LIGHT_TOKENS,
@@ -97,7 +98,16 @@ from winbar.theme import (
 _user32 = ctypes.windll.user32
 _user32.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
 _user32.RegisterWindowMessageW.restype = wintypes.UINT
+_user32.RegisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT]
+_user32.RegisterHotKey.restype = wintypes.BOOL
+_user32.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
+_user32.UnregisterHotKey.restype = wintypes.BOOL
 WM_TASKBAR_CREATED = int(_user32.RegisterWindowMessageW("TaskbarCreated"))
+WM_HOTKEY = 0x0312
+HOTKEY_SPOTLIGHT_ID = 1001
+MOD_ALT = 0x0001
+MOD_NOREPEAT = 0x4000
+VK_SPACE = 0x20
 
 
 class _AsyncPollTask(QRunnable):
@@ -117,6 +127,7 @@ class BarItem(QWidget):
     """Menu bar item with smooth ~100ms hover fade-in and subtle 0.92 press feedback."""
 
     clicked = pyqtSignal(object)
+    hovered_signal = pyqtSignal(object)
 
     def __init__(self, widget_id: str, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -206,6 +217,7 @@ class BarItem(QWidget):
     def enterEvent(self, event) -> None:  # type: ignore[override]
         self._hovered = True
         self._animate_hover()
+        self.hovered_signal.emit(self)
         super().enterEvent(event)
 
     def leaveEvent(self, event) -> None:  # type: ignore[override]
@@ -274,18 +286,22 @@ class WinBarWindow(QWidget):
         self._muted = False
         self._brightness = 75
         self._dnd_on = False
+        self._keep_awake = False
+        self._mic_active = False
+        self._cam_active = False
         self._lang = "A"
         self._active_app = "Desktop"
         self._sys_stats = ""
         self._hidden_by_fullscreen = False
         self._poll_in_flight = False
         self._tick_count = 0
+        self._hotkey_registered = False
         self._fs_anim: QPropertyAnimation | None = None
 
         # Safe references
         self._active_popup: QWidget | None = None
         self._active_popup_wid: str | None = None
-        self._settings_win: SettingsWindow | None = None
+        self._settings_win: QWidget | None = None
         self._appbar: AppBarController | None = None
         self._items: dict[str, BarItem] = {}
         self._render_cache: dict[str, Any] = {}
@@ -416,7 +432,7 @@ class WinBarWindow(QWidget):
         QApplication.quit()
 
     def nativeEvent(self, eventType, message):  # type: ignore[override]
-        # Re-apply AppBar reservation & Acrylic blur if Windows Explorer restarts
+        # Re-apply AppBar reservation & Acrylic blur if Windows Explorer restarts + handle Alt+Space Spotlight hotkey
         try:
             if eventType == b"windows_generic_MSG" and message is not None:
                 addr = int(message)
@@ -424,6 +440,8 @@ class WinBarWindow(QWidget):
                     msg = wintypes.MSG.from_address(addr)
                     if msg.message == WM_TASKBAR_CREATED:
                         QTimer.singleShot(600, self._reposition_and_blur)
+                    elif msg.message == WM_HOTKEY and msg.wParam == HOTKEY_SPOTLIGHT_ID:
+                        QTimer.singleShot(0, lambda: self._open_popup_for("search", self._items.get("search")))
         except Exception:
             pass
         return False, 0
@@ -459,6 +477,13 @@ class WinBarWindow(QWidget):
         make_tool_window(hwnd)
         if self._appbar is None:
             self._appbar = AppBarController(hwnd)
+        if not self._hotkey_registered:
+            try:
+                self._hotkey_registered = bool(
+                    _user32.RegisterHotKey(wintypes.HWND(hwnd), HOTKEY_SPOTLIGHT_ID, MOD_ALT | MOD_NOREPEAT, VK_SPACE)
+                )
+            except Exception:
+                self._hotkey_registered = False
         self._reposition_and_blur()
 
     def resizeEvent(self, event) -> None:  # type: ignore[override]
@@ -558,6 +583,22 @@ class WinBarWindow(QWidget):
             rect = QRectF(self.rect()).adjusted(0, 0, 0, -0.5)
             self._paint_glass_rect(p, rect, 0.0)
 
+        # macOS-style Privacy Dots (Orange = Mic, Green = Camera) drawn right next to Control Center
+        if self._mic_active or self._cam_active:
+            cc = self._items.get("control_center")
+            if cc is not None and not sip.isdeleted(cc) and cc.isVisible():
+                pos = cc.mapTo(self, cc.rect().topRight())
+                dot_y = pos.y() + 5.0
+                dot_x = pos.x() - 6.0
+                p.setPen(Qt.PenStyle.NoPen)
+                if self._mic_active:
+                    p.setBrush(QColor("#FF9500"))
+                    p.drawEllipse(QRectF(dot_x, dot_y, 5.5, 5.5))
+                    dot_x -= 8.0
+                if self._cam_active:
+                    p.setBrush(QColor("#30D158"))
+                    p.drawEllipse(QRectF(dot_x, dot_y, 5.5, 5.5))
+
         p.end()
 
     def _clear_box(self, box: QHBoxLayout) -> None:
@@ -601,6 +642,7 @@ class WinBarWindow(QWidget):
                     item.text_label.setFont(self._bar_font)
                 item.set_tokens(self.tokens)
                 item.clicked.connect(self._on_item_clicked)
+                item.hovered_signal.connect(self._on_item_hovered)
                 if wid == "volume":
                     item.set_wheel_handler(self._on_volume_wheel)
                 box.addWidget(item)
@@ -761,6 +803,10 @@ class WinBarWindow(QWidget):
         self._lang = get_input_language()
         if "sys_stats" in self._items:
             self._sys_stats = get_system_stats_text()
+        mic, cam = get_privacy_indicators()
+        if mic != self._mic_active or cam != self._cam_active:
+            self._mic_active, self._cam_active = mic, cam
+            self.update()
         self._refresh_all_visuals()
 
     def _poll_slow_async(self) -> None:
@@ -881,6 +927,16 @@ class WinBarWindow(QWidget):
         self._reposition_and_blur()
         self.update()
 
+    def _on_item_hovered(self, item: BarItem) -> None:
+        # macOS hover-scrubbing: when a popup is already open, sliding onto another icon switches instantly
+        if not self._popup_is_alive() or sip.isdeleted(item):
+            return
+        wid = item.widget_id
+        if wid == self._active_popup_wid:
+            return
+        if wid in ("control_center", "wifi", "battery", "volume", "clock", "media", "user", "overflow", "search"):
+            self._open_popup_for(wid, anchor=item)
+
     def _on_item_clicked(self, item: BarItem) -> None:
         if sip.isdeleted(item):
             return
@@ -914,13 +970,19 @@ class WinBarWindow(QWidget):
 
         popup: QWidget | None = None
         if wid == "control_center":
+            def _toggle_awake() -> None:
+                self._keep_awake = not self._keep_awake
+                set_keep_awake(self._keep_awake)
+
             popup = ControlCenterPopup(
                 self.tokens,
                 self.volume_ctrl,
                 self._network,
                 self._brightness,
                 self._dnd_on,
+                self._keep_awake,
                 on_toggle_dnd=lambda: (setattr(self, "_dnd_on", not self._dnd_on), self._refresh_all_visuals()),
+                on_toggle_keep_awake=_toggle_awake,
                 on_brightness_changed=lambda v: setattr(self, "_brightness", v),
                 on_volume_changed=lambda _v: self._poll_fast(),
                 on_open_settings=self.open_settings,
@@ -945,7 +1007,11 @@ class WinBarWindow(QWidget):
         elif wid == "user":
             popup = UserPopup(self.tokens, on_open_settings=self.open_settings)
         elif wid == "search":
-            popup = SearchPopup(self.tokens)
+            popup = SearchPopup(
+                self.tokens,
+                on_open_settings=self.open_settings,
+                on_reload=lambda: (self._poll_fast(), self._poll_slow_async()),
+            )
         elif wid == "overflow":
             hidden_ids = list(self.config.get("layout", {}).get("hidden", []))
             labels = {k: v["label"] for k, v in WIDGET_CATALOG.items()}
@@ -979,6 +1045,9 @@ class WinBarWindow(QWidget):
             self._settings_win.raise_()
             self._settings_win.activateWindow()
             return
+        # Lazy import trims startup RAM & load time
+        from winbar.settings_window import SettingsWindow
+
         self._settings_win = SettingsWindow(self.config, self.tokens)
         self._settings_win.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self._settings_win.destroyed.connect(lambda: setattr(self, "_settings_win", None))
@@ -1004,6 +1073,15 @@ class WinBarWindow(QWidget):
 
     def cleanup(self) -> None:
         self._close_active_popup()
+        if self._keep_awake:
+            self._keep_awake = False
+            set_keep_awake(False)
+        if self._hotkey_registered:
+            try:
+                _user32.UnregisterHotKey(wintypes.HWND(int(self.winId())), HOTKEY_SPOTLIGHT_ID)
+            except Exception:
+                pass
+            self._hotkey_registered = False
         if self._tray is not None:
             self._tray.hide()
         if self._appbar is not None:

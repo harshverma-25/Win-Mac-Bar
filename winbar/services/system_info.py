@@ -539,3 +539,196 @@ def get_system_stats_text() -> str:
         return f"CPU {cpu}%  RAM {ram}%{speed_txt}"
     except Exception:
         return "CPU --%  RAM --%"
+
+
+# ---------------------------------------------------------------------------
+# macOS-Style Privacy Dots (Microphone = orange, Camera = green)
+# ---------------------------------------------------------------------------
+def _consent_store_active(capability: str) -> bool:
+    """Return True if any packaged or unpackaged app is actively using `capability`."""
+    import winreg
+
+    base = rf"SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\{capability}"
+    for sub in (base, base + r"\NonPackaged"):
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, sub, 0, winreg.KEY_READ) as root:
+                i = 0
+                while True:
+                    try:
+                        name = winreg.EnumKey(root, i)
+                        i += 1
+                    except OSError:
+                        break
+                    if name == "NonPackaged":
+                        continue
+                    try:
+                        with winreg.OpenKey(root, name, 0, winreg.KEY_READ) as app_key:
+                            stop, _ = winreg.QueryValueEx(app_key, "LastUsedTimeStop")
+                            start, _ = winreg.QueryValueEx(app_key, "LastUsedTimeStart")
+                            if int(start) > 0 and int(stop) == 0:
+                                return True
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return False
+
+
+def get_privacy_indicators() -> tuple[bool, bool]:
+    """Return (mic_active, camera_active)."""
+    try:
+        return _consent_store_active("microphone"), _consent_store_active("webcam")
+    except Exception:
+        return False, False
+
+
+# ---------------------------------------------------------------------------
+# Keep Awake / Caffeine (SetThreadExecutionState)
+# ---------------------------------------------------------------------------
+ES_CONTINUOUS = 0x80000000
+ES_SYSTEM_REQUIRED = 0x00000001
+ES_DISPLAY_REQUIRED = 0x00000002
+
+kernel32.SetThreadExecutionState.argtypes = [wintypes.DWORD]
+kernel32.SetThreadExecutionState.restype = wintypes.DWORD
+
+
+def set_keep_awake(enabled: bool) -> None:
+    """Prevent display sleep while enabled."""
+    try:
+        flags = (ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED) if enabled else ES_CONTINUOUS
+        kernel32.SetThreadExecutionState(flags)
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# Per-App Audio Sessions (pycaw mixer)
+# ---------------------------------------------------------------------------
+def get_audio_sessions() -> list[tuple[str, int, int]]:
+    """Return list of (app_display_name, pid, volume_percent) for active audio apps."""
+    result: list[tuple[str, int, int]] = []
+    try:
+        from pycaw.pycaw import AudioUtilities
+
+        seen: set[int] = set()
+        for session in AudioUtilities.GetAllSessions():
+            proc = session.Process
+            if proc is None:
+                continue
+            pid = int(proc.pid)
+            if pid in seen or pid == _OWN_PID:
+                continue
+            seen.add(pid)
+            name = os.path.splitext(proc.name())[0]
+            label = _APP_NAME_MAP.get(name.lower(), name[:16].title())
+            vol = int(round(session.SimpleAudioVolume.GetMasterVolume() * 100))
+            result.append((label, pid, max(0, min(100, vol))))
+    except Exception:
+        pass
+    return result[:6]
+
+
+def set_app_session_volume(pid: int, percent: int) -> None:
+    try:
+        from pycaw.pycaw import AudioUtilities
+
+        clamped = max(0.0, min(1.0, percent / 100.0))
+        for session in AudioUtilities.GetAllSessions():
+            if session.Process is not None and int(session.Process.pid) == pid:
+                session.SimpleAudioVolume.SetMasterVolume(clamped, None)
+                return
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# Spotlight Start Menu Index & Safe Inline Math Evaluator
+# ---------------------------------------------------------------------------
+_APP_INDEX: list[tuple[str, str]] | None = None
+
+
+def _ensure_app_index() -> list[tuple[str, str]]:
+    global _APP_INDEX
+    if _APP_INDEX is not None:
+        return _APP_INDEX
+    from pathlib import Path
+
+    entries: list[tuple[str, str]] = []
+    seen_names: set[str] = set()
+    roots = [
+        Path(os.environ.get("PROGRAMDATA", r"C:\ProgramData")) / "Microsoft/Windows/Start Menu/Programs",
+        Path(os.environ.get("APPDATA", "")) / "Microsoft/Windows/Start Menu/Programs",
+    ]
+    for root in roots:
+        if not root.exists():
+            continue
+        try:
+            for lnk in root.rglob("*.lnk"):
+                name = lnk.stem.strip()
+                key = name.lower()
+                if not name or key in seen_names or "uninstall" in key:
+                    continue
+                seen_names.add(key)
+                entries.append((name, str(lnk)))
+        except Exception:
+            continue
+    entries.sort(key=lambda x: x[0].lower())
+    _APP_INDEX = entries
+    return _APP_INDEX
+
+
+def search_start_menu_apps(query: str, limit: int = 5) -> list[tuple[str, str]]:
+    q = query.strip().lower()
+    if not q:
+        return []
+    index = _ensure_app_index()
+    prefix = [(n, p) for n, p in index if n.lower().startswith(q)]
+    contains = [(n, p) for n, p in index if q in n.lower() and not n.lower().startswith(q)]
+    return (prefix + contains)[:limit]
+
+
+def eval_math_expression(expr: str) -> str | None:
+    """Safely evaluate simple arithmetic expressions like '480 * 1.18' -> '566.4'."""
+    import ast
+    import operator
+
+    s = expr.strip()
+    if not s or not any(ch.isdigit() for ch in s) or not any(op in s for op in "+-*/%^()"):
+        return None
+    if len(s) > 64:
+        return None
+
+    ops = {
+        ast.Add: operator.add,
+        ast.Sub: operator.sub,
+        ast.Mult: operator.mul,
+        ast.Div: operator.truediv,
+        ast.FloorDiv: operator.floordiv,
+        ast.Mod: operator.mod,
+        ast.Pow: operator.pow,
+        ast.USub: operator.neg,
+        ast.UAdd: operator.pos,
+    }
+
+    def _eval(node):
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+            return node.value
+        if isinstance(node, ast.BinOp) and type(node.op) in ops:
+            if isinstance(node.op, ast.Pow) and isinstance(node.right, ast.Constant) and abs(node.right.value) > 100:
+                raise ValueError("Exponent too large")
+            return ops[type(node.op)](_eval(node.left), _eval(node.right))
+        if isinstance(node, ast.UnaryOp) and type(node.op) in ops:
+            return ops[type(node.op)](_eval(node.operand))
+        raise ValueError("Unsupported syntax")
+
+    try:
+        tree = ast.parse(s.replace("^", "**"), mode="eval")
+        res = _eval(tree.body)
+        if isinstance(res, float):
+            if res.is_integer():
+                return str(int(res))
+            return f"{res:.6g}"
+        return str(res)
+    except Exception:
+        return None

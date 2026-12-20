@@ -2,5 +2,3 @@ PyQt6>=6.10.0
 pycaw>=20260927
 comtypes>=1.4.0
 psutil>=6.0.0
-Pillow>=11.0.0
-

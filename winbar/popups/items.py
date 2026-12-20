@@ -34,15 +34,20 @@ from winbar.services.system_info import (
     VK_MEDIA_PREV_TRACK,
     VolumeController,
     connect_wifi,
+    eval_math_expression,
     format_seconds,
+    get_audio_sessions,
     get_user_avatar_path,
     get_username,
     list_wifi_networks,
     lock_workstation,
     open_windows_settings,
     restart_pc,
+    search_start_menu_apps,
     send_media_key,
+    set_app_session_volume,
     set_brightness,
+    set_keep_awake,
     shutdown_pc,
     sleep_pc,
 )
@@ -130,7 +135,9 @@ class ControlCenterPopup(MacPopup):
         net_status: NetworkStatus,
         brightness: int,
         dnd_on: bool,
+        keep_awake: bool,
         on_toggle_dnd: Callable[[], None],
+        on_toggle_keep_awake: Callable[[], None],
         on_brightness_changed: Callable[[int], None],
         on_volume_changed: Callable[[int], None],
         on_open_settings: Callable[[], None],
@@ -160,9 +167,16 @@ class ControlCenterPopup(MacPopup):
         dnd_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         dnd_btn.clicked.connect(lambda: (on_toggle_dnd(), self.close()))
 
+        awake_btn = QPushButton("  Keep Awake" if keep_awake else "  Caffeine")
+        awake_btn.setIcon(render_svg_icon("brightness", "#FFFFFF" if keep_awake else tokens.fg, 16))
+        awake_btn.setStyleSheet(_tile_style(tokens, active=keep_awake))
+        awake_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        awake_btn.clicked.connect(lambda: (on_toggle_keep_awake(), self.close()))
+
         top_grid.addWidget(wifi_btn, 0, 0)
         top_grid.addWidget(bt_btn, 1, 0)
-        top_grid.addWidget(dnd_btn, 0, 1, 2, 1)
+        top_grid.addWidget(dnd_btn, 0, 1)
+        top_grid.addWidget(awake_btn, 1, 1)
         self.body.addLayout(top_grid)
 
         # Display Brightness card
@@ -369,6 +383,28 @@ class VolumePopup(MacPopup):
         slider.valueChanged.connect(_on_change)
         self.body.addWidget(slider)
 
+        # Compact per-app mixer sliders (pycaw AudioUtilities.GetAllSessions)
+        sessions = get_audio_sessions()
+        if sessions:
+            self.body.addWidget(_label("Apps", tokens.fg_muted, 11, bold=True))
+            for app_name, pid, app_vol in sessions[:4]:
+                row = QHBoxLayout()
+                row.setSpacing(8)
+                nm = _label(app_name, tokens.fg, 11)
+                nm.setFixedWidth(74)
+                s_app = QSlider(Qt.Orientation.Horizontal)
+                s_app.setRange(0, 100)
+                s_app.setValue(app_vol)
+                s_app.setStyleSheet(_slider_style(tokens))
+                vl = _label(f"{app_vol}%", tokens.fg_muted, 10)
+                vl.setFixedWidth(30)
+                vl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                s_app.valueChanged.connect(lambda v, p_id=pid, lbl=vl: (lbl.setText(f"{v}%"), set_app_session_volume(p_id, v)))
+                row.addWidget(nm)
+                row.addWidget(s_app, 1)
+                row.addWidget(vl)
+                self.body.addLayout(row)
+
         mute_btn = QPushButton("  Unmute" if muted else "  Mute")
         mute_btn.setIcon(render_svg_icon("volume_high" if muted else "volume_mute", tokens.fg, 15))
         mute_btn.setStyleSheet(_action_row_style(tokens))
@@ -495,40 +531,122 @@ class UserPopup(MacPopup):
 
 
 # ---------------------------------------------------------------------------
-# Spotlight-style Search Popup
+# Spotlight-style Search Popup (Math, Start Menu Fuzzy Search & Quick Commands)
 # ---------------------------------------------------------------------------
 class SearchPopup(MacPopup):
-    def __init__(self, tokens: MacThemeTokens, parent: QWidget | None = None) -> None:
-        super().__init__(tokens, width=420, parent=parent)
+    def __init__(
+        self,
+        tokens: MacThemeTokens,
+        on_open_settings: Callable[[], None] | None = None,
+        on_reload: Callable[[], None] | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(tokens, width=440, parent=parent)
+        self._on_open_settings = on_open_settings
+        self._on_reload = on_reload
+
         row = QHBoxLayout()
         icon = QLabel()
         icon.setPixmap(render_svg_icon("search", tokens.fg_muted, 18).pixmap(18, 18))
 
-        inp = QLineEdit()
-        inp.setPlaceholderText("Spotlight Search — press Enter to open…")
-        inp.setStyleSheet(
-            f"QLineEdit {{ background: transparent; border: none; color: {tokens.fg}; font-size: 16px; padding: 6px; }}"
+        self._inp = QLineEdit()
+        self._inp.setPlaceholderText("Search apps, math (e.g. 480*1.18), or commands…")
+        self._inp.setStyleSheet(
+            f"QLineEdit {{ background: transparent; border: none; color: {tokens.fg}; font-size: 15px; padding: 6px; }}"
         )
-
-        def _launch() -> None:
-            q = inp.text().strip()
-            self.close()
-            if not q:
-                return
-            if "." in q and " " not in q:
-                url = q if q.startswith(("http://", "https://")) else f"https://{q}"
-                webbrowser.open(url)
-            else:
-                try:
-                    subprocess.Popen(["cmd", "/c", "start", "", q], shell=False)
-                except Exception:
-                    webbrowser.open(f"https://www.google.com/search?q={urllib.parse.quote(q)}")
-
-        inp.returnPressed.connect(_launch)
         row.addWidget(icon)
-        row.addWidget(inp, 1)
+        row.addWidget(self._inp, 1)
         self.body.addLayout(row)
-        QTimer.singleShot(50, lambda: None if sip.isdeleted(inp) else inp.setFocus())
+
+        self._results_box = QVBoxLayout()
+        self._results_box.setSpacing(2)
+        self.body.addLayout(self._results_box)
+        self._top_action: Callable[[], None] | None = None
+
+        self._inp.textChanged.connect(self._update_results)
+        self._inp.returnPressed.connect(self._run_top)
+        QTimer.singleShot(50, lambda: None if sip.isdeleted(self._inp) else self._inp.setFocus())
+
+    def _clear_results(self) -> None:
+        while self._results_box.count():
+            it = self._results_box.takeAt(0)
+            w = it.widget()
+            if w is not None and not sip.isdeleted(w):
+                w.setParent(None)
+                w.deleteLater()
+
+    def _add_result_btn(self, text: str, action: Callable[[], None]) -> None:
+        btn = QPushButton(text)
+        btn.setStyleSheet(_action_row_style(self.tokens))
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.clicked.connect(lambda: (self.close(), action()))
+        self._results_box.addWidget(btn)
+        if self._top_action is None:
+            self._top_action = action
+
+    def _update_results(self, text: str) -> None:
+        self._clear_results()
+        self._top_action = None
+        q = text.strip()
+        if not q:
+            self.adjustSize()
+            return
+
+        # 1. Inline math evaluator
+        math_res = eval_math_expression(q)
+        if math_res is not None:
+            def _copy(val: str = math_res) -> None:
+                from PyQt6.QtGui import QGuiApplication
+                cb = QGuiApplication.clipboard()
+                if cb is not None:
+                    cb.setText(val)
+            self._add_result_btn(f"  = {math_res}   (Enter to copy)", _copy)
+
+        # 2. Quick commands
+        cmds = {
+            "lock": ("Lock Screen", lock_workstation),
+            "sleep": ("Sleep", sleep_pc),
+            "restart": ("Restart PC", restart_pc),
+            "shutdown": ("Shut Down PC", shutdown_pc),
+        }
+        if self._on_open_settings:
+            cmds["settings"] = ("Open WinBar Settings", self._on_open_settings)
+        if self._on_reload:
+            cmds["reload"] = ("Refresh WinBar Status", self._on_reload)
+        for key, (label, fn) in cmds.items():
+            if key.startswith(q.lower()):
+                self._add_result_btn(f"  ⌘  {label}", fn)
+
+        # 3. Start Menu fuzzy app search
+        for app_name, lnk_path in search_start_menu_apps(q, limit=5):
+            def _open_lnk(p: str = lnk_path) -> None:
+                import os
+                try:
+                    os.startfile(p)  # type: ignore[attr-defined]
+                except Exception:
+                    pass
+            self._add_result_btn(f"  {app_name}", _open_lnk)
+
+        self.adjustSize()
+
+    def _run_top(self) -> None:
+        if self._top_action is not None:
+            fn = self._top_action
+            self.close()
+            fn()
+            return
+        q = self._inp.text().strip()
+        self.close()
+        if not q:
+            return
+        if "." in q and " " not in q:
+            url = q if q.startswith(("http://", "https://")) else f"https://{q}"
+            webbrowser.open(url)
+        else:
+            try:
+                subprocess.Popen(["cmd", "/c", "start", "", q], shell=False)
+            except Exception:
+                webbrowser.open(f"https://www.google.com/search?q={urllib.parse.quote(q)}")
 
 
 # ---------------------------------------------------------------------------
