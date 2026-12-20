@@ -22,12 +22,18 @@ from winbar.popups.items import _action_row_style, _label, _slider_style
 from winbar.services.system_info import (
     empty_recycle_bin,
     format_bytes,
+    get_key_locks,
+    get_network_traffic_detail,
     get_power_plans,
     get_recycle_bin_info,
+    get_system_stats_detail,
     launch_snip,
+    open_task_manager,
     open_windows_settings,
     set_brightness,
     set_power_plan,
+    window_action,
+    window_is_topmost,
 )
 from winbar.theme import MacThemeTokens
 
@@ -285,3 +291,114 @@ class WeatherPopup(MacPopup):
         ref.setCursor(Qt.CursorShape.PointingHandCursor)
         ref.clicked.connect(lambda: (on_refresh(), self.close()))
         self.body.addWidget(ref)
+
+
+class ActiveAppPopup(MacPopup):
+    def __init__(
+        self,
+        tokens: MacThemeTokens,
+        app_name: str,
+        hwnd: int,
+        on_open_settings: Callable[[], None],
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(tokens, width=230, parent=parent)
+        self.body.addWidget(_label(app_name, tokens.fg, 13, bold=True))
+        topmost = window_is_topmost(hwnd)
+        actions = [
+            ("Minimize", "window_min", lambda: window_action(hwnd, "minimize")),
+            ("Maximize / Restore", "window_max", lambda: window_action(hwnd, "maximize")),
+            ("✓ Always on Top" if topmost else "Always on Top", "pin", lambda: window_action(hwnd, "topmost")),
+            ("Close Window", "window_close", lambda: window_action(hwnd, "close")),
+        ]
+        if hwnd and app_name != "Desktop":
+            for label, icon_name, fn in actions:
+                btn = QPushButton(f"  {label}")
+                btn.setIcon(render_svg_icon(icon_name, tokens.fg, 14))
+                btn.setStyleSheet(_action_row_style(tokens))
+                btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                btn.clicked.connect(lambda _, f=fn: (self.close(), f()))
+                self.body.addWidget(btn)
+        else:
+            self.body.addWidget(_label("No active window focused", tokens.fg_muted, 11))
+
+        s_btn = QPushButton("  WinBar Settings…")
+        s_btn.setIcon(render_svg_icon("settings", tokens.fg, 14))
+        s_btn.setStyleSheet(_action_row_style(tokens))
+        s_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        s_btn.clicked.connect(lambda: (self.close(), on_open_settings()))
+        self.body.addWidget(s_btn)
+
+
+class SystemStatsPopup(MacPopup):
+    def __init__(self, tokens: MacThemeTokens, parent: QWidget | None = None) -> None:
+        super().__init__(tokens, width=270, parent=parent)
+        d = get_system_stats_detail()
+        self.body.addWidget(_label("System Monitor", tokens.fg, 13, bold=True))
+        for k, v in (
+            ("CPU Usage", d["cpu"]),
+            ("Memory", d["ram"]),
+            ("Disk", d["disk"]),
+            ("Processes", d["procs"]),
+        ):
+            row = QHBoxLayout()
+            row.addWidget(_label(k, tokens.fg_muted, 12))
+            row.addStretch()
+            row.addWidget(_label(v, tokens.fg, 12, bold=(k == "CPU Usage")))
+            self.body.addLayout(row)
+
+        tm_btn = QPushButton("  Open Task Manager")
+        tm_btn.setIcon(render_svg_icon("activity", tokens.fg, 14))
+        tm_btn.setStyleSheet(_action_row_style(tokens))
+        tm_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        tm_btn.clicked.connect(lambda: (self.close(), open_task_manager()))
+        self.body.addWidget(tm_btn)
+
+
+class NetTrafficPopup(MacPopup):
+    def __init__(self, tokens: MacThemeTokens, parent: QWidget | None = None) -> None:
+        super().__init__(tokens, width=255, parent=parent)
+        _, d = get_network_traffic_detail()
+        self.body.addWidget(_label("Network Traffic", tokens.fg, 13, bold=True))
+        for k, v in (
+            ("Download", d["down"]),
+            ("Upload", d["up"]),
+            ("Session In", d["session_rx"]),
+            ("Session Out", d["session_tx"]),
+            ("Local IP", d["ip"]),
+        ):
+            row = QHBoxLayout()
+            row.addWidget(_label(k, tokens.fg_muted, 12))
+            row.addStretch()
+            row.addWidget(_label(v, tokens.fg, 12))
+            self.body.addLayout(row)
+
+        ip_val = d["ip"]
+        if ip_val and ip_val not in ("--", "Unavailable"):
+            copy_btn = QPushButton(f"  Copy IP ({ip_val})")
+            copy_btn.setIcon(render_svg_icon("clipboard", tokens.fg, 14))
+            copy_btn.setStyleSheet(_action_row_style(tokens))
+            copy_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+
+            def _cp() -> None:
+                cb = QGuiApplication.clipboard()
+                if cb is not None:
+                    cb.setText(ip_val)
+                self.close()
+
+            copy_btn.clicked.connect(_cp)
+            self.body.addWidget(copy_btn)
+
+
+class CapsLockPopup(MacPopup):
+    def __init__(self, tokens: MacThemeTokens, parent: QWidget | None = None) -> None:
+        super().__init__(tokens, width=210, parent=parent)
+        caps, num = get_key_locks()
+        self.body.addWidget(_label("Key Locks", tokens.fg, 13, bold=True))
+        for name, on in (("Caps Lock", caps), ("Num Lock", num)):
+            row = QHBoxLayout()
+            row.addWidget(_label(name, tokens.fg_muted, 12))
+            row.addStretch()
+            row.addWidget(_label("ON" if on else "OFF", tokens.accent_blue if on else tokens.fg_muted, 12, bold=on))
+            self.body.addLayout(row)
+

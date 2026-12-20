@@ -1,14 +1,15 @@
 # WinBar
 
-An authentic, ultra-smooth **macOS menu bar for Windows** built with Python and PyQt6.
+A clean, smooth **macOS-style top menu bar for Windows** built with Python and PyQt6.
 
 ## Features
-- **Single macOS Glass Theme:** Auto-adapts to Windows Dark/Light mode with native DWM Acrylic frosted blur, `28px` height, rounded pill hover/active states, and SF-style typography (`SF Pro Text` / `Inter` / `Segoe UI Variable Text`).
-- **Crisp Monochrome Icons:** HiDPI SVG icons styled after SF Symbols (Control Center, Wi-Fi, dynamic charging Battery with `%` on the left, Volume, Bluetooth, Focus/DND, Media, Spotlight Search, Input Language, User, Overflow `•••`).
-- **No App Menus:** Strictly customizable **Left** and **Right** icon zones (no `File / Edit / View`).
-- **Interactive Popups:** Frosted glass popups for Control Center (brightness & volume sliders, Wi-Fi/BT/Focus tiles), Wi-Fi networks, Battery details, Volume slider, Monthly Calendar, Media controls, Spotlight Search, User/Power menu, and Overflow (`•••`).
-- **Drag-and-Drop GUI Preferences:** Right-click the bar → **WinBar Settings…** to drag icons between **Left Side**, **Right Side**, and **Hidden (`•••`)**, reorder ranks, and customize bar height, spacing, opacity, battery `%`, clock format, and startup — applied live.
-- **AppBar & Fullscreen Auto-Hide:** Reserves top screen space so maximized windows sit cleanly below the bar, and auto-hides for fullscreen apps/games.
+- **Single macOS Glass Theme:** Auto / Dark / Light modes with native Windows 11 DWM Acrylic blur, anti-aliased rounded corners (`Docked`, `Floating`, or `Islands`), subtle vibrancy grain, and live **Windows Accent Color** sync (plus manual color swatches).
+- **Cupertino / SF Symbols–Style Icons:** Fill-vs-stroke matched monochrome vector icons on a uniform 20px optical centerline, dynamic monochrome battery with bolt cutout (`%` on the left), exact stacked Control Center toggle pills, and real circular Windows account avatar.
+- **25 Customizable Widgets:** Organize every widget across **Left Side**, **Right Side**, **Overflow (`•••`)**, and **Off** — no `File / Edit / View` menus and zero unwanted clutter in `•••`:
+  - *Core:* Active App (window actions menu), Date & Time (calendar), Control Center (Wi-Fi / BT / Focus / Keep Awake tiles + Display & Sound sliders), Wi-Fi / Ethernet (scan & IP copy), Battery, Sound / Volume (scroll + async per-app mixer), Bluetooth, Focus / DND, Spotlight Search (`Alt+Space` — fuzzy apps, inline math, quick commands), User Profile & Power menu, Input Source, Overflow (`•••`), Privacy Dots (orange mic / green camera).
+  - *Utilities:* Display & Brightness, Keep Awake (timed Caffeine), Screenshot / Snip, Clipboard History (last 20), Timer / Pomodoro, Quick Notes (auto-saved), Weather (`°C / °F`, locally cached), Power Plan switcher, Recycle Bin (count/size + Empty), System Stats (CPU / RAM / Disk + Task Manager), Network Traffic (`↓ / ↑` + session totals + IP), Caps / Num Lock badge.
+- **macOS System Settings–Style Preferences:** Sidebar UI (`Layout`, `Appearance`, `Widgets`, `System`) with a **live mini-bar preview**, search filter, drag-and-drop + quick move buttons, visual style cards, color swatches, live clock preview, and Import/Export config.
+- **Smooth & Reliable:** Diffed live config updates (zero slider stutter), coalesced 500ms tick scheduler, `QThreadPool` async polling, hover-scrubbing between open popups, single-click outside auto-hide, fullscreen fade auto-hide, `TaskbarCreated` Explorer-restart recovery, tray icon, and crash-safe AppBar cleanup.
 
 ## Setup & Run
 ```powershell
@@ -19,4 +20,4 @@ python -m venv .venv
 Or double-click `run_winbar.bat`.
 
 > Tip: Drop `SF Pro` `.ttf`/`.otf` files into `assets/fonts/` and WinBar will automatically load them on startup.
-
+> Config & logs live in `~/.winbar/`.

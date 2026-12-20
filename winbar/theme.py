@@ -193,13 +193,19 @@ def bar_qcolor(tokens: MacThemeTokens, opacity: float) -> QColor:
 
 
 class ThemeWatcher(QObject):
-    """Polls Windows light/dark theme & accent color cleanly."""
+    """Polls Windows light/dark theme & accent color cleanly with Auto/Dark/Light override."""
 
     theme_changed = pyqtSignal(object)  # emits MacThemeTokens
 
-    def __init__(self, accent_pref: str = "system", parent: QObject | None = None) -> None:
+    def __init__(
+        self,
+        accent_pref: str = "system",
+        theme_mode: str = "auto",
+        parent: QObject | None = None,
+    ) -> None:
         super().__init__(parent)
-        self._is_dark = read_windows_is_dark()
+        self._sys_is_dark = read_windows_is_dark()
+        self._theme_mode = theme_mode if theme_mode in ("auto", "dark", "light") else "auto"
         self._accent_pref = accent_pref
         self._accent = read_windows_accent_color()
         self._timer = QTimer(self)
@@ -208,13 +214,24 @@ class ThemeWatcher(QObject):
         self._timer.start()
 
     @property
-    def tokens(self) -> MacThemeTokens:
-        base = DARK_TOKENS if self._is_dark else LIGHT_TOKENS
-        return tokens_with_accent(base, self._accent_pref)
+    def is_dark(self) -> bool:
+        if self._theme_mode == "dark":
+            return True
+        if self._theme_mode == "light":
+            return False
+        return self._sys_is_dark
 
     @property
-    def is_dark(self) -> bool:
-        return self._is_dark
+    def tokens(self) -> MacThemeTokens:
+        base = DARK_TOKENS if self.is_dark else LIGHT_TOKENS
+        return tokens_with_accent(base, self._accent_pref)
+
+    def set_theme_mode(self, mode: str) -> None:
+        if mode not in ("auto", "dark", "light"):
+            mode = "auto"
+        if mode != self._theme_mode:
+            self._theme_mode = mode
+            self.theme_changed.emit(self.tokens)
 
     def set_accent_pref(self, accent_pref: str) -> None:
         if accent_pref != self._accent_pref:
@@ -222,9 +239,9 @@ class ThemeWatcher(QObject):
             self.theme_changed.emit(self.tokens)
 
     def _check(self) -> None:
-        dark = read_windows_is_dark()
+        sys_dark = read_windows_is_dark()
         acc = read_windows_accent_color()
-        if dark != self._is_dark or acc != self._accent:
-            self._is_dark = dark
+        if sys_dark != self._sys_is_dark or acc != self._accent:
+            self._sys_is_dark = sys_dark
             self._accent = acc
             self.theme_changed.emit(self.tokens)

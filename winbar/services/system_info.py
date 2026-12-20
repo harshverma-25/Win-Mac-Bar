@@ -3,15 +3,22 @@
 from __future__ import annotations
 
 import ctypes
+import json
+import logging
 import os
 import re
+import socket
 import subprocess
+import time
 from ctypes import wintypes
 from dataclasses import dataclass
+from pathlib import Path
 
 CREATE_NO_WINDOW = 0x08000000
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
+CACHE_DIR = Path.home() / ".winbar"
+WEATHER_CACHE_FILE = CACHE_DIR / "weather_cache.json"
 
 # Explicit 64-bit safe signatures
 user32.GetForegroundWindow.argtypes = []
@@ -222,12 +229,23 @@ def set_brightness(percent: int) -> None:
 @dataclass(frozen=True)
 class NetworkStatus:
     connected: bool = False
-    kind: str = "wifi"
+    kind: str = "wifi"  # "wifi" | "ethernet" | "none"
     ssid: str = ""
     signal: int = 0
+    local_ip: str = ""
+
+
+def get_local_ip() -> str:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))
+            return s.getsockname()[0]
+    except Exception:
+        return ""
 
 
 def get_network_status() -> NetworkStatus:
+    ip = get_local_ip()
     try:
         out = subprocess.check_output(
             ["netsh", "wlan", "show", "interfaces"],
@@ -246,10 +264,34 @@ def get_network_status() -> NetworkStatus:
                 kind="wifi",
                 ssid=ssid_m.group(1).strip() if ssid_m else "Wi-Fi",
                 signal=int(sig_m.group(1)) if sig_m else 80,
+                local_ip=ip,
             )
     except Exception:
         pass
-    return NetworkStatus(connected=False, kind="wifi", ssid="", signal=0)
+
+    # Fallback: detect active wired Ethernet adapter cleanly via psutil
+    try:
+        import psutil
+
+        stats = psutil.net_if_stats()
+        addrs = psutil.net_if_addrs()
+        for iface, st in stats.items():
+            low = iface.lower()
+            if not st.isup or "loopback" in low or "virtual" in low or "bluetooth" in low or "wi-fi" in low or "wlan" in low:
+                continue
+            for a in addrs.get(iface, []):
+                if a.family == socket.AF_INET and a.address and not a.address.startswith("169.254.") and a.address != "127.0.0.1":
+                    return NetworkStatus(
+                        connected=True,
+                        kind="ethernet",
+                        ssid="Ethernet",
+                        signal=100,
+                        local_ip=a.address,
+                    )
+    except Exception as exc:
+        logging.debug("Ethernet check failed: %s", exc)
+
+    return NetworkStatus(connected=False, kind="none", ssid="", signal=0, local_ip=ip)
 
 
 def list_wifi_networks() -> list[tuple[str, int]]:
@@ -319,13 +361,58 @@ def get_input_language() -> str:
     return "A"
 
 
-def cycle_input_language() -> None:
+def get_installed_layout_count() -> int:
+    try:
+        user32.GetKeyboardLayoutList.argtypes = [ctypes.c_int, ctypes.c_void_p]
+        user32.GetKeyboardLayoutList.restype = ctypes.c_int
+        return max(0, int(user32.GetKeyboardLayoutList(0, None)))
+    except Exception:
+        return 1
+
+
+def cycle_input_language() -> bool:
+    """Cycle keyboard layout; returns False if only one layout is installed."""
+    if get_installed_layout_count() <= 1:
+        return False
     try:
         hwnd = user32.GetForegroundWindow()
         if hwnd:
             user32.PostMessageW(hwnd, WM_INPUTLANGCHANGEREQUEST, INPUTLANGCHANGE_FORWARD, 0)
+            return True
     except Exception:
         pass
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Windows Do Not Disturb / Notifications Toggle (Registry ToastEnabled + Settings)
+# ---------------------------------------------------------------------------
+_NOTIF_KEY = r"Software\Microsoft\Windows\CurrentVersion\PushNotifications"
+
+
+def get_dnd_state() -> bool:
+    """Return True if Windows Toast notifications are suppressed (DND ON)."""
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _NOTIF_KEY, 0, winreg.KEY_READ) as key:
+            val, _ = winreg.QueryValueEx(key, "ToastEnabled")
+            return int(val) == 0
+    except OSError:
+        return False
+
+
+def set_dnd_state(enabled: bool) -> bool:
+    """Toggle Windows ToastEnabled flag cleanly; returns True on success."""
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _NOTIF_KEY, 0, winreg.KEY_SET_VALUE) as key:
+            winreg.SetValueEx(key, "ToastEnabled", 0, winreg.REG_DWORD, 0 if enabled else 1)
+            return True
+    except OSError as exc:
+        logging.warning("Failed to set ToastEnabled DND state: %s", exc)
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -479,20 +566,28 @@ _APP_NAME_MAP: dict[str, str] = {
 }
 
 _LAST_APP_NAME = "Desktop"
+_LAST_APP_HWND = 0
 _OWN_PID = os.getpid()
 
+# Prime psutil CPU baseline once so the first readout is never a fake 0%
+try:
+    import psutil as _ps_init
+    _ps_init.cpu_percent(interval=None)
+except Exception:
+    pass
 
-def get_active_app_name() -> str:
-    """Return a clean short display name for the currently focused Windows app."""
-    global _LAST_APP_NAME
+
+def get_active_app_info() -> tuple[str, int]:
+    """Return (clean_name, hwnd) for the currently focused non-WinBar app."""
+    global _LAST_APP_NAME, _LAST_APP_HWND
     try:
         hwnd = user32.GetForegroundWindow()
         if not hwnd:
-            return _LAST_APP_NAME
+            return _LAST_APP_NAME, _LAST_APP_HWND
         pid = wintypes.DWORD(0)
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
         if not pid.value or pid.value == _OWN_PID:
-            return _LAST_APP_NAME
+            return _LAST_APP_NAME, _LAST_APP_HWND
 
         import psutil
 
@@ -500,45 +595,162 @@ def get_active_app_name() -> str:
         raw = proc.name()
         stem = os.path.splitext(raw)[0].strip()
         if not stem or stem.lower() in ("searchhost", "shellexperiencehost", "startmenuexperiencehost"):
-            return _LAST_APP_NAME
+            return _LAST_APP_NAME, _LAST_APP_HWND
         mapped = _APP_NAME_MAP.get(stem.lower())
         if mapped:
             _LAST_APP_NAME = mapped
         else:
             _LAST_APP_NAME = stem[:18].replace("_", " ").strip().title() or "Desktop"
-        return _LAST_APP_NAME
+        _LAST_APP_HWND = int(hwnd)
+        return _LAST_APP_NAME, _LAST_APP_HWND
     except Exception:
-        return _LAST_APP_NAME
+        return _LAST_APP_NAME, _LAST_APP_HWND
 
 
-_NET_PREV_BYTES: tuple[int, int, float] | None = None
+def get_active_app_name() -> str:
+    return get_active_app_info()[0]
+
+
+# Active Window actions (64-bit safe)
+user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.ShowWindow.restype = wintypes.BOOL
+user32.IsZoomed.argtypes = [wintypes.HWND]
+user32.IsZoomed.restype = wintypes.BOOL
+user32.SetWindowPos.argtypes = [
+    wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT
+]
+user32.SetWindowPos.restype = wintypes.BOOL
+user32.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+
+SW_MINIMIZE = 6
+SW_MAXIMIZE = 3
+SW_RESTORE = 9
+WM_CLOSE = 0x0010
+GWL_EXSTYLE = -20
+WS_EX_TOPMOST = 0x00000008
+HWND_TOPMOST = wintypes.HWND(-1)
+HWND_NOTOPMOST = wintypes.HWND(-2)
+SWP_NOMOVE = 0x0002
+SWP_NOSIZE = 0x0001
+SWP_NOACTIVATE = 0x0010
+
+
+def window_is_topmost(hwnd: int) -> bool:
+    if not hwnd:
+        return False
+    try:
+        return bool(user32.GetWindowLongPtrW(wintypes.HWND(hwnd), GWL_EXSTYLE) & WS_EX_TOPMOST)
+    except Exception:
+        return False
+
+
+def window_action(hwnd: int, action: str) -> None:
+    if not hwnd:
+        return
+    h = wintypes.HWND(hwnd)
+    try:
+        if action == "minimize":
+            user32.ShowWindow(h, SW_MINIMIZE)
+        elif action == "maximize":
+            user32.ShowWindow(h, SW_RESTORE if user32.IsZoomed(h) else SW_MAXIMIZE)
+        elif action == "topmost":
+            top = window_is_topmost(hwnd)
+            user32.SetWindowPos(h, HWND_NOTOPMOST if top else HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+        elif action == "close":
+            user32.PostMessageW(h, WM_CLOSE, 0, 0)
+    except Exception as exc:
+        logging.warning("Window action '%s' failed: %s", action, exc)
+
+
+def open_task_manager() -> None:
+    try:
+        subprocess.Popen(["taskmgr.exe"], creationflags=CREATE_NO_WINDOW)
+    except Exception:
+        pass
+
+
+_SHARED_NET_PREV: tuple[int, int, float] | None = None
+_SHARED_NET_START: tuple[int, int] | None = None
+
+
+def _sample_net_rates() -> tuple[float, float, int, int]:
+    """Single shared counter returning (rx_bps, tx_bps, session_rx_bytes, session_tx_bytes)."""
+    global _SHARED_NET_PREV, _SHARED_NET_START
+    import psutil
+
+    now = time.monotonic()
+    net = psutil.net_io_counters()
+    if not net:
+        return 0.0, 0.0, 0, 0
+    rx, tx = int(net.bytes_recv), int(net.bytes_sent)
+    if _SHARED_NET_START is None:
+        _SHARED_NET_START = (rx, tx)
+    srx = max(0, rx - _SHARED_NET_START[0])
+    stx = max(0, tx - _SHARED_NET_START[1])
+    if _SHARED_NET_PREV is None:
+        _SHARED_NET_PREV = (rx, tx, now)
+        return 0.0, 0.0, srx, stx
+    prx, ptx, pt = _SHARED_NET_PREV
+    dt = max(0.2, now - pt)
+    _SHARED_NET_PREV = (rx, tx, now)
+    return max(0.0, (rx - prx) / dt), max(0.0, (tx - ptx) / dt), srx, stx
+
+
+def _fmt_speed(bps: float) -> str:
+    if bps >= 1024 * 1024:
+        return f"{bps / (1024 * 1024):.1f}M"
+    if bps >= 1024:
+        return f"{bps / 1024:.0f}K"
+    return f"{bps:.0f}B"
 
 
 def get_system_stats_text() -> str:
-    """Return compact live CPU % · RAM % · download speed string."""
-    global _NET_PREV_BYTES
+    """Return compact live CPU % · RAM % string."""
     try:
-        import time
         import psutil
 
         cpu = int(round(psutil.cpu_percent(interval=None)))
         ram = int(round(psutil.virtual_memory().percent))
-        now = time.monotonic()
-        net = psutil.net_io_counters()
-        rx = net.bytes_recv if net else 0
-        speed_txt = ""
-        if _NET_PREV_BYTES is not None:
-            prev_rx, _, prev_t = _NET_PREV_BYTES
-            dt = max(0.1, now - prev_t)
-            bps = max(0.0, (rx - prev_rx) / dt)
-            if bps >= 1024 * 1024:
-                speed_txt = f"  ↓{bps / (1024 * 1024):.1f}M/s"
-            elif bps >= 1024:
-                speed_txt = f"  ↓{bps / 1024:.0f}K/s"
-        _NET_PREV_BYTES = (rx, net.bytes_sent if net else 0, now)
-        return f"CPU {cpu}%  RAM {ram}%{speed_txt}"
+        return f"CPU {cpu}%  RAM {ram}%"
     except Exception:
         return "CPU --%  RAM --%"
+
+
+def get_system_stats_detail() -> dict[str, str]:
+    """Return detailed CPU, RAM, and primary disk stats for the popover."""
+    try:
+        import psutil
+
+        cpu = int(round(psutil.cpu_percent(interval=None)))
+        vm = psutil.virtual_memory()
+        drive = os.environ.get("SystemDrive", "C:") + "\\"
+        du = psutil.disk_usage(drive)
+        return {
+            "cpu": f"{cpu}%",
+            "ram": f"{int(round(vm.percent))}%  ({vm.used / (1024**3):.1f} / {vm.total / (1024**3):.1f} GB)",
+            "disk": f"{du.free / (1024**3):.1f} GB free of {du.total / (1024**3):.0f} GB ({drive.rstrip(chr(92))})",
+            "procs": str(len(psutil.pids())),
+        }
+    except Exception:
+        return {"cpu": "--", "ram": "--", "disk": "--", "procs": "--"}
+
+
+def get_network_traffic_detail() -> tuple[str, dict[str, str]]:
+    """Return (short_bar_text, detail_dict)."""
+    try:
+        rx_bps, tx_bps, srx, stx = _sample_net_rates()
+        bar = f"↓{_fmt_speed(rx_bps)}  ↑{_fmt_speed(tx_bps)}"
+        detail = {
+            "down": f"{_fmt_speed(rx_bps)}/s",
+            "up": f"{_fmt_speed(tx_bps)}/s",
+            "session_rx": format_bytes(srx),
+            "session_tx": format_bytes(stx),
+            "ip": get_local_ip() or "Unavailable",
+        }
+        return bar, detail
+    except Exception:
+        return "↓0K  ↑0K", {"down": "0B/s", "up": "0B/s", "session_rx": "0 B", "session_tx": "0 B", "ip": "--"}
 
 
 # ---------------------------------------------------------------------------
@@ -605,6 +817,25 @@ def set_keep_awake(enabled: bool) -> None:
 # ---------------------------------------------------------------------------
 # Per-App Audio Sessions (pycaw mixer)
 # ---------------------------------------------------------------------------
+def _clean_audio_name(raw_name: str) -> str:
+    stem = os.path.splitext(raw_name)[0].strip().strip(".")
+    low = stem.lower()
+    if low in _APP_NAME_MAP:
+        return _APP_NAME_MAP[low]
+    if "microsoft.media" in low or "zunemusic" in low:
+        return "Media Player"
+    if "zunevideo" in low:
+        return "Movies & TV"
+    if "shellexperience" in low:
+        return "Windows Shell"
+    if "." in stem:
+        # Take the cleanest segment instead of leaving "Microsoft.Media."
+        parts = [p for p in stem.split(".") if p and p.lower() != "microsoft"]
+        if parts:
+            stem = parts[-1]
+    return stem[:16].replace("_", " ").strip().title() or "App"
+
+
 def get_audio_sessions() -> list[tuple[str, int, int]]:
     """Return list of (app_display_name, pid, volume_percent) for active audio apps."""
     result: list[tuple[str, int, int]] = []
@@ -620,12 +851,11 @@ def get_audio_sessions() -> list[tuple[str, int, int]]:
             if pid in seen or pid == _OWN_PID:
                 continue
             seen.add(pid)
-            name = os.path.splitext(proc.name())[0]
-            label = _APP_NAME_MAP.get(name.lower(), name[:16].title())
+            label = _clean_audio_name(proc.name())
             vol = int(round(session.SimpleAudioVolume.GetMasterVolume() * 100))
             result.append((label, pid, max(0, min(100, vol))))
-    except Exception:
-        pass
+    except Exception as exc:
+        logging.debug("get_audio_sessions failed: %s", exc)
     return result[:6]
 
 
@@ -801,38 +1031,8 @@ def get_key_locks() -> tuple[bool, bool]:
 # ---------------------------------------------------------------------------
 # Network Traffic (separate ↓ / ↑ live throughput string)
 # ---------------------------------------------------------------------------
-_TRAFFIC_PREV: tuple[int, int, float] | None = None
-
-
 def get_network_traffic_text() -> str:
-    global _TRAFFIC_PREV
-    try:
-        import time
-        import psutil
-
-        now = time.monotonic()
-        net = psutil.net_io_counters()
-        if not net:
-            return "↓0K  ↑0K"
-        rx, tx = int(net.bytes_recv), int(net.bytes_sent)
-        if _TRAFFIC_PREV is None:
-            _TRAFFIC_PREV = (rx, tx, now)
-            return "↓0K  ↑0K"
-        prx, ptx, pt = _TRAFFIC_PREV
-        dt = max(0.2, now - pt)
-        _TRAFFIC_PREV = (rx, tx, now)
-
-        def _fmt(bps: float) -> str:
-            bps = max(0.0, bps)
-            if bps >= 1024 * 1024:
-                return f"{bps / (1024 * 1024):.1f}M"
-            if bps >= 1024:
-                return f"{bps / 1024:.0f}K"
-            return f"{bps:.0f}B"
-
-        return f"↓{_fmt((rx - prx) / dt)}  ↑{_fmt((tx - ptx) / dt)}"
-    except Exception:
-        return "↓0K  ↑0K"
+    return get_network_traffic_detail()[0]
 
 
 # ---------------------------------------------------------------------------
@@ -875,28 +1075,53 @@ def set_power_plan(guid: str) -> None:
 # ---------------------------------------------------------------------------
 # Weather (wttr.in lightweight JSON — zero API keys needed)
 # ---------------------------------------------------------------------------
-def get_weather_summary() -> tuple[str, str]:
-    """Return (short_temp_str, detail_str) e.g. ('24°', 'Clear · Feels 25° · Humidity 52%')."""
+def load_cached_weather(unit: str = "C") -> tuple[str, str]:
     try:
-        import json
+        if WEATHER_CACHE_FILE.exists():
+            data = json.loads(WEATHER_CACHE_FILE.read_text(encoding="utf-8"))
+            return _format_weather(data, unit)
+    except Exception:
+        pass
+    return "--°", "Loading weather…"
+
+
+def _format_weather(data: dict, unit: str = "C") -> tuple[str, str]:
+    cur = data["current_condition"][0]
+    if unit.upper() == "F":
+        temp = cur.get("temp_F", "--")
+        feels = cur.get("FeelsLikeF", temp)
+        u_lbl = "°F"
+    else:
+        temp = cur.get("temp_C", "--")
+        feels = cur.get("FeelsLikeC", temp)
+        u_lbl = "°C"
+    hum = cur.get("humidity", "--")
+    desc = cur.get("weatherDesc", [{}])[0].get("value", "").strip()
+    area = data.get("nearest_area", [{}])[0].get("areaName", [{}])[0].get("value", "")
+    detail = f"{area}: {desc} · Feels {feels}{u_lbl} · Humidity {hum}%" if area else f"{desc} · Feels {feels}{u_lbl}"
+    return f"{temp}°", detail
+
+
+def get_weather_summary(unit: str = "C") -> tuple[str, str]:
+    """Fetch & locally cache weather from wttr.in (zero API keys)."""
+    try:
         import urllib.request
 
         req = urllib.request.Request(
             "https://wttr.in/?format=j1",
             headers={"User-Agent": "WinBar/1.0"},
         )
-        with urllib.request.urlopen(req, timeout=4.0) as resp:
+        with urllib.request.urlopen(req, timeout=4.5) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-        cur = data["current_condition"][0]
-        temp = cur.get("temp_C", "--")
-        feels = cur.get("FeelsLikeC", temp)
-        hum = cur.get("humidity", "--")
-        desc = cur.get("weatherDesc", [{}])[0].get("value", "").strip()
-        area = data.get("nearest_area", [{}])[0].get("areaName", [{}])[0].get("value", "")
-        detail = f"{area}: {desc} · Feels {feels}°C · Humidity {hum}%" if area else f"{desc} · Feels {feels}°C"
-        return f"{temp}°", detail
-    except Exception:
-        return "--°", "Weather unavailable"
+        try:
+            CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            WEATHER_CACHE_FILE.write_text(json.dumps(data), encoding="utf-8")
+        except Exception:
+            pass
+        return _format_weather(data, unit)
+    except Exception as exc:
+        logging.debug("Weather fetch failed: %s", exc)
+        return load_cached_weather(unit)
 
 
 # ---------------------------------------------------------------------------

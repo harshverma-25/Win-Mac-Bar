@@ -1,8 +1,10 @@
-"""WinBar configuration manager with live Qt change notifications."""
+"""WinBar configuration manager with 4-zone layout, key-diff signals, and safe migration."""
 
 from __future__ import annotations
 
+import datetime
 import json
+import logging
 import sys
 import winreg
 from copy import deepcopy
@@ -16,53 +18,56 @@ CONFIG_FILE = CONFIG_DIR / "config.json"
 RUN_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_REG_NAME = "WinBar"
 
-# Human-readable metadata for every supported widget.
+# Human-readable metadata and accurate unique icons for every supported widget.
 WIDGET_CATALOG: dict[str, dict[str, str]] = {
-    "active_app": {"label": "Active App", "desc": "Currently focused app name in bold (left side)", "icon": "airplay"},
+    "active_app": {"label": "Active App", "desc": "Focused app name with window actions menu", "icon": "app_window"},
     "user": {"label": "User Profile", "desc": "Windows account avatar with Lock & Power menu", "icon": "user"},
-    "language": {"label": "Input Source", "desc": "Keyboard layout badge (A / EN) & switcher", "icon": "airplay"},
-    "media": {"label": "Now Playing", "desc": "Play/pause icon & media controls popup", "icon": "media_play"},
-    "sys_stats": {"label": "System Stats", "desc": "Compact CPU / RAM % & live network speed", "icon": "activity"},
-    "net_traffic": {"label": "Network Traffic", "desc": "Live download & upload speed (↓ / ↑)", "icon": "activity"},
-    "display": {"label": "Display & Brightness", "desc": "Brightness slider, Night Light & projection", "icon": "sun"},
-    "keep_awake": {"label": "Keep Awake", "desc": "Caffeine toggle with timed durations", "icon": "coffee"},
-    "screenshot": {"label": "Screenshot", "desc": "Region snip, full-screen capture & recorder", "icon": "camera"},
-    "clipboard": {"label": "Clipboard History", "desc": "Recent copied text items with click-to-copy", "icon": "clipboard"},
+    "language": {"label": "Input Source", "desc": "Keyboard layout badge (A / HI) & switcher", "icon": "keyboard"},
+    "media": {"label": "Now Playing", "desc": "Play/pause icon & media controls popover", "icon": "media_play"},
+    "sys_stats": {"label": "System Stats", "desc": "Compact CPU, RAM & disk summary + popover", "icon": "activity"},
+    "net_traffic": {"label": "Network Traffic", "desc": "Live download/upload speed + session totals", "icon": "net_speed"},
+    "display": {"label": "Display", "desc": "Brightness slider, Night Light & projection", "icon": "sun"},
+    "keep_awake": {"label": "Keep Awake", "desc": "Prevent sleep indefinitely or on a timer", "icon": "coffee"},
+    "screenshot": {"label": "Screenshot", "desc": "Region snip, Snipping Tool & recorder", "icon": "camera"},
+    "clipboard": {"label": "Clipboard", "desc": "Last 20 copied text items with click-to-copy", "icon": "clipboard"},
     "timer": {"label": "Timer / Pomodoro", "desc": "Countdown timer & 25m Pomodoro presets", "icon": "timer"},
-    "notes": {"label": "Quick Notes", "desc": "Local markdown scratchpad", "icon": "notes"},
-    "weather": {"label": "Weather", "desc": "Live temperature & conditions (cached)", "icon": "cloud"},
-    "power_plan": {"label": "Power Plan", "desc": "Switch Power Saver, Balanced & Performance", "icon": "bolt"},
-    "recycle_bin": {"label": "Recycle Bin", "desc": "Deleted count/size & one-click Empty", "icon": "trash"},
-    "capslock": {"label": "Caps / Num Lock", "desc": "Subtle badge shown only when active", "icon": "lock"},
-    "dnd": {"label": "Focus / DND", "desc": "Do Not Disturb moon toggle", "icon": "dnd"},
+    "notes": {"label": "Quick Notes", "desc": "Auto-saved local markdown scratchpad", "icon": "notes"},
+    "weather": {"label": "Weather", "desc": "Live temperature & conditions (cached locally)", "icon": "cloud"},
+    "power_plan": {"label": "Power Plan", "desc": "Switch Windows power plans", "icon": "bolt"},
+    "recycle_bin": {"label": "Recycle Bin", "desc": "Deleted item count/size & one-click Empty", "icon": "trash"},
+    "capslock": {"label": "Caps / Num Lock", "desc": "Badge shown only when Caps or Num Lock is ON", "icon": "key_lock"},
+    "dnd": {"label": "Focus / DND", "desc": "Windows Do Not Disturb / Focus status toggle", "icon": "dnd"},
     "bluetooth": {"label": "Bluetooth", "desc": "Bluetooth status & device settings", "icon": "bluetooth"},
-    "volume": {"label": "Sound / Volume", "desc": "Speaker icon, scroll & slider popup", "icon": "volume_high"},
-    "battery": {"label": "Battery", "desc": "Dynamic battery icon, optional % & info", "icon": "battery"},
-    "wifi": {"label": "Wi-Fi", "desc": "Signal strength icon & network popup", "icon": "wifi_3"},
-    "search": {"label": "Spotlight Search", "desc": "Quick app & web launcher overlay", "icon": "search"},
-    "overflow": {"label": "Hidden Items (•••)", "desc": "Dropdown for widgets placed in Hidden", "icon": "overflow"},
-    "control_center": {"label": "Control Center", "desc": "macOS tiles, brightness & volume sliders", "icon": "control_center"},
+    "volume": {"label": "Sound / Volume", "desc": "Master slider, scroll & per-app mixer", "icon": "volume_high"},
+    "battery": {"label": "Battery", "desc": "Monochrome fill, charging bolt & optional %", "icon": "battery"},
+    "wifi": {"label": "Wi-Fi / Ethernet", "desc": "Signal or wired icon, scan & local IP copy", "icon": "wifi_3"},
+    "search": {"label": "Spotlight Search", "desc": "Apps, math & commands (Alt+Space)", "icon": "search"},
+    "overflow": {"label": "Overflow (•••)", "desc": "Dropdown holding widgets placed in Overflow", "icon": "overflow"},
+    "control_center": {"label": "Control Center", "desc": "Quick tiles, Display & Sound sliders", "icon": "control_center"},
     "clock": {"label": "Date & Time", "desc": "Clock & interactive monthly calendar", "icon": "clock"},
 }
 
+LAYOUT_ZONES = ("left", "right", "overflow", "disabled")
+
 DEFAULT_CONFIG: dict[str, Any] = {
     "bar_style": "floating",  # "docked" | "floating" | "islands"
-    "bar_height": 30,
-    "corner_radius": 10,
-    "blur_strength": 75,  # 0..100
+    "theme_mode": "auto",  # "auto" | "dark" | "light"
+    "corner_style": "rounded",  # "sharp" | "soft" | "rounded"
+    "bar_height": 29,
     "item_spacing": 2,
-    "bar_opacity": 0.48,  # lower tint so real Acrylic blur shines through cleanly
-    "accent_color": "system",  # "system" or hex like "#0A84FF"
+    "bar_opacity": 0.48,
+    "accent_color": "system",  # "system" or "#RRGGBB"
     "adaptive_contrast": False,
+    "font_family": "SF Pro Text",
+    "font_size": 12.5,
     "show_battery_percent": True,
+    "weather_unit": "C",  # "C" | "F"
     "clock_24h": False,
     "clock_show_weekday": True,
     "clock_show_date": True,
     "clock_show_seconds": False,
     "auto_hide_fullscreen": True,
     "reserve_screen_space": True,
-    "font_family": "SF Pro Text",
-    "font_size": 13,
     "layout": {
         "left": [
             "active_app",
@@ -79,19 +84,33 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "control_center",
             "clock",
         ],
-        "hidden": [
-            "sys_stats",
-            "language",
+        "overflow": [
+            "display",
+            "keep_awake",
+            "screenshot",
+            "clipboard",
+            "timer",
+            "notes",
+            "weather",
+        ],
+        "disabled": [
             "user",
+            "language",
+            "sys_stats",
+            "net_traffic",
+            "power_plan",
+            "recycle_bin",
+            "capslock",
         ],
     },
 }
 
 
 class ConfigManager(QObject):
-    """Singleton configuration store emitting `changed` on every update."""
+    """Singleton configuration store emitting both `changed` and diffed `keys_changed`."""
 
     changed = pyqtSignal(dict)
+    keys_changed = pyqtSignal(dict, set)
 
     def __init__(self) -> None:
         super().__init__()
@@ -105,12 +124,26 @@ class ConfigManager(QObject):
             if key in merged:
                 merged[key] = value
 
-        # Ensure every known widget appears exactly once across left/right/hidden.
-        layout = {"left": [], "right": [], "hidden": []}
-        seen: set[str] = set()
+        # Migrate legacy corner_radius int -> honest Win11 corner_style
+        if "corner_style" not in raw and "corner_radius" in raw:
+            try:
+                rad = int(raw["corner_radius"])
+                merged["corner_style"] = "sharp" if rad <= 0 else ("soft" if rad <= 6 else "rounded")
+            except Exception:
+                pass
+
+        # Migrate legacy 3-zone layout (hidden -> overflow / disabled)
         raw_layout = raw.get("layout") if isinstance(raw.get("layout"), dict) else DEFAULT_CONFIG["layout"]
-        for zone in ("left", "right", "hidden"):
-            items = raw_layout.get(zone, [])
+        layout: dict[str, list[str]] = {z: [] for z in LAYOUT_ZONES}
+        seen: set[str] = set()
+
+        zone_sources = [
+            ("left", raw_layout.get("left", [])),
+            ("right", raw_layout.get("right", [])),
+            ("overflow", raw_layout.get("overflow", raw_layout.get("hidden", []))),
+            ("disabled", raw_layout.get("disabled", [])),
+        ]
+        for zone, items in zone_sources:
             if not isinstance(items, list):
                 continue
             for wid in items:
@@ -118,22 +151,40 @@ class ConfigManager(QObject):
                     layout[zone].append(wid)
                     seen.add(wid)
 
+        # Place newly added widgets cleanly in disabled (never cluttering Overflow unexpectedly!)
         for wid in WIDGET_CATALOG:
             if wid not in seen:
                 if wid == "active_app":
                     layout["left"].insert(0, wid)
                 else:
-                    layout["hidden"].append(wid)
+                    layout["disabled"].append(wid)
 
         if merged["bar_style"] not in ("docked", "floating", "islands"):
             merged["bar_style"] = "floating"
+        if merged["theme_mode"] not in ("auto", "dark", "light"):
+            merged["theme_mode"] = "auto"
+        if merged["corner_style"] not in ("sharp", "soft", "rounded"):
+            merged["corner_style"] = "rounded"
+        if merged["weather_unit"] not in ("C", "F"):
+            merged["weather_unit"] = "C"
+
         merged["layout"] = layout
-        merged["bar_height"] = max(24, min(40, int(merged["bar_height"])))
-        merged["corner_radius"] = max(0, min(18, int(merged["corner_radius"])))
-        merged["blur_strength"] = max(0, min(100, int(merged["blur_strength"])))
-        merged["item_spacing"] = max(0, min(16, int(merged["item_spacing"])))
-        merged["bar_opacity"] = max(0.15, min(1.0, float(merged["bar_opacity"])))
-        merged["font_size"] = max(11, min(16, int(merged["font_size"])))
+        try:
+            merged["bar_height"] = max(24, min(40, int(merged["bar_height"])))
+        except Exception:
+            merged["bar_height"] = 29
+        try:
+            merged["item_spacing"] = max(0, min(14, int(merged["item_spacing"])))
+        except Exception:
+            merged["item_spacing"] = 2
+        try:
+            merged["bar_opacity"] = max(0.15, min(1.0, float(merged["bar_opacity"])))
+        except Exception:
+            merged["bar_opacity"] = 0.48
+        try:
+            merged["font_size"] = max(11.0, min(15.0, float(merged["font_size"])))
+        except Exception:
+            merged["font_size"] = 12.5
         return merged
 
     def _load(self) -> dict[str, Any]:
@@ -143,15 +194,14 @@ class ConfigManager(QObject):
                     raw = json.load(fh)
                 if isinstance(raw, dict):
                     return self._sanitize(raw)
-            except Exception:
-                # Back up corrupt config instead of silently discarding the user's file
-                import datetime
+            except Exception as exc:
+                logging.warning("Corrupt config.json backed up: %s", exc)
                 try:
                     stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
                     backup = CONFIG_DIR / f"config.corrupt.{stamp}.json"
                     CONFIG_FILE.replace(backup)
                 except Exception:
-                    pass
+                    logging.warning("Failed to back up corrupt config.json", exc_info=True)
         return deepcopy(DEFAULT_CONFIG)
 
     def save(self) -> None:
@@ -160,7 +210,7 @@ class ConfigManager(QObject):
             with CONFIG_FILE.open("w", encoding="utf-8") as fh:
                 json.dump(self._data, fh, indent=2)
         except Exception:
-            pass
+            logging.warning("Failed to save config.json", exc_info=True)
 
     @property
     def data(self) -> dict[str, Any]:
@@ -170,25 +220,86 @@ class ConfigManager(QObject):
         return self._data.get(key, default)
 
     def update(self, **kwargs: Any) -> None:
+        dirty: set[str] = set()
         for key, value in kwargs.items():
+            if self._data.get(key) != value:
+                dirty.add(key)
             self._data[key] = value
         self._data = self._sanitize(self._data)
         self.save()
-        self.changed.emit(self._data)
+        if dirty:
+            self.keys_changed.emit(self._data, dirty)
+            self.changed.emit(self._data)
 
-    def set_layout(self, left: list[str], right: list[str], hidden: list[str]) -> None:
+    def set_layout(
+        self,
+        left: list[str],
+        right: list[str],
+        overflow: list[str],
+        disabled: list[str],
+    ) -> None:
         self._data["layout"] = {
             "left": list(left),
             "right": list(right),
-            "hidden": list(hidden),
+            "overflow": list(overflow),
+            "disabled": list(disabled),
         }
         self._data = self._sanitize(self._data)
         self.save()
+        self.keys_changed.emit(self._data, {"layout"})
         self.changed.emit(self._data)
+
+    def move_widget(self, wid: str, target_zone: str, index: int | None = None) -> None:
+        if wid not in WIDGET_CATALOG or target_zone not in LAYOUT_ZONES:
+            return
+        cur = {z: list(self._data["layout"].get(z, [])) for z in LAYOUT_ZONES}
+        for z in LAYOUT_ZONES:
+            if wid in cur[z]:
+                cur[z].remove(wid)
+        if index is None or index < 0 or index > len(cur[target_zone]):
+            cur[target_zone].append(wid)
+        else:
+            cur[target_zone].insert(index, wid)
+        self.set_layout(cur["left"], cur["right"], cur["overflow"], cur["disabled"])
+
+    def reorder_widget(self, wid: str, delta: int) -> None:
+        cur = {z: list(self._data["layout"].get(z, [])) for z in LAYOUT_ZONES}
+        for z in LAYOUT_ZONES:
+            if wid in cur[z]:
+                idx = cur[z].index(wid)
+                new_idx = max(0, min(len(cur[z]) - 1, idx + delta))
+                if new_idx != idx:
+                    cur[z].pop(idx)
+                    cur[z].insert(new_idx, wid)
+                    self.set_layout(cur["left"], cur["right"], cur["overflow"], cur["disabled"])
+                return
+
+    def export_to(self, path: Path) -> bool:
+        try:
+            path.write_text(json.dumps(self._data, indent=2), encoding="utf-8")
+            return True
+        except Exception:
+            logging.warning("Failed to export config to %s", path, exc_info=True)
+            return False
+
+    def import_from(self, path: Path) -> bool:
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                return False
+            self._data = self._sanitize(raw)
+            self.save()
+            self.keys_changed.emit(self._data, set(self._data.keys()))
+            self.changed.emit(self._data)
+            return True
+        except Exception:
+            logging.warning("Failed to import config from %s", path, exc_info=True)
+            return False
 
     def reset_defaults(self) -> None:
         self._data = deepcopy(DEFAULT_CONFIG)
         self.save()
+        self.keys_changed.emit(self._data, set(self._data.keys()))
         self.changed.emit(self._data)
 
     @staticmethod
@@ -215,4 +326,4 @@ class ConfigManager(QObject):
                     except FileNotFoundError:
                         pass
         except OSError:
-            pass
+            logging.warning("Failed to toggle startup registry key", exc_info=True)

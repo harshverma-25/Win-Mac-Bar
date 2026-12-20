@@ -258,32 +258,56 @@ class WifiPopup(MacPopup):
 
     def __init__(self, tokens: MacThemeTokens, status: NetworkStatus, parent: QWidget | None = None) -> None:
         super().__init__(tokens, width=285, parent=parent)
-        self.body.addWidget(_label("Wi-Fi", tokens.fg, 13, bold=True))
+        title = "Ethernet" if status.kind == "ethernet" else "Wi-Fi"
+        self.body.addWidget(_label(title, tokens.fg, 13, bold=True))
 
-        sub = f"Connected to {status.ssid}  ({status.signal}%)" if status.connected else "Not connected"
+        if status.connected and status.kind == "ethernet":
+            sub = "Connected via Ethernet cable"
+        elif status.connected:
+            sub = f"Connected to {status.ssid}  ({status.signal}%)"
+        else:
+            sub = "Not connected"
         self.body.addWidget(_label(sub, tokens.fg_muted, 12))
+
+        if status.local_ip:
+            ip_btn = QPushButton(f"  Copy Local IP ({status.local_ip})")
+            ip_btn.setIcon(render_svg_icon("clipboard", tokens.fg, 14))
+            ip_btn.setStyleSheet(_action_row_style(tokens))
+            ip_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+
+            def _copy_ip(val: str = status.local_ip) -> None:
+                from PyQt6.QtGui import QGuiApplication
+                cb = QGuiApplication.clipboard()
+                if cb is not None:
+                    cb.setText(val)
+                self.close()
+
+            ip_btn.clicked.connect(_copy_ip)
+            self.body.addWidget(ip_btn)
 
         self._net_box = QVBoxLayout()
         self._net_box.setSpacing(2)
-        self._loading = _label("Scanning networks…", tokens.fg_muted, 11)
-        self._net_box.addWidget(self._loading)
-        self.body.addLayout(self._net_box)
+        if status.kind != "ethernet":
+            self._loading = _label("Scanning networks…", tokens.fg_muted, 11)
+            self._net_box.addWidget(self._loading)
+            self.body.addLayout(self._net_box)
+            self._networks_loaded.connect(self._populate_networks)
+
+            def _scan() -> None:
+                nets = list_wifi_networks()
+                if not sip.isdeleted(self):
+                    self._networks_loaded.emit(nets)
+
+            threading.Thread(target=_scan, daemon=True).start()
+        else:
+            self._loading = None
 
         more = QPushButton("  Network Settings…")
         more.setIcon(render_svg_icon("settings", tokens.fg, 14))
         more.setStyleSheet(_action_row_style(tokens))
         more.setCursor(Qt.CursorShape.PointingHandCursor)
-        more.clicked.connect(lambda: (self.close(), open_windows_settings("ms-settings:network-wifi")))
+        more.clicked.connect(lambda: (self.close(), open_windows_settings("ms-settings:network")))
         self.body.addWidget(more)
-
-        self._networks_loaded.connect(self._populate_networks)
-
-        def _scan() -> None:
-            nets = list_wifi_networks()
-            if not sip.isdeleted(self):
-                self._networks_loaded.emit(nets)
-
-        threading.Thread(target=_scan, daemon=True).start()
 
     def _populate_networks(self, nets: list[tuple[str, int]]) -> None:
         if sip.isdeleted(self):
@@ -354,6 +378,8 @@ class BatteryPopup(MacPopup):
 # Volume Popup
 # ---------------------------------------------------------------------------
 class VolumePopup(MacPopup):
+    _sessions_loaded = pyqtSignal(list)
+
     def __init__(
         self,
         tokens: MacThemeTokens,
@@ -361,7 +387,7 @@ class VolumePopup(MacPopup):
         on_volume_changed: Callable[[int], None],
         parent: QWidget | None = None,
     ) -> None:
-        super().__init__(tokens, width=268, parent=parent)
+        super().__init__(tokens, width=272, parent=parent)
         vol, muted = volume_ctrl.get_state()
         hdr = QHBoxLayout()
         hdr.addWidget(_label("Sound", tokens.fg, 13, bold=True))
@@ -383,27 +409,23 @@ class VolumePopup(MacPopup):
         slider.valueChanged.connect(_on_change)
         self.body.addWidget(slider)
 
-        # Compact per-app mixer sliders (pycaw AudioUtilities.GetAllSessions)
-        sessions = get_audio_sessions()
-        if sessions:
-            self.body.addWidget(_label("Apps", tokens.fg_muted, 11, bold=True))
-            for app_name, pid, app_vol in sessions[:4]:
-                row = QHBoxLayout()
-                row.setSpacing(8)
-                nm = _label(app_name, tokens.fg, 11)
-                nm.setFixedWidth(74)
-                s_app = QSlider(Qt.Orientation.Horizontal)
-                s_app.setRange(0, 100)
-                s_app.setValue(app_vol)
-                s_app.setStyleSheet(_slider_style(tokens))
-                vl = _label(f"{app_vol}%", tokens.fg_muted, 10)
-                vl.setFixedWidth(30)
-                vl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-                s_app.valueChanged.connect(lambda v, p_id=pid, lbl=vl: (lbl.setText(f"{v}%"), set_app_session_volume(p_id, v)))
-                row.addWidget(nm)
-                row.addWidget(s_app, 1)
-                row.addWidget(vl)
-                self.body.addLayout(row)
+        # Load per-app mixer asynchronously so Volume popup opens instantaneously
+        self._apps_box = QVBoxLayout()
+        self._apps_box.setSpacing(5)
+        self.body.addLayout(self._apps_box)
+        self._sessions_loaded.connect(self._populate_sessions)
+
+        def _load_sessions() -> None:
+            import comtypes
+            try:
+                comtypes.CoInitialize()
+            except Exception:
+                pass
+            sessions = get_audio_sessions()
+            if not sip.isdeleted(self):
+                self._sessions_loaded.emit(sessions)
+
+        threading.Thread(target=_load_sessions, daemon=True).start()
 
         mute_btn = QPushButton("  Unmute" if muted else "  Mute")
         mute_btn.setIcon(render_svg_icon("volume_high" if muted else "volume_mute", tokens.fg, 15))
@@ -418,6 +440,29 @@ class VolumePopup(MacPopup):
         snd_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         snd_btn.clicked.connect(lambda: (self.close(), open_windows_settings("ms-settings:sound")))
         self.body.addWidget(snd_btn)
+
+    def _populate_sessions(self, sessions: list[tuple[str, int, int]]) -> None:
+        if sip.isdeleted(self) or not sessions:
+            return
+        self._apps_box.addWidget(_label("Apps", self.tokens.fg_muted, 11, bold=True))
+        for app_name, pid, app_vol in sessions[:4]:
+            row = QHBoxLayout()
+            row.setSpacing(8)
+            nm = _label(app_name, self.tokens.fg, 11)
+            nm.setFixedWidth(84)
+            s_app = QSlider(Qt.Orientation.Horizontal)
+            s_app.setRange(0, 100)
+            s_app.setValue(app_vol)
+            s_app.setStyleSheet(_slider_style(self.tokens))
+            vl = _label(f"{app_vol}%", self.tokens.fg_muted, 10)
+            vl.setFixedWidth(30)
+            vl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            s_app.valueChanged.connect(lambda v, p_id=pid, lbl=vl: (lbl.setText(f"{v}%"), set_app_session_volume(p_id, v)))
+            row.addWidget(nm)
+            row.addWidget(s_app, 1)
+            row.addWidget(vl)
+            self._apps_box.addLayout(row)
+        self.adjustSize()
 
 
 # ---------------------------------------------------------------------------
@@ -656,17 +701,25 @@ class OverflowPopup(MacPopup):
     def __init__(
         self,
         tokens: MacThemeTokens,
-        hidden_ids: list[str],
-        labels: dict[str, str],
+        overflow_ids: list[str],
+        catalog: dict[str, dict[str, str]],
         on_trigger: Callable[[str], None],
         parent: QWidget | None = None,
     ) -> None:
-        super().__init__(tokens, width=220, parent=parent)
-        if not hidden_ids:
-            self.body.addWidget(_label("No hidden items", tokens.fg_muted, 12))
+        super().__init__(tokens, width=230, parent=parent)
+        if not overflow_ids:
+            self.body.addWidget(_label("No items in Overflow", tokens.fg_muted, 12))
+            self.body.addWidget(_label("Add widgets via Settings → Layout", tokens.fg_muted, 11))
             return
-        for wid in hidden_ids:
-            btn = QPushButton(f"  {labels.get(wid, wid)}")
+        for wid in overflow_ids:
+            meta = catalog.get(wid, {"label": wid, "icon": "overflow"})
+            btn = QPushButton(f"  {meta.get('label', wid)}")
+            if wid == "battery":
+                from PyQt6.QtGui import QIcon
+                from winbar.icons import render_battery_pixmap
+                btn.setIcon(QIcon(render_battery_pixmap(80, tokens.fg, charging=False, dpr=2.0)))
+            else:
+                btn.setIcon(render_svg_icon(meta.get("icon", "overflow"), tokens.fg, 15))
             btn.setStyleSheet(_action_row_style(tokens))
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.clicked.connect(lambda _, w=wid: (self.close(), on_trigger(w)))
