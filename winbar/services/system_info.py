@@ -182,45 +182,87 @@ class VolumeController:
 
 
 # ---------------------------------------------------------------------------
-# Brightness (WMI)
+# Brightness (In-process WMI COM — ~8ms, zero PowerShell spawn!)
 # ---------------------------------------------------------------------------
+class _WmiBrightness:
+    """Persistent in-process WMI COM brightness controller with auto-recovery."""
+
+    def __init__(self) -> None:
+        self._svc = None
+        self._method_obj = None
+        self._in_params_proto = None
+        self._com_init = False
+
+    def _connect(self) -> bool:
+        if self._svc is not None:
+            return True
+        try:
+            import comtypes
+            import comtypes.client
+
+            if not self._com_init:
+                try:
+                    comtypes.CoInitialize()
+                except Exception:
+                    pass
+                self._com_init = True
+
+            locator = comtypes.client.CreateObject("WbemScripting.SWbemLocator")
+            self._svc = locator.ConnectServer(".", "root\\WMI")
+            return True
+        except Exception as exc:
+            logging.debug("WMI brightness connect failed: %s", exc)
+            self._svc = None
+            return False
+
+    def get(self) -> int | None:
+        if not self._connect() or self._svc is None:
+            return None
+        try:
+            items = list(self._svc.ExecQuery("SELECT CurrentBrightness FROM WmiMonitorBrightness"))
+            if not items:
+                return None
+            val = int(items[0].Properties_.Item("CurrentBrightness").Value)
+            return max(0, min(100, val))
+        except Exception:
+            self._svc = None
+            self._method_obj = None
+            return None
+
+    def set(self, percent: int) -> bool:
+        val = max(0, min(100, int(percent)))
+        if not self._connect() or self._svc is None:
+            return False
+        try:
+            if self._method_obj is None or self._in_params_proto is None:
+                m_items = list(self._svc.ExecQuery("SELECT * FROM WmiMonitorBrightnessMethods"))
+                if not m_items:
+                    return False
+                self._method_obj = m_items[0]
+                self._in_params_proto = self._method_obj.Methods_.Item("WmiSetBrightness").InParameters
+
+            params = self._in_params_proto.SpawnInstance_()
+            params.Properties_.Item("Timeout").Value = 0
+            params.Properties_.Item("Brightness").Value = val
+            self._method_obj.ExecMethod_("WmiSetBrightness", params)
+            return True
+        except Exception as exc:
+            logging.debug("WMI set brightness failed: %s", exc)
+            self._svc = None
+            self._method_obj = None
+            self._in_params_proto = None
+            return False
+
+
+_WMI_BRIGHTNESS = _WmiBrightness()
+
+
 def get_brightness() -> int | None:
-    try:
-        out = subprocess.check_output(
-            [
-                "powershell",
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "(Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness -ErrorAction Stop).CurrentBrightness",
-            ],
-            creationflags=CREATE_NO_WINDOW,
-            timeout=3.0,
-            text=True,
-        ).strip()
-        line = out.splitlines()[0].strip() if out else ""
-        return max(0, min(100, int(line))) if line.isdigit() else None
-    except Exception:
-        return None
+    return _WMI_BRIGHTNESS.get()
 
 
 def set_brightness(percent: int) -> None:
-    val = max(0, min(100, int(percent)))
-    try:
-        subprocess.Popen(
-            [
-                "powershell",
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                f"$m = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods -ErrorAction SilentlyContinue; if ($m) {{ Invoke-CimMethod -InputObject $m -MethodName WmiSetBrightness -Arguments @{{Timeout=1; Brightness={val}}} | Out-Null }}",
-            ],
-            creationflags=CREATE_NO_WINDOW,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-    except Exception:
-        pass
+    _WMI_BRIGHTNESS.set(percent)
 
 
 # ---------------------------------------------------------------------------

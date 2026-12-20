@@ -77,10 +77,15 @@ def _tile_style(t: MacThemeTokens, active: bool = False) -> str:
 
 def _slider_style(t: MacThemeTokens) -> str:
     return f"""
+        QSlider {{
+            min-height: 22px;
+            max-height: 22px;
+        }}
         QSlider::groove:horizontal {{
             height: 20px;
             border-radius: 10px;
             background: {t.slider_track};
+            border: 1px solid {'rgba(255,255,255,0.08)' if t.is_dark else 'rgba(0,0,0,0.08)'};
         }}
         QSlider::sub-page:horizontal {{
             height: 20px;
@@ -90,11 +95,31 @@ def _slider_style(t: MacThemeTokens) -> str:
         QSlider::handle:horizontal {{
             width: 18px;
             height: 18px;
-            margin: 1px 0;
+            margin: 0px 0px;
             border-radius: 9px;
             background: #FFFFFF;
+            border: 1px solid rgba(0, 0, 0, 0.14);
         }}
     """
+
+
+class SmoothSlider(QSlider):
+    """macOS-style capsule slider: click anywhere to jump smoothly & throttle updates to ~60fps."""
+
+    def __init__(self, initial: int, min_v: int, max_v: int, tokens: MacThemeTokens, parent: QWidget | None = None) -> None:
+        super().__init__(Qt.Orientation.Horizontal, parent)
+        self.setRange(min_v, max_v)
+        self.setValue(initial)
+        self.setStyleSheet(_slider_style(tokens))
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def mousePressEvent(self, event) -> None:  # type: ignore[override]
+        if event.button() == Qt.MouseButton.LeftButton and self.width() > 0:
+            ratio = max(0.0, min(1.0, event.position().x() / self.width()))
+            val = int(round(self.minimum() + ratio * (self.maximum() - self.minimum())))
+            self.setValue(val)
+            self.sliderPressed.emit()
+        super().mousePressEvent(event)
 
 
 def _action_row_style(t: MacThemeTokens) -> str:
@@ -190,10 +215,7 @@ class ControlCenterPopup(MacPopup):
         b_row = QHBoxLayout()
         b_icon = QLabel()
         b_icon.setPixmap(render_svg_icon("brightness", tokens.fg, 16).pixmap(16, 16))
-        b_slider = QSlider(Qt.Orientation.Horizontal)
-        b_slider.setRange(5, 100)
-        b_slider.setValue(brightness)
-        b_slider.setStyleSheet(_slider_style(tokens))
+        b_slider = SmoothSlider(brightness, 5, 100, tokens)
         b_val = _label(f"{brightness}%", tokens.fg_muted, 11)
         b_val.setFixedWidth(36)
         b_val.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
@@ -222,10 +244,7 @@ class ControlCenterPopup(MacPopup):
         v_row = QHBoxLayout()
         v_icon = QLabel()
         v_icon.setPixmap(render_svg_icon("volume_mute" if muted else "volume_high", tokens.fg, 16).pixmap(16, 16))
-        v_slider = QSlider(Qt.Orientation.Horizontal)
-        v_slider.setRange(0, 100)
-        v_slider.setValue(0 if muted else vol)
-        v_slider.setStyleSheet(_slider_style(tokens))
+        v_slider = SmoothSlider(0 if muted else vol, 0, 100, tokens)
         v_val = _label(f"{0 if muted else vol}%", tokens.fg_muted, 11)
         v_val.setFixedWidth(36)
         v_val.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)

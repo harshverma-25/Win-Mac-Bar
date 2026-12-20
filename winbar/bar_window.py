@@ -8,6 +8,7 @@ import logging
 import os
 import subprocess
 import sys
+import time
 from ctypes import wintypes
 from typing import Any, Callable
 
@@ -363,6 +364,8 @@ class WinBarWindow(QWidget):
 
         self._active_popup: QWidget | None = None
         self._active_popup_wid: str | None = None
+        self._last_closed_wid: str | None = None
+        self._last_closed_at: float = 0.0
         self._settings_win: QWidget | None = None
         self._appbar: AppBarController | None = None
         self._items: dict[str, BarItem] = {}
@@ -527,8 +530,12 @@ class WinBarWindow(QWidget):
 
     def _close_active_popup(self) -> None:
         popup = self._active_popup
+        closed_wid = self._active_popup_wid
         self._active_popup = None
         self._active_popup_wid = None
+        if closed_wid is not None:
+            self._last_closed_wid = closed_wid
+            self._last_closed_at = time.monotonic()
         if popup is not None and not sip.isdeleted(popup):
             try:
                 popup.close()
@@ -1198,6 +1205,10 @@ class WinBarWindow(QWidget):
         if self._popup_is_alive() and self._active_popup_wid == wid:
             self._close_active_popup()
             return
+        # Guard against Windows ActivationChange closing the popup milliseconds before mousePressEvent
+        if self._last_closed_wid == wid and (time.monotonic() - self._last_closed_at) < 0.28:
+            self._last_closed_wid = None
+            return
         self._open_popup_for(wid, anchor=item)
 
     def _open_popup_for(self, wid: str, anchor: BarItem | None = None) -> None:
@@ -1342,6 +1353,8 @@ class WinBarWindow(QWidget):
 
             def _cleanup() -> None:
                 if self._active_popup is popup:
+                    self._last_closed_wid = self._active_popup_wid
+                    self._last_closed_at = time.monotonic()
                     self._active_popup = None
                     self._active_popup_wid = None
                 if anchor is not None and not sip.isdeleted(anchor):

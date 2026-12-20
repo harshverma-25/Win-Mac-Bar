@@ -18,7 +18,7 @@ from PyQt6.QtWidgets import (
 from winbar.config import CONFIG_DIR
 from winbar.icons import render_svg_icon
 from winbar.popups.base import MacPopup
-from winbar.popups.items import _action_row_style, _label, _slider_style
+from winbar.popups.items import SmoothSlider, _action_row_style, _label, _slider_style
 from winbar.services.system_info import (
     empty_recycle_bin,
     format_bytes,
@@ -56,10 +56,7 @@ class DisplayPopup(MacPopup):
         hdr.addWidget(val_lbl)
         self.body.addLayout(hdr)
 
-        sl = QSlider(Qt.Orientation.Horizontal)
-        sl.setRange(5, 100)
-        sl.setValue(brightness)
-        sl.setStyleSheet(_slider_style(tokens))
+        sl = SmoothSlider(brightness, 5, 100, tokens)
         sl.valueChanged.connect(lambda v: (val_lbl.setText(f"{v}%"), set_brightness(v), on_brightness_changed(v)))
         self.body.addWidget(sl)
 

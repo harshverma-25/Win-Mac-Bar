@@ -188,6 +188,11 @@ class MacPopup(QWidget):
 
     def changeEvent(self, event) -> None:  # type: ignore[override]
         if event.type() == QEvent.Type.ActivationChange and not self.isActiveWindow() and self.isVisible() and not self._closing:
+            # If user clicked the same bar icon to toggle it closed, let BarItem.mousePressEvent handle it
+            # so it never closes and immediately reopens.
+            if self._anchor_rect.contains(QCursor.pos()):
+                super().changeEvent(event)
+                return
             self.close()
         super().changeEvent(event)
 
