@@ -41,6 +41,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "blur_strength": 75,  # 0..100
     "item_spacing": 2,
     "bar_opacity": 0.48,  # lower tint so real Acrylic blur shines through cleanly
+    "accent_color": "system",  # "system" or hex like "#0A84FF"
     "adaptive_contrast": False,
     "show_battery_percent": True,
     "clock_24h": False,
@@ -125,12 +126,21 @@ class ConfigManager(QObject):
         return merged
 
     def _load(self) -> dict[str, Any]:
-        try:
-            if CONFIG_FILE.exists():
+        if CONFIG_FILE.exists():
+            try:
                 with CONFIG_FILE.open("r", encoding="utf-8") as fh:
-                    return self._sanitize(json.load(fh))
-        except Exception:
-            pass
+                    raw = json.load(fh)
+                if isinstance(raw, dict):
+                    return self._sanitize(raw)
+            except Exception:
+                # Back up corrupt config instead of silently discarding the user's file
+                import datetime
+                try:
+                    stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+                    backup = CONFIG_DIR / f"config.corrupt.{stamp}.json"
+                    CONFIG_FILE.replace(backup)
+                except Exception:
+                    pass
         return deepcopy(DEFAULT_CONFIG)
 
     def save(self) -> None:

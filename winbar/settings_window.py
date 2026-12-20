@@ -263,6 +263,32 @@ class SettingsWindow(QWidget):
         self.cb_adaptive.toggled.connect(lambda c: self.config.update(adaptive_contrast=c))
         form.addRow("Theme", self.cb_adaptive)
 
+        # Accent color selector (Windows DWM AccentColor or manual macOS override)
+        acc_row = QHBoxLayout()
+        acc_row.setSpacing(6)
+        self._acc_group = QButtonGroup(self)
+        self._acc_group.setExclusive(True)
+        self._acc_btns: dict[str, QPushButton] = {}
+        current_acc = str(self.config.get("accent_color", "system"))
+        for key, label in (
+            ("system", "Windows"),
+            ("#0A84FF", "Blue"),
+            ("#BF5AF2", "Purple"),
+            ("#30D158", "Green"),
+            ("#FF375F", "Rose"),
+        ):
+            btn = QPushButton(label)
+            btn.setCheckable(True)
+            btn.setChecked(key.lower() == current_acc.lower())
+            btn.setObjectName("segBtn")
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda _c, k=key: self.config.update(accent_color=k))
+            self._acc_group.addButton(btn)
+            self._acc_btns[key] = btn
+            acc_row.addWidget(btn)
+        acc_row.addStretch()
+        form.addRow("Accent Color", acc_row)
+
         # Battery
         self.cb_bat_pct = QCheckBox("Show battery percentage next to icon")
         self.cb_bat_pct.setChecked(bool(self.config.get("show_battery_percent", True)))
@@ -321,6 +347,9 @@ class SettingsWindow(QWidget):
         self.space_slider.setValue(int(self.config.get("item_spacing", 2)))
         self.opacity_slider.setValue(int(round(float(self.config.get("bar_opacity", 0.48)) * 100)))
         self.cb_adaptive.setChecked(bool(self.config.get("adaptive_contrast", False)))
+        acc = str(self.config.get("accent_color", "system"))
+        for k, b in self._acc_btns.items():
+            b.setChecked(k.lower() == acc.lower())
         self.cb_bat_pct.setChecked(bool(self.config.get("show_battery_percent", True)))
         self.cb_24h.setChecked(bool(self.config.get("clock_24h", False)))
         self.cb_weekday.setChecked(bool(self.config.get("clock_show_weekday", True)))

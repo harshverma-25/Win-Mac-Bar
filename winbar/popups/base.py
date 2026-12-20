@@ -1,14 +1,14 @@
-"""Base frosted macOS-style rounded glass popup with instant single-click outside auto-hide."""
+"""Base frosted macOS-style rounded glass popup with layered drop shadow & instant dismiss."""
 
 from __future__ import annotations
 
 import ctypes
 
 from PyQt6.QtCore import QEasingCurve, QEvent, QPoint, QPropertyAnimation, QRect, QRectF, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QColor, QCursor, QGuiApplication, QPainter, QPainterPath, QPen
+from PyQt6.QtGui import QBrush, QColor, QCursor, QGuiApplication, QPainter, QPainterPath, QPen
 from PyQt6.QtWidgets import QVBoxLayout, QWidget
 
-from winbar.theme import MacThemeTokens
+from winbar.theme import MacThemeTokens, RADIUS_POPUP, get_vibrancy_noise_tile
 
 _user32 = ctypes.windll.user32
 _user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
@@ -19,22 +19,21 @@ VK_RBUTTON = 0x02
 
 
 class MacPopup(QWidget):
-    """Frameless rounded glass card with hardware opacity animation & instant outside-click dismiss."""
+    """Frameless rounded glass card with soft layered shadow, vibrancy grain & single-click dismiss."""
 
     closed = pyqtSignal()
 
     def __init__(self, theme_tokens: MacThemeTokens, width: int = 310, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.tokens = theme_tokens
-        self._radius = 14
+        self._radius = RADIUS_POPUP
+        self._shadow_pad = 10
         self._anim_opacity: QPropertyAnimation | None = None
         self._anim_pos: QPropertyAnimation | None = None
         self._closing = False
         self._anchor_rect = QRect()
         self._prev_btn_down = False
 
-        # Use Tool + WindowStaysOnTopHint (NOT Qt.Popup) so single-click dismissal works reliably
-        # even when the main bar has WS_EX_NOACTIVATE.
         self.setWindowFlags(
             Qt.WindowType.Tool
             | Qt.WindowType.FramelessWindowHint
@@ -43,10 +42,11 @@ class MacPopup(QWidget):
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
-        self.setFixedWidth(width)
+        self.setFixedWidth(width + self._shadow_pad * 2)
 
+        sp = self._shadow_pad
         self._root_layout = QVBoxLayout(self)
-        self._root_layout.setContentsMargins(14, 14, 14, 14)
+        self._root_layout.setContentsMargins(sp + 14, sp + 14, sp + 14, sp + 14)
         self._root_layout.setSpacing(10)
 
         # Lightweight 30ms watcher active ONLY while the popup is visible.
@@ -65,21 +65,48 @@ class MacPopup(QWidget):
     def paintEvent(self, event) -> None:  # type: ignore[override]
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        rect = QRectF(self.rect()).adjusted(0.75, 0.75, -0.75, -0.75)
 
+        sp = self._shadow_pad
+        card = QRectF(self.rect()).adjusted(sp, sp, -sp, -sp)
+
+        # Soft layered floating drop shadow (no QGraphicsDropShadowEffect glitches)
+        for i in range(sp, 0, -2):
+            alpha = int(14 * (1.0 - i / (sp + 2)) ** 1.6)
+            if self.tokens.is_dark:
+                alpha = int(alpha * 1.45)
+            s_path = QPainterPath()
+            s_path.addRoundedRect(card.adjusted(-i, -i + 2, i, i + 3), self._radius + i * 0.55, self._radius + i * 0.55)
+            p.fillPath(s_path, QColor(0, 0, 0, max(1, alpha)))
+
+        # Rounded frosted glass body
         path = QPainterPath()
-        path.addRoundedRect(rect, self._radius, self._radius)
+        path.addRoundedRect(card, self._radius, self._radius)
 
         if self.tokens.is_dark:
-            bg = QColor(34, 34, 40, 238)
-            border = QColor(255, 255, 255, 42)
+            bg = QColor(32, 32, 38, 236)
+            border = QColor(255, 255, 255, 36)
+            inner_glow = QColor(255, 255, 255, 16)
         else:
             bg = QColor(248, 248, 252, 244)
-            border = QColor(0, 0, 0, 28)
+            border = QColor(0, 0, 0, 24)
+            inner_glow = QColor(255, 255, 255, 120)
 
         p.fillPath(path, bg)
+
+        # Subtle vibrancy grain overlay clipped to card
+        p.save()
+        p.setClipPath(path)
+        p.fillRect(card, QBrush(get_vibrancy_noise_tile()))
+        p.restore()
+
+        # Crisp outer border + delicate 1px inner hairline highlight
         p.setPen(QPen(border, 1.0))
         p.drawPath(path)
+        inner_path = QPainterPath()
+        inner_path.addRoundedRect(card.adjusted(1.0, 1.0, -1.0, -1.0), self._radius - 1, self._radius - 1)
+        p.setPen(QPen(inner_glow, 1.0))
+        p.drawPath(inner_path)
+
         p.end()
 
     def _stop_anims(self) -> None:
@@ -95,7 +122,6 @@ class MacPopup(QWidget):
             self._outside_timer.stop()
             return
         down = bool((_user32.GetAsyncKeyState(VK_LBUTTON) & 0x8000) or (_user32.GetAsyncKeyState(VK_RBUTTON) & 0x8000))
-        # Detect fresh press edge outside BOTH popup and anchor bar button
         if down and not self._prev_btn_down:
             pos = QCursor.pos()
             if not self.frameGeometry().contains(pos) and not self._anchor_rect.contains(pos):
@@ -114,13 +140,14 @@ class MacPopup(QWidget):
         geo: QRect = screen.geometry() if screen else QRect(0, 0, 1920, 1080)
 
         bottom_pos = anchor.mapToGlobal(QPoint(0, anchor.height()))
+        sp = self._shadow_pad
         if center:
             target_x = bottom_pos.x() + (anchor.width() - self.width()) // 2
         else:
-            target_x = bottom_pos.x() + anchor.width() - self.width()
+            target_x = bottom_pos.x() + anchor.width() - self.width() + sp
 
-        target_x = max(geo.left() + 8, min(geo.right() - self.width() - 8, target_x))
-        target_y = bottom_pos.y() + 6
+        target_x = max(geo.left() + 4, min(geo.right() - self.width() - 4, target_x))
+        target_y = bottom_pos.y() + 6 - sp
         end_pos = QPoint(target_x, target_y)
         start_pos = QPoint(target_x, target_y - 6)
 
@@ -132,7 +159,6 @@ class MacPopup(QWidget):
         self.raise_()
         self.activateWindow()
 
-        # Ignore the mouse button press that opened this popup
         self._prev_btn_down = bool(
             (_user32.GetAsyncKeyState(VK_LBUTTON) & 0x8000) or (_user32.GetAsyncKeyState(VK_RBUTTON) & 0x8000)
         )
@@ -162,7 +188,6 @@ class MacPopup(QWidget):
 
     def changeEvent(self, event) -> None:  # type: ignore[override]
         if event.type() == QEvent.Type.ActivationChange and not self.isActiveWindow() and self.isVisible() and not self._closing:
-            # Close smoothly when user switches to another window (Alt+Tab, taskbar, etc.)
             self.close()
         super().changeEvent(event)
 

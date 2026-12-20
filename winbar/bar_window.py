@@ -1,19 +1,43 @@
-"""Main frameless macOS-style top menu bar window — Docked, Floating, & Islands modes."""
+"""Main frameless macOS-style top menu bar — Docked, Floating, & Islands with micro-animations."""
 
 from __future__ import annotations
 
+import ctypes
 import datetime
-import threading
+import os
+import subprocess
+import sys
+from ctypes import wintypes
 from typing import Any, Callable
 
 from PyQt6 import sip
-from PyQt6.QtCore import QRectF, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QColor, QFont, QGuiApplication, QPainter, QPainterPath, QPen, QPixmap
+from PyQt6.QtCore import (
+    QEasingCurve,
+    QPropertyAnimation,
+    QRectF,
+    QRunnable,
+    Qt,
+    QThreadPool,
+    QTimer,
+    pyqtProperty,
+    pyqtSignal,
+)
+from PyQt6.QtGui import (
+    QBrush,
+    QColor,
+    QFont,
+    QGuiApplication,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+)
 from PyQt6.QtWidgets import (
     QApplication,
     QHBoxLayout,
     QLabel,
     QMenu,
+    QSystemTrayIcon,
     QWidget,
 )
 
@@ -24,11 +48,12 @@ from winbar.appbar import (
     make_tool_window,
     set_window_rounded_region,
 )
-from winbar.config import ConfigManager, WIDGET_CATALOG
+from winbar.config import CONFIG_DIR, ConfigManager, WIDGET_CATALOG
 from winbar.icons import (
     render_avatar_pixmap,
     render_battery_pixmap,
     render_language_badge,
+    render_svg_icon,
     render_svg_pixmap,
 )
 from winbar.popups.items import (
@@ -61,27 +86,54 @@ from winbar.theme import (
     DARK_TOKENS,
     LIGHT_TOKENS,
     MacThemeTokens,
+    RADIUS_PILL,
     ThemeWatcher,
+    get_vibrancy_noise_tile,
     make_bar_font,
     resolve_ui_font_family,
 )
 
+# Register Windows TaskbarCreated message so Explorer restarts restore AppBar + blur
+_user32 = ctypes.windll.user32
+_user32.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
+_user32.RegisterWindowMessageW.restype = wintypes.UINT
+WM_TASKBAR_CREATED = int(_user32.RegisterWindowMessageW("TaskbarCreated"))
+
+
+class _AsyncPollTask(QRunnable):
+    """QThreadPool task for non-blocking Wi-Fi & brightness polling."""
+
+    def __init__(self, on_done: Callable[[NetworkStatus, int | None], None]) -> None:
+        super().__init__()
+        self._on_done = on_done
+
+    def run(self) -> None:
+        net = get_network_status()
+        br = get_brightness()
+        self._on_done(net, br)
+
 
 class BarItem(QWidget):
-    """Individual macOS menu bar item with crisp hover/active rounded pill."""
+    """Menu bar item with smooth ~100ms hover fade-in and subtle 0.92 press feedback."""
 
-    clicked = pyqtSignal(object)  # emits self
+    clicked = pyqtSignal(object)
 
     def __init__(self, widget_id: str, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.widget_id = widget_id
         self._hovered = False
+        self._pressed = False
         self._active = False
+        self._hover_alpha = 0.0
         self._tokens: MacThemeTokens | None = None
         self._on_wheel: Callable[[int], None] | None = None
 
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        self._hover_anim = QPropertyAnimation(self, b"hoverAlpha", self)
+        self._hover_anim.setDuration(105)
+        self._hover_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
 
         self._layout = QHBoxLayout(self)
         self._layout.setContentsMargins(8, 0, 8, 0)
@@ -101,6 +153,22 @@ class BarItem(QWidget):
         if widget_id == "battery":
             self._layout.setDirection(QHBoxLayout.Direction.RightToLeft)
 
+    def get_hover_alpha(self) -> float:
+        return self._hover_alpha
+
+    def set_hover_alpha(self, val: float) -> None:
+        self._hover_alpha = max(0.0, min(1.0, val))
+        self.update()
+
+    hoverAlpha = pyqtProperty(float, get_hover_alpha, set_hover_alpha)
+
+    def _animate_hover(self) -> None:
+        target = 1.0 if (self._active or self._hovered) else 0.0
+        self._hover_anim.stop()
+        self._hover_anim.setStartValue(self._hover_alpha)
+        self._hover_anim.setEndValue(target)
+        self._hover_anim.start()
+
     def set_tokens(self, tokens: MacThemeTokens) -> None:
         if self._tokens is tokens:
             return
@@ -111,7 +179,7 @@ class BarItem(QWidget):
     def set_active(self, active: bool) -> None:
         if self._active != active:
             self._active = active
-            self.update()
+            self._animate_hover()
 
     def set_pixmap(self, pm: QPixmap) -> None:
         self.icon_label.setPixmap(pm)
@@ -137,18 +205,31 @@ class BarItem(QWidget):
 
     def enterEvent(self, event) -> None:  # type: ignore[override]
         self._hovered = True
-        self.update()
+        self._animate_hover()
         super().enterEvent(event)
 
     def leaveEvent(self, event) -> None:  # type: ignore[override]
         self._hovered = False
-        self.update()
+        self._pressed = False
+        self._layout.setContentsMargins(8, 0, 8, 0)
+        self._animate_hover()
         super().leaveEvent(event)
 
     def mousePressEvent(self, event) -> None:  # type: ignore[override]
         if event.button() == Qt.MouseButton.LeftButton:
+            self._pressed = True
+            # Subtle physical press-down feedback
+            self._layout.setContentsMargins(8, 1, 8, 0)
+            self.update()
             self.clicked.emit(self)
         super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # type: ignore[override]
+        if self._pressed:
+            self._pressed = False
+            self._layout.setContentsMargins(8, 0, 8, 0)
+            self.update()
+        super().mouseReleaseEvent(event)
 
     def wheelEvent(self, event) -> None:  # type: ignore[override]
         if self._on_wheel is not None:
@@ -158,31 +239,33 @@ class BarItem(QWidget):
         super().wheelEvent(event)
 
     def paintEvent(self, event) -> None:  # type: ignore[override]
-        if (self._hovered or self._active) and self._tokens is not None:
+        if self._hover_alpha > 0.01 and self._tokens is not None:
             p = QPainter(self)
             p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-            if self._tokens.is_dark:
-                fill = QColor(255, 255, 255, 58 if self._active else 32)
-            else:
-                fill = QColor(0, 0, 0, 38 if self._active else 20)
+            max_a = (58 if self._active else 32) if self._tokens.is_dark else (38 if self._active else 20)
+            alpha = int(round(max_a * self._hover_alpha))
+            fill = QColor(255, 255, 255, alpha) if self._tokens.is_dark else QColor(0, 0, 0, alpha)
+            inset = 2.0 if self._pressed else 0.0
+            rect = QRectF(self.rect()).adjusted(1 + inset, 3 + inset * 0.4, -1 - inset, -3 - inset * 0.4)
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(fill)
-            p.drawRoundedRect(QRectF(self.rect()).adjusted(1, 3, -1, -3), 6.0, 6.0)
+            p.drawRoundedRect(rect, RADIUS_PILL, RADIUS_PILL)
             p.end()
         super().paintEvent(event)
 
 
 class WinBarWindow(QWidget):
-    """Main top-edge macOS menu bar clone supporting Docked, Floating, and Islands styles."""
+    """Main top-edge macOS menu bar supporting Docked, Floating, & Islands styles."""
 
-    _async_state_ready = pyqtSignal(object, object)  # (NetworkStatus, int | None)
+    _async_state_ready = pyqtSignal(object, object)
 
     def __init__(self, config: ConfigManager) -> None:
         super().__init__()
         self.config = config
-        self.theme_watcher = ThemeWatcher(self)
+        self.theme_watcher = ThemeWatcher(str(config.get("accent_color", "system")), self)
         self.tokens = self.theme_watcher.tokens
         self.volume_ctrl = VolumeController()
+        self._pool = QThreadPool.globalInstance()
 
         # Cached system states
         self._battery = BatteryStatus()
@@ -196,14 +279,17 @@ class WinBarWindow(QWidget):
         self._sys_stats = ""
         self._hidden_by_fullscreen = False
         self._poll_in_flight = False
+        self._tick_count = 0
+        self._fs_anim: QPropertyAnimation | None = None
 
-        # Safe popup / window references
+        # Safe references
         self._active_popup: QWidget | None = None
         self._active_popup_wid: str | None = None
         self._settings_win: SettingsWindow | None = None
         self._appbar: AppBarController | None = None
         self._items: dict[str, BarItem] = {}
         self._render_cache: dict[str, Any] = {}
+        self._tray: QSystemTrayIcon | None = None
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -244,40 +330,108 @@ class WinBarWindow(QWidget):
         self.config.changed.connect(self._on_config_changed)
         self._async_state_ready.connect(self._apply_async_state)
 
+        # Monitor hot-plug & DPI changes
+        gui_app = QGuiApplication.instance()
+        if isinstance(gui_app, QGuiApplication):
+            gui_app.screenAdded.connect(lambda _s: self._reposition_and_blur())
+            gui_app.screenRemoved.connect(lambda _s: self._reposition_and_blur())
+            primary = gui_app.primaryScreen()
+            if primary is not None:
+                primary.logicalDotsPerInchChanged.connect(lambda _d: self._on_dpi_changed())
+
+        self._setup_tray_icon()
         self._rebuild_widgets()
         self._poll_fast()
         self._poll_slow_async()
 
-        # Timers
-        self._clock_timer = QTimer(self)
-        self._clock_timer.setInterval(1000)
-        self._clock_timer.timeout.connect(self._update_clock)
-        self._clock_timer.start()
+        # Single coalesced scheduler (500ms base tick) instead of 6 separate timers
+        self._scheduler = QTimer(self)
+        self._scheduler.setInterval(500)
+        self._scheduler.timeout.connect(self._on_tick)
+        self._scheduler.start()
 
-        self._app_timer = QTimer(self)
-        self._app_timer.setInterval(450)
-        self._app_timer.timeout.connect(self._update_active_app)
-        self._app_timer.start()
+    def _on_tick(self) -> None:
+        self._tick_count += 1
+        t = self._tick_count
 
-        self._fast_timer = QTimer(self)
-        self._fast_timer.setInterval(2000)
-        self._fast_timer.timeout.connect(self._poll_fast)
-        self._fast_timer.start()
+        # Every 500ms: active app name
+        self._update_active_app()
+        # Every 1s: clock & fullscreen check
+        if t % 2 == 0:
+            self._update_clock()
+            self._check_fullscreen()
+        # Every 2s: fast local sensors (battery, volume, lang, stats)
+        if t % 4 == 0:
+            self._poll_fast()
+        # Every 3s: optional smart adaptive contrast
+        if t % 6 == 0:
+            self._check_adaptive_contrast()
+        # Every 6s: async Wi-Fi & brightness
+        if t % 12 == 0:
+            self._poll_slow_async()
 
-        self._slow_timer = QTimer(self)
-        self._slow_timer.setInterval(6000)
-        self._slow_timer.timeout.connect(self._poll_slow_async)
-        self._slow_timer.start()
+    def _setup_tray_icon(self) -> None:
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        tray = QSystemTrayIcon(self)
+        tray.setIcon(render_svg_icon("control_center", "#FFFFFF" if self.tokens.is_dark else "#1D1D1F", 24))
+        tray.setToolTip("WinBar")
 
-        self._fs_timer = QTimer(self)
-        self._fs_timer.setInterval(800)
-        self._fs_timer.timeout.connect(self._check_fullscreen)
-        self._fs_timer.start()
+        menu = QMenu()
+        act_settings = menu.addAction("WinBar Settings…")
+        act_refresh = menu.addAction("Refresh Status")
+        act_log = menu.addAction("Open Crash Log")
+        menu.addSeparator()
+        act_restart = menu.addAction("Restart WinBar")
+        act_quit = menu.addAction("Quit WinBar")
 
-        self._contrast_timer = QTimer(self)
-        self._contrast_timer.setInterval(2500)
-        self._contrast_timer.timeout.connect(self._check_adaptive_contrast)
-        self._contrast_timer.start()
+        act_settings.triggered.connect(self.open_settings)
+        act_refresh.triggered.connect(lambda: (self._poll_fast(), self._poll_slow_async()))
+        act_log.triggered.connect(self._open_log)
+        act_restart.triggered.connect(self._restart_app)
+        act_quit.triggered.connect(self._quit_app)
+
+        tray.setContextMenu(menu)
+        tray.activated.connect(
+            lambda reason: self.open_settings() if reason == QSystemTrayIcon.ActivationReason.DoubleClick else None
+        )
+        tray.show()
+        self._tray = tray
+
+    def _open_log(self) -> None:
+        log_path = CONFIG_DIR / "winbar.log"
+        if log_path.exists():
+            try:
+                os.startfile(str(log_path))  # type: ignore[attr-defined]
+            except Exception:
+                pass
+
+    def _restart_app(self) -> None:
+        self.cleanup()
+        subprocess.Popen([sys.executable, str(os.path.abspath(sys.argv[0]))])
+        QApplication.quit()
+
+    def _quit_app(self) -> None:
+        self.cleanup()
+        QApplication.quit()
+
+    def nativeEvent(self, eventType, message):  # type: ignore[override]
+        # Re-apply AppBar reservation & Acrylic blur if Windows Explorer restarts
+        try:
+            if eventType == b"windows_generic_MSG" and message is not None:
+                addr = int(message)
+                if addr:
+                    msg = wintypes.MSG.from_address(addr)
+                    if msg.message == WM_TASKBAR_CREATED:
+                        QTimer.singleShot(600, self._reposition_and_blur)
+        except Exception:
+            pass
+        return False, 0
+
+    def _on_dpi_changed(self) -> None:
+        self._render_cache.clear()
+        self._reposition_and_blur()
+        self._refresh_all_visuals()
 
     def _dpr(self) -> float:
         screen = QGuiApplication.primaryScreen()
@@ -307,6 +461,17 @@ class WinBarWindow(QWidget):
             self._appbar = AppBarController(hwnd)
         self._reposition_and_blur()
 
+    def resizeEvent(self, event) -> None:  # type: ignore[override]
+        super().resizeEvent(event)
+        if self.isVisible() and str(self.config.get("bar_style", "floating")) == "floating":
+            set_window_rounded_region(
+                int(self.winId()),
+                self.width(),
+                self.height(),
+                int(self.config.get("corner_radius", 10)),
+                self._dpr(),
+            )
+
     def _reposition_and_blur(self) -> None:
         screen = QGuiApplication.primaryScreen()
         if not screen:
@@ -329,7 +494,6 @@ class WinBarWindow(QWidget):
         hwnd = int(self.winId())
         dpr = self._dpr()
         if style == "islands":
-            # Islands draw their own crisp frosted pills; don't blur the empty middle gap.
             apply_acrylic_blur(hwnd, self.tokens.bar_bg_rgb, 0.0, 0)
             set_window_rounded_region(hwnd, w, height, 0, dpr)
         elif style == "floating":
@@ -347,22 +511,9 @@ class WinBarWindow(QWidget):
 
         self.update()
 
-    def resizeEvent(self, event) -> None:  # type: ignore[override]
-        super().resizeEvent(event)
-        if self.isVisible() and str(self.config.get("bar_style", "floating")) == "floating":
-            set_window_rounded_region(
-                int(self.winId()),
-                self.width(),
-                self.height(),
-                int(self.config.get("corner_radius", 10)),
-                self._dpr(),
-            )
-
     def _paint_glass_rect(self, p: QPainter, rect: QRectF, radius: float, is_island: bool = False) -> None:
         r, g, b = self.tokens.bar_bg_rgb
         base_opacity = float(self.config.get("bar_opacity", 0.48))
-        # When Acrylic blur is active on Docked/Floating, paint a lighter glass tint so real
-        # wallpaper blur shines through instead of turning into a flat dark charcoal bar.
         blur_active = int(self.config.get("blur_strength", 75)) > 0 and not is_island
         alpha = base_opacity * 0.45 if blur_active else max(0.58, base_opacity)
 
@@ -376,12 +527,13 @@ class WinBarWindow(QWidget):
             path.addRect(rect)
         p.fillPath(path, bg)
 
-        # Delicate 1px inner hairline border (~8-12% white in dark mode, subtle black in light)
-        if self.tokens.is_dark:
-            hairline = QColor(255, 255, 255, 26)
-        else:
-            hairline = QColor(0, 0, 0, 22)
+        # Subtle vibrancy grain texture clipped inside bar/island
+        p.save()
+        p.setClipPath(path)
+        p.fillRect(rect, QBrush(get_vibrancy_noise_tile()))
+        p.restore()
 
+        hairline = QColor(255, 255, 255, 26) if self.tokens.is_dark else QColor(0, 0, 0, 22)
         p.setPen(QPen(hairline, 1.0))
         if radius > 0:
             p.drawPath(path)
@@ -440,6 +592,7 @@ class WinBarWindow(QWidget):
                     continue
                 item = BarItem(wid, self.left_island if zone == "left" else self.right_island)
                 item.setFixedHeight(height)
+                item.setToolTip(WIDGET_CATALOG[wid].get("label", wid))
                 if wid == "active_app":
                     item.text_label.setFont(self._bar_font_bold)
                 elif wid == "sys_stats":
@@ -469,10 +622,12 @@ class WinBarWindow(QWidget):
             if wid == "active_app":
                 item.hide_icon()
                 item.set_text(self._active_app)
+                item.setToolTip(f"Active app: {self._active_app}")
 
             elif wid == "sys_stats":
                 item.hide_icon()
                 item.set_text(self._sys_stats or "CPU --%  RAM --%")
+                item.setToolTip("Live CPU, RAM, and network download speed")
 
             elif wid == "battery":
                 show_pct = bool(self.config.get("show_battery_percent", True))
@@ -489,19 +644,20 @@ class WinBarWindow(QWidget):
                             )
                         )
                         item.set_text(f"{self._battery.percent}%" if show_pct else "")
+                        state = "Charging" if self._battery.charging else ("Plugged in" if self._battery.plugged_in else "On battery")
+                        item.setToolTip(f"Battery: {self._battery.percent}% ({state})")
                     else:
                         item.set_pixmap(render_battery_pixmap(100, fg, charging=True, dpr=dpr))
                         item.set_text("")
+                        item.setToolTip("Power: AC Adapter")
 
             elif wid == "wifi":
                 if not self._network.connected:
                     icon_name = "wifi_off"
-                elif self._network.signal >= 65:
-                    icon_name = "wifi_3"
-                elif self._network.signal >= 35:
-                    icon_name = "wifi_2"
+                    item.setToolTip("Wi-Fi: Disconnected")
                 else:
-                    icon_name = "wifi_1"
+                    icon_name = "wifi_3" if self._network.signal >= 65 else ("wifi_2" if self._network.signal >= 35 else "wifi_1")
+                    item.setToolTip(f"Wi-Fi: {self._network.ssid} ({self._network.signal}%)")
                 key = (icon_name, fg, dpr)
                 if self._render_cache.get(wid) != key:
                     self._render_cache[wid] = key
@@ -511,12 +667,10 @@ class WinBarWindow(QWidget):
             elif wid == "volume":
                 if self._muted or self._volume == 0:
                     icon_name = "volume_mute"
-                elif self._volume < 35:
-                    icon_name = "volume_low"
-                elif self._volume < 70:
-                    icon_name = "volume_mid"
+                    item.setToolTip("Sound: Muted (scroll to adjust)")
                 else:
-                    icon_name = "volume_high"
+                    icon_name = "volume_low" if self._volume < 35 else ("volume_mid" if self._volume < 70 else "volume_high")
+                    item.setToolTip(f"Sound: {self._volume}% (scroll to adjust)")
                 key = (icon_name, fg, dpr)
                 if self._render_cache.get(wid) != key:
                     self._render_cache[wid] = key
@@ -525,6 +679,7 @@ class WinBarWindow(QWidget):
 
             elif wid == "dnd":
                 icon_name = "dnd" if self._dnd_on else "dnd_outline"
+                item.setToolTip("Focus: On" if self._dnd_on else "Focus: Off")
                 key = (icon_name, fg, dpr)
                 if self._render_cache.get(wid) != key:
                     self._render_cache[wid] = key
@@ -538,15 +693,10 @@ class WinBarWindow(QWidget):
                     self._render_cache[wid] = key
                     item.set_pixmap(render_avatar_pixmap(avatar_path, fg, size=18, dpr=dpr))
                     item.set_text("")
+                    item.setToolTip("Windows Account & Power")
 
             elif wid in ("bluetooth", "media", "search", "control_center", "overflow"):
-                size_map = {
-                    "bluetooth": 16,
-                    "media": 17,
-                    "search": 16,
-                    "control_center": 17,
-                    "overflow": 17,
-                }
+                size_map = {"bluetooth": 16, "media": 17, "search": 16, "control_center": 17, "overflow": 17}
                 icon_map = {
                     "bluetooth": "bluetooth",
                     "media": "media_play",
@@ -566,6 +716,7 @@ class WinBarWindow(QWidget):
                     self._render_cache[wid] = key
                     item.set_pixmap(render_language_badge(self._lang, fg, dpr))
                     item.set_text("")
+                    item.setToolTip(f"Input Source: {self._lang} (click to switch)")
 
             elif wid == "clock":
                 item.hide_icon()
@@ -589,6 +740,7 @@ class WinBarWindow(QWidget):
             t_str = now.strftime("%I:%M:%S %p" if show_sec else "%I:%M %p").lstrip("0")
         date_part = " ".join(parts)
         item.set_text(f"{date_part}  {t_str}" if date_part else t_str)
+        item.setToolTip(now.strftime("%A, %B %d, %Y"))
 
     def _update_active_app(self) -> None:
         if "active_app" not in self._items:
@@ -599,11 +751,13 @@ class WinBarWindow(QWidget):
             item = self._items.get("active_app")
             if item is not None and not sip.isdeleted(item):
                 item.set_text(name)
+                item.setToolTip(f"Active app: {name}")
                 self.update()
 
     def _poll_fast(self) -> None:
         self._battery = get_battery_status()
-        self._volume, self._muted = self.volume_ctrl.get_state()
+        if "volume" in self._items or self._popup_is_alive():
+            self._volume, self._muted = self.volume_ctrl.get_state()
         self._lang = get_input_language()
         if "sys_stats" in self._items:
             self._sys_stats = get_system_stats_text()
@@ -614,16 +768,12 @@ class WinBarWindow(QWidget):
             return
         self._poll_in_flight = True
 
-        def _worker() -> None:
-            try:
-                net = get_network_status()
-                br = get_brightness()
-                if not sip.isdeleted(self):
-                    self._async_state_ready.emit(net, br)
-            finally:
-                self._poll_in_flight = False
+        def _done(net: NetworkStatus, br: int | None) -> None:
+            self._poll_in_flight = False
+            if not sip.isdeleted(self):
+                self._async_state_ready.emit(net, br)
 
-        threading.Thread(target=_worker, daemon=True).start()
+        self._pool.start(_AsyncPollTask(_done))
 
     def _apply_async_state(self, net: NetworkStatus, br: int | None) -> None:
         self._network = net
@@ -649,23 +799,39 @@ class WinBarWindow(QWidget):
             count = 0
             for x in range(0, w, step):
                 c = img.pixelColor(x, h // 2)
-                lum = 0.2126 * c.red() + 0.7152 * c.green() + 0.0722 * c.blue()
-                total += lum
+                total += 0.2126 * c.red() + 0.7152 * c.green() + 0.0722 * c.blue()
                 count += 1
-            avg_lum = total / max(1, count)
-            want_dark = avg_lum < 138.0
+            want_dark = (total / max(1, count)) < 138.0
             target = DARK_TOKENS if want_dark else LIGHT_TOKENS
-            if target is not self.tokens:
+            if target.is_dark != self.tokens.is_dark:
                 self._on_theme_changed(target)
         except Exception:
             pass
+
+    def _animate_bar_visibility(self, show: bool) -> None:
+        if self._fs_anim is not None:
+            self._fs_anim.stop()
+            self._fs_anim.deleteLater()
+        self._fs_anim = QPropertyAnimation(self, b"windowOpacity", self)
+        self._fs_anim.setDuration(180)
+        self._fs_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        if show:
+            self.setWindowOpacity(0.0)
+            self.show()
+            self._reposition_and_blur()
+            self._fs_anim.setStartValue(0.0)
+            self._fs_anim.setEndValue(1.0)
+        else:
+            self._fs_anim.setStartValue(self.windowOpacity())
+            self._fs_anim.setEndValue(0.0)
+            self._fs_anim.finished.connect(self.hide)
+        self._fs_anim.start()
 
     def _check_fullscreen(self) -> None:
         if not bool(self.config.get("auto_hide_fullscreen", True)):
             if self._hidden_by_fullscreen:
                 self._hidden_by_fullscreen = False
-                self.show()
-                self._reposition_and_blur()
+                self._animate_bar_visibility(True)
             return
 
         ignore = {int(self.winId())}
@@ -686,11 +852,10 @@ class WinBarWindow(QWidget):
         if fs and not self._hidden_by_fullscreen:
             self._close_active_popup()
             self._hidden_by_fullscreen = True
-            self.hide()
+            self._animate_bar_visibility(False)
         elif not fs and self._hidden_by_fullscreen:
             self._hidden_by_fullscreen = False
-            self.show()
-            self._reposition_and_blur()
+            self._animate_bar_visibility(True)
 
     def _on_volume_wheel(self, delta_y: int) -> None:
         step = 4 if delta_y > 0 else -4
@@ -705,9 +870,13 @@ class WinBarWindow(QWidget):
         self._render_cache.clear()
         self._reposition_and_blur()
         self._refresh_all_visuals()
+        if self._tray is not None:
+            self._tray.setIcon(render_svg_icon("control_center", "#FFFFFF" if tokens.is_dark else "#1D1D1F", 24))
         self.update()
 
     def _on_config_changed(self, _data: dict) -> None:
+        self.theme_watcher.set_accent_pref(str(self.config.get("accent_color", "system")))
+        self.tokens = self.theme_watcher.tokens
         self._rebuild_widgets()
         self._reposition_and_blur()
         self.update()
@@ -831,11 +1000,12 @@ class WinBarWindow(QWidget):
             self._poll_fast()
             self._poll_slow_async()
         elif chosen == act_quit:
-            self.cleanup()
-            QApplication.quit()
+            self._quit_app()
 
     def cleanup(self) -> None:
         self._close_active_popup()
+        if self._tray is not None:
+            self._tray.hide()
         if self._appbar is not None:
             self._appbar.unregister()
 
