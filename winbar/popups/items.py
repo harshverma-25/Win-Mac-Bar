@@ -1,0 +1,522 @@
+"""Interactive macOS-style popups for WinBar."""
+
+from __future__ import annotations
+
+import calendar
+import datetime
+from typing import Callable
+
+from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtGui import QFont
+from PyQt6.QtWidgets import (
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QSlider,
+    QVBoxLayout,
+    QWidget,
+)
+
+from winbar.icons import render_svg_icon
+from winbar.popups.base import MacPopup
+from winbar.services.system_info import (
+    BatteryStatus,
+    NetworkStatus,
+    VK_MEDIA_NEXT_TRACK,
+    VK_MEDIA_PLAY_PAUSE,
+    VK_MEDIA_PREV_TRACK,
+    VolumeController,
+    connect_wifi,
+    format_seconds,
+    get_username,
+    list_wifi_networks,
+    lock_workstation,
+    open_windows_settings,
+    restart_pc,
+    send_media_key,
+    set_brightness,
+    shutdown_pc,
+    sleep_pc,
+)
+from winbar.theme import MacThemeTokens
+
+
+def _tile_style(t: MacThemeTokens, active: bool = False) -> str:
+    bg = t.tile_active_bg if active else t.tile_bg
+    hover = t.tile_active_bg if active else t.tile_bg_hover
+    fg = t.tile_active_fg if active else t.fg
+    return f"""
+        QPushButton {{
+            background-color: {bg};
+            color: {fg};
+            border: none;
+            border-radius: 10px;
+            padding: 8px 10px;
+            text-align: left;
+            font-size: 12px;
+            font-weight: 500;
+        }}
+        QPushButton:hover {{
+            background-color: {hover};
+        }}
+    """
+
+
+def _slider_style(t: MacThemeTokens) -> str:
+    return f"""
+        QSlider::groove:horizontal {{
+            height: 20px;
+            border-radius: 10px;
+            background: {t.slider_track};
+        }}
+        QSlider::sub-page:horizontal {{
+            height: 20px;
+            border-radius: 10px;
+            background: {t.accent_blue};
+        }}
+        QSlider::handle:horizontal {{
+            width: 18px;
+            height: 18px;
+            margin: 1px 0;
+            border-radius: 9px;
+            background: #FFFFFF;
+        }}
+    """
+
+
+def _action_row_style(t: MacThemeTokens) -> str:
+    return f"""
+        QPushButton {{
+            background: transparent;
+            color: {t.fg};
+            border: none;
+            border-radius: 7px;
+            padding: 7px 10px;
+            text-align: left;
+            font-size: 12px;
+        }}
+        QPushButton:hover {{
+            background: {t.pill_hover};
+        }}
+    """
+
+
+def _label(text: str, color: str, size: int = 12, bold: bool = False) -> QLabel:
+    lbl = QLabel(text)
+    f = QFont()
+    f.setPixelSize(size)
+    f.setWeight(QFont.Weight.DemiBold if bold else QFont.Weight.Normal)
+    lbl.setFont(f)
+    lbl.setStyleSheet(f"color: {color}; background: transparent;")
+    return lbl
+
+
+# ---------------------------------------------------------------------------
+# Control Center Popup (exact macOS Bento layout)
+# ---------------------------------------------------------------------------
+class ControlCenterPopup(MacPopup):
+    def __init__(
+        self,
+        tokens: MacThemeTokens,
+        volume_ctrl: VolumeController,
+        net_status: NetworkStatus,
+        brightness: int,
+        dnd_on: bool,
+        on_toggle_dnd: Callable[[], None],
+        on_brightness_changed: Callable[[int], None],
+        on_volume_changed: Callable[[int], None],
+        on_open_settings: Callable[[], None],
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(tokens, width=316, parent=parent)
+
+        # Top row: Connectivity tiles (left) + DND tile (right)
+        top_grid = QGridLayout()
+        top_grid.setSpacing(8)
+
+        wifi_title = net_status.ssid if net_status.connected and net_status.ssid else "Wi-Fi"
+        wifi_btn = QPushButton(f"  {wifi_title}")
+        wifi_btn.setIcon(render_svg_icon("wifi_3" if net_status.connected else "wifi_off", "#FFFFFF" if net_status.connected else tokens.fg, 16))
+        wifi_btn.setStyleSheet(_tile_style(tokens, active=net_status.connected))
+        wifi_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        wifi_btn.clicked.connect(lambda: (open_windows_settings("ms-settings:network-wifi"), self.close()))
+
+        bt_btn = QPushButton("  Bluetooth")
+        bt_btn.setIcon(render_svg_icon("bluetooth", tokens.fg, 16))
+        bt_btn.setStyleSheet(_tile_style(tokens, active=False))
+        bt_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        bt_btn.clicked.connect(lambda: (open_windows_settings("ms-settings:bluetooth"), self.close()))
+
+        dnd_btn = QPushButton("  Focus" if not dnd_on else "  Do Not Disturb")
+        dnd_btn.setIcon(render_svg_icon("dnd" if dnd_on else "dnd_outline", "#FFFFFF" if dnd_on else tokens.fg, 16))
+        dnd_btn.setStyleSheet(_tile_style(tokens, active=dnd_on))
+        dnd_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        dnd_btn.clicked.connect(lambda: (on_toggle_dnd(), self.close()))
+
+        top_grid.addWidget(wifi_btn, 0, 0)
+        top_grid.addWidget(bt_btn, 1, 0)
+        top_grid.addWidget(dnd_btn, 0, 1, 2, 1)
+        self.body.addLayout(top_grid)
+
+        # Display Brightness card
+        disp_card = QWidget()
+        disp_card.setStyleSheet(f"background: {tokens.tile_bg}; border-radius: 12px;")
+        dl = QVBoxLayout(disp_card)
+        dl.setContentsMargins(12, 10, 12, 10)
+        dl.setSpacing(6)
+        dl.addWidget(_label("Display", tokens.fg, 12, bold=True))
+
+        b_row = QHBoxLayout()
+        b_icon = QLabel()
+        b_icon.setPixmap(render_svg_icon("brightness", tokens.fg, 16).pixmap(16, 16))
+        b_slider = QSlider(Qt.Orientation.Horizontal)
+        b_slider.setRange(5, 100)
+        b_slider.setValue(brightness)
+        b_slider.setStyleSheet(_slider_style(tokens))
+        b_val = _label(f"{brightness}%", tokens.fg_muted, 11)
+        b_val.setFixedWidth(34)
+        b_val.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+
+        def _on_b(v: int) -> None:
+            b_val.setText(f"{v}%")
+            set_brightness(v)
+            on_brightness_changed(v)
+
+        b_slider.valueChanged.connect(_on_b)
+        b_row.addWidget(b_icon)
+        b_row.addWidget(b_slider, 1)
+        b_row.addWidget(b_val)
+        dl.addLayout(b_row)
+        self.body.addWidget(disp_card)
+
+        # Sound Volume card
+        vol, muted = volume_ctrl.get_state()
+        snd_card = QWidget()
+        snd_card.setStyleSheet(f"background: {tokens.tile_bg}; border-radius: 12px;")
+        sl = QVBoxLayout(snd_card)
+        sl.setContentsMargins(12, 10, 12, 10)
+        sl.setSpacing(6)
+        sl.addWidget(_label("Sound", tokens.fg, 12, bold=True))
+
+        v_row = QHBoxLayout()
+        v_icon = QLabel()
+        v_icon.setPixmap(render_svg_icon("volume_mute" if muted else "volume_high", tokens.fg, 16).pixmap(16, 16))
+        v_slider = QSlider(Qt.Orientation.Horizontal)
+        v_slider.setRange(0, 100)
+        v_slider.setValue(0 if muted else vol)
+        v_slider.setStyleSheet(_slider_style(tokens))
+        v_val = _label(f"{0 if muted else vol}%", tokens.fg_muted, 11)
+        v_val.setFixedWidth(34)
+        v_val.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+
+        def _on_v(v: int) -> None:
+            v_val.setText(f"{v}%")
+            volume_ctrl.set_volume(v)
+            on_volume_changed(v)
+
+        v_slider.valueChanged.connect(_on_v)
+        v_row.addWidget(v_icon)
+        v_row.addWidget(v_slider, 1)
+        v_row.addWidget(v_val)
+        sl.addLayout(v_row)
+        self.body.addWidget(snd_card)
+
+        # Bottom shortcut to WinBar Settings
+        settings_btn = QPushButton("  WinBar Settings…")
+        settings_btn.setIcon(render_svg_icon("settings", tokens.fg, 15))
+        settings_btn.setStyleSheet(_action_row_style(tokens))
+        settings_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        settings_btn.clicked.connect(lambda: (self.close(), on_open_settings()))
+        self.body.addWidget(settings_btn)
+
+
+# ---------------------------------------------------------------------------
+# Wi-Fi Popup
+# ---------------------------------------------------------------------------
+class WifiPopup(MacPopup):
+    def __init__(self, tokens: MacThemeTokens, status: NetworkStatus, parent: QWidget | None = None) -> None:
+        super().__init__(tokens, width=280, parent=parent)
+        self.body.addWidget(_label("Wi-Fi", tokens.fg, 13, bold=True))
+
+        if status.connected:
+            sub = f"Connected to {status.ssid}  ({status.signal}%)"
+        else:
+            sub = "Not connected"
+        self.body.addWidget(_label(sub, tokens.fg_muted, 12))
+
+        nets = list_wifi_networks()
+        if nets:
+            self.body.addWidget(_label("Available Networks", tokens.fg_muted, 11, bold=True))
+            for ssid, sig in nets[:6]:
+                btn = QPushButton(f"  {ssid}   ({sig}%)")
+                icon_name = "wifi_3" if sig >= 65 else ("wifi_2" if sig >= 35 else "wifi_1")
+                btn.setIcon(render_svg_icon(icon_name, tokens.fg, 15))
+                btn.setStyleSheet(_action_row_style(tokens))
+                btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                btn.clicked.connect(lambda _, s=ssid: (connect_wifi(s), self.close()))
+                self.body.addWidget(btn)
+
+        more = QPushButton("  Network Settings…")
+        more.setIcon(render_svg_icon("settings", tokens.fg, 14))
+        more.setStyleSheet(_action_row_style(tokens))
+        more.setCursor(Qt.CursorShape.PointingHandCursor)
+        more.clicked.connect(lambda: (open_windows_settings("ms-settings:network-wifi"), self.close()))
+        self.body.addWidget(more)
+
+
+# ---------------------------------------------------------------------------
+# Battery Popup
+# ---------------------------------------------------------------------------
+class BatteryPopup(MacPopup):
+    def __init__(
+        self,
+        tokens: MacThemeTokens,
+        status: BatteryStatus,
+        show_percent: bool,
+        on_toggle_percent: Callable[[], None],
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(tokens, width=250, parent=parent)
+        hdr = QHBoxLayout()
+        hdr.addWidget(_label("Battery", tokens.fg, 13, bold=True))
+        hdr.addStretch()
+        hdr.addWidget(_label(f"{status.percent}%" if status.has_battery else "AC Power", tokens.fg_muted, 13, bold=True))
+        self.body.addLayout(hdr)
+
+        if status.has_battery:
+            if status.charging:
+                state_txt = "Power Source: Power Adapter (Charging)"
+            elif status.plugged_in:
+                state_txt = "Power Source: Power Adapter (Fully Charged)"
+            else:
+                rem = format_seconds(status.seconds_left)
+                state_txt = f"Using Battery · {rem} remaining" if rem else "Using Battery"
+        else:
+            state_txt = "Desktop / AC Power"
+        self.body.addWidget(_label(state_txt, tokens.fg_muted, 12))
+
+        toggle_btn = QPushButton("✓  Show Percentage" if show_percent else "    Show Percentage")
+        toggle_btn.setStyleSheet(_action_row_style(tokens))
+        toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        toggle_btn.clicked.connect(lambda: (on_toggle_percent(), self.close()))
+        self.body.addWidget(toggle_btn)
+
+        pwr_btn = QPushButton("  Battery Settings…")
+        pwr_btn.setIcon(render_svg_icon("settings", tokens.fg, 14))
+        pwr_btn.setStyleSheet(_action_row_style(tokens))
+        pwr_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        pwr_btn.clicked.connect(lambda: (open_windows_settings("ms-settings:batterysaver"), self.close()))
+        self.body.addWidget(pwr_btn)
+
+
+# ---------------------------------------------------------------------------
+# Volume Popup
+# ---------------------------------------------------------------------------
+class VolumePopup(MacPopup):
+    def __init__(
+        self,
+        tokens: MacThemeTokens,
+        volume_ctrl: VolumeController,
+        on_volume_changed: Callable[[int], None],
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(tokens, width=265, parent=parent)
+        vol, muted = volume_ctrl.get_state()
+        hdr = QHBoxLayout()
+        hdr.addWidget(_label("Sound", tokens.fg, 13, bold=True))
+        hdr.addStretch()
+        val_lbl = _label("Muted" if muted else f"{vol}%", tokens.fg_muted, 12, bold=True)
+        hdr.addWidget(val_lbl)
+        self.body.addLayout(hdr)
+
+        slider = QSlider(Qt.Orientation.Horizontal)
+        slider.setRange(0, 100)
+        slider.setValue(0 if muted else vol)
+        slider.setStyleSheet(_slider_style(tokens))
+
+        def _on_change(v: int) -> None:
+            val_lbl.setText(f"{v}%")
+            volume_ctrl.set_volume(v)
+            on_volume_changed(v)
+
+        slider.valueChanged.connect(_on_change)
+        self.body.addWidget(slider)
+
+        mute_btn = QPushButton("  Unmute" if muted else "  Mute")
+        mute_btn.setIcon(render_svg_icon("volume_high" if muted else "volume_mute", tokens.fg, 15))
+        mute_btn.setStyleSheet(_action_row_style(tokens))
+        mute_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        mute_btn.clicked.connect(lambda: (volume_ctrl.toggle_mute(), on_volume_changed(-1), self.close()))
+        self.body.addWidget(mute_btn)
+
+        snd_btn = QPushButton("  Sound Settings…")
+        snd_btn.setIcon(render_svg_icon("settings", tokens.fg, 14))
+        snd_btn.setStyleSheet(_action_row_style(tokens))
+        snd_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        snd_btn.clicked.connect(lambda: (open_windows_settings("ms-settings:sound"), self.close()))
+        self.body.addWidget(snd_btn)
+
+
+# ---------------------------------------------------------------------------
+# Calendar / Clock Popup
+# ---------------------------------------------------------------------------
+class CalendarPopup(MacPopup):
+    def __init__(self, tokens: MacThemeTokens, parent: QWidget | None = None) -> None:
+        super().__init__(tokens, width=278, parent=parent)
+        now = datetime.datetime.now()
+        self.body.addWidget(_label(now.strftime("%A, %B %d, %Y"), tokens.fg, 13, bold=True))
+
+        grid = QGridLayout()
+        grid.setSpacing(4)
+        for col, dname in enumerate(("Mo", "Tu", "We", "Th", "Fr", "Sa", "Su")):
+            lbl = _label(dname, tokens.fg_muted, 11, bold=True)
+            lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            grid.addWidget(lbl, 0, col)
+
+        cal = calendar.monthcalendar(now.year, now.month)
+        for r, week in enumerate(cal, start=1):
+            for c, day in enumerate(week):
+                if day == 0:
+                    continue
+                dl = QLabel(str(day))
+                dl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                dl.setFixedSize(30, 26)
+                if day == now.day:
+                    dl.setStyleSheet(
+                        f"background: {tokens.accent_blue}; color: #FFFFFF; border-radius: 13px; font-weight: 600; font-size: 12px;"
+                    )
+                else:
+                    dl.setStyleSheet(f"color: {tokens.fg}; background: transparent; font-size: 12px;")
+                grid.addWidget(dl, r, c)
+
+        self.body.addLayout(grid)
+
+        dt_btn = QPushButton("  Date & Time Settings…")
+        dt_btn.setIcon(render_svg_icon("settings", tokens.fg, 14))
+        dt_btn.setStyleSheet(_action_row_style(tokens))
+        dt_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        dt_btn.clicked.connect(lambda: (open_windows_settings("ms-settings:dateandtime"), self.close()))
+        self.body.addWidget(dt_btn)
+
+
+# ---------------------------------------------------------------------------
+# Media Popup
+# ---------------------------------------------------------------------------
+class MediaPopup(MacPopup):
+    def __init__(self, tokens: MacThemeTokens, parent: QWidget | None = None) -> None:
+        super().__init__(tokens, width=250, parent=parent)
+        self.body.addWidget(_label("Now Playing", tokens.fg, 13, bold=True))
+        self.body.addWidget(_label("Control active media playback", tokens.fg_muted, 11))
+
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        row.addStretch()
+        for icon_name, vk in (
+            ("media_prev", VK_MEDIA_PREV_TRACK),
+            ("media_play", VK_MEDIA_PLAY_PAUSE),
+            ("media_next", VK_MEDIA_NEXT_TRACK),
+        ):
+            btn = QPushButton()
+            btn.setIcon(render_svg_icon(icon_name, tokens.fg, 22))
+            btn.setFixedSize(42, 36)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setStyleSheet(
+                f"QPushButton {{ background: {tokens.tile_bg}; border: none; border-radius: 9px; }}"
+                f"QPushButton:hover {{ background: {tokens.tile_bg_hover}; }}"
+            )
+            btn.clicked.connect(lambda _, key=vk: send_media_key(key))
+            row.addWidget(btn)
+        row.addStretch()
+        self.body.addLayout(row)
+
+
+# ---------------------------------------------------------------------------
+# User & Power Popup
+# ---------------------------------------------------------------------------
+class UserPopup(MacPopup):
+    def __init__(self, tokens: MacThemeTokens, on_open_settings: Callable[[], None], parent: QWidget | None = None) -> None:
+        super().__init__(tokens, width=220, parent=parent)
+        self.body.addWidget(_label(get_username(), tokens.fg, 13, bold=True))
+
+        items = [
+            ("WinBar Settings…", "settings", lambda: on_open_settings()),
+            ("Lock Screen", "lock", lock_workstation),
+            ("Sleep", "dnd", sleep_pc),
+            ("Restart…", "power", restart_pc),
+            ("Shut Down…", "power", shutdown_pc),
+        ]
+        for text, icon_name, fn in items:
+            btn = QPushButton(f"  {text}")
+            btn.setIcon(render_svg_icon(icon_name, tokens.fg, 15))
+            btn.setStyleSheet(_action_row_style(tokens))
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda _, f=fn: (self.close(), f()))
+            self.body.addWidget(btn)
+
+
+# ---------------------------------------------------------------------------
+# Spotlight-style Search Popup
+# ---------------------------------------------------------------------------
+class SearchPopup(MacPopup):
+    def __init__(self, tokens: MacThemeTokens, parent: QWidget | None = None) -> None:
+        super().__init__(tokens, width=420, parent=parent)
+        row = QHBoxLayout()
+        icon = QLabel()
+        icon.setPixmap(render_svg_icon("search", tokens.fg_muted, 18).pixmap(18, 18))
+
+        inp = QLineEdit()
+        inp.setPlaceholderText("Spotlight Search — press Enter to open…")
+        inp.setStyleSheet(
+            f"QLineEdit {{ background: transparent; border: none; color: {tokens.fg}; font-size: 16px; padding: 6px; }}"
+        )
+
+        def _launch() -> None:
+            q = inp.text().strip()
+            self.close()
+            if not q:
+                return
+            import subprocess
+            import urllib.parse
+            import webbrowser
+
+            if "." in q and " " not in q:
+                url = q if q.startswith(("http://", "https://")) else f"https://{q}"
+                webbrowser.open(url)
+            else:
+                try:
+                    subprocess.Popen(["cmd", "/c", "start", "", q], shell=False)
+                except Exception:
+                    webbrowser.open(f"https://www.google.com/search?q={urllib.parse.quote(q)}")
+
+        inp.returnPressed.connect(_launch)
+        row.addWidget(icon)
+        row.addWidget(inp, 1)
+        self.body.addLayout(row)
+        QTimer.singleShot(40, inp.setFocus)
+
+
+# ---------------------------------------------------------------------------
+# Overflow (•••) Popup for hidden widgets
+# ---------------------------------------------------------------------------
+class OverflowPopup(MacPopup):
+    def __init__(
+        self,
+        tokens: MacThemeTokens,
+        hidden_ids: list[str],
+        labels: dict[str, str],
+        on_trigger: Callable[[str], None],
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(tokens, width=220, parent=parent)
+        if not hidden_ids:
+            self.body.addWidget(_label("No hidden items", tokens.fg_muted, 12))
+            return
+        for wid in hidden_ids:
+            btn = QPushButton(f"  {labels.get(wid, wid)}")
+            btn.setStyleSheet(_action_row_style(tokens))
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda _, w=wid: (self.close(), on_trigger(w)))
+            self.body.addWidget(btn)
+
