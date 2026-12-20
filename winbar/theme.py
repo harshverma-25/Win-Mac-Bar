@@ -171,9 +171,9 @@ def resolve_ui_font_family(preferred: str = "SF Pro Text") -> str:
     return QFont().defaultFamily()
 
 
-def make_bar_font(family: str, size: int = 13, weight: QFont.Weight = QFont.Weight.Medium) -> QFont:
+def make_bar_font(family: str, size: float = 12.5, weight: QFont.Weight = QFont.Weight.Medium) -> QFont:
     font = QFont(family)
-    font.setPixelSize(size)
+    font.setPointSizeF(size * 72.0 / 96.0)
     font.setWeight(weight)
     font.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
     font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)

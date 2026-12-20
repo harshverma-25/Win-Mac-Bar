@@ -51,10 +51,10 @@ from winbar.appbar import (
 from winbar.config import CONFIG_DIR, ConfigManager, WIDGET_CATALOG
 from winbar.icons import (
     render_avatar_pixmap,
+    render_bar_icon_pixmap,
     render_battery_pixmap,
     render_language_badge,
     render_svg_icon,
-    render_svg_pixmap,
 )
 from winbar.popups.items import (
     BatteryPopup,
@@ -316,13 +316,9 @@ class WinBarWindow(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
 
         self._font_family = resolve_ui_font_family(str(config.get("font_family", "SF Pro Text")))
-        self._bar_font = make_bar_font(self._font_family, int(config.get("font_size", 13)))
-        self._bar_font_bold = make_bar_font(
-            self._font_family, int(config.get("font_size", 13)), QFont.Weight.DemiBold
-        )
-        self._stats_font = make_bar_font(
-            self._font_family, max(11, int(config.get("font_size", 13)) - 1), QFont.Weight.Medium
-        )
+        self._bar_font = make_bar_font(self._font_family, 12.5)
+        self._bar_font_bold = make_bar_font(self._font_family, 12.5, QFont.Weight.DemiBold)
+        self._stats_font = make_bar_font(self._font_family, 11.5, QFont.Weight.Medium)
 
         root = QHBoxLayout(self)
         root.setContentsMargins(10, 0, 10, 0)
@@ -621,10 +617,9 @@ class WinBarWindow(QWidget):
         self.right_box.setSpacing(spacing)
 
         height = int(self.config.get("bar_height", 30))
-        fsz = int(self.config.get("font_size", 13))
-        self._bar_font = make_bar_font(self._font_family, fsz)
-        self._bar_font_bold = make_bar_font(self._font_family, fsz, QFont.Weight.DemiBold)
-        self._stats_font = make_bar_font(self._font_family, max(11, fsz - 1), QFont.Weight.Medium)
+        self._bar_font = make_bar_font(self._font_family, 12.5)
+        self._bar_font_bold = make_bar_font(self._font_family, 12.5, QFont.Weight.DemiBold)
+        self._stats_font = make_bar_font(self._font_family, 11.5, QFont.Weight.Medium)
         layout_cfg = self.config.get("layout", {})
 
         for zone, box in (("left", self.left_box), ("right", self.right_box)):
@@ -703,7 +698,7 @@ class WinBarWindow(QWidget):
                 key = (icon_name, fg, dpr)
                 if self._render_cache.get(wid) != key:
                     self._render_cache[wid] = key
-                    item.set_pixmap(render_svg_pixmap(icon_name, fg, 17, dpr))
+                    item.set_pixmap(render_bar_icon_pixmap(icon_name, fg, dpr))
                     item.set_text("")
 
             elif wid == "volume":
@@ -716,7 +711,7 @@ class WinBarWindow(QWidget):
                 key = (icon_name, fg, dpr)
                 if self._render_cache.get(wid) != key:
                     self._render_cache[wid] = key
-                    item.set_pixmap(render_svg_pixmap(icon_name, fg, 17, dpr))
+                    item.set_pixmap(render_bar_icon_pixmap(icon_name, fg, dpr))
                     item.set_text("")
 
             elif wid == "dnd":
@@ -725,7 +720,7 @@ class WinBarWindow(QWidget):
                 key = (icon_name, fg, dpr)
                 if self._render_cache.get(wid) != key:
                     self._render_cache[wid] = key
-                    item.set_pixmap(render_svg_pixmap(icon_name, fg, 16, dpr))
+                    item.set_pixmap(render_bar_icon_pixmap(icon_name, fg, dpr))
                     item.set_text("")
 
             elif wid == "user":
@@ -733,12 +728,11 @@ class WinBarWindow(QWidget):
                 key = ("user", avatar_path, fg, dpr)
                 if self._render_cache.get(wid) != key:
                     self._render_cache[wid] = key
-                    item.set_pixmap(render_avatar_pixmap(avatar_path, fg, size=18, dpr=dpr))
+                    item.set_pixmap(render_avatar_pixmap(avatar_path, fg, size=16, dpr=dpr))
                     item.set_text("")
                     item.setToolTip("Windows Account & Power")
 
             elif wid in ("bluetooth", "media", "search", "control_center", "overflow"):
-                size_map = {"bluetooth": 16, "media": 17, "search": 16, "control_center": 17, "overflow": 17}
                 icon_map = {
                     "bluetooth": "bluetooth",
                     "media": "media_play",
@@ -749,7 +743,7 @@ class WinBarWindow(QWidget):
                 key = (wid, fg, dpr)
                 if self._render_cache.get(wid) != key:
                     self._render_cache[wid] = key
-                    item.set_pixmap(render_svg_pixmap(icon_map[wid], fg, size_map[wid], dpr))
+                    item.set_pixmap(render_bar_icon_pixmap(icon_map[wid], fg, dpr))
                     item.set_text("")
 
             elif wid == "language":

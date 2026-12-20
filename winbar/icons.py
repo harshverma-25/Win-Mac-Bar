@@ -1,7 +1,13 @@
-"""SF Symbols–style crisp monochrome SVG icons rendered at native DPI.
+"""Cupertino / SF Symbols–matched monochrome icons with strict macOS optical alignment.
 
-Every icon uses `currentColor` replacement so Light/Dark mode transitions are
-instant and razor-sharp on 1x, 1.25x, 1.5x, 2x, and 3x displays.
+Rules enforced:
+- Fill vs. Stroke split matching macOS menu bar:
+  * Filled: Focus (moon), Volume (speaker + arcs), Wi-Fi, Bluetooth, Overflow dots, Battery body.
+  * Medium rounded stroke (stroke-width="2" on 24x24 viewBox, round caps/joins): Search, User, Media.
+- Hand-crafted Control Center: top pill hollow w/ filled knob on right, bottom pill filled w/ hollow knob on left.
+- Battery: monochrome 22x11 shell (rx=2.5, 1.3px stroke), monochrome fill, inverted bolt cutout when charging
+  (turns red only when <= 15%).
+- Uniform 20px-tall centered QPixmap canvas so EVERY glyph shares the exact same horizontal centerline.
 """
 
 from __future__ import annotations
@@ -12,163 +18,205 @@ from PyQt6.QtCore import QByteArray, QRectF, Qt
 from PyQt6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PyQt6.QtSvg import QSvgRenderer
 
-# All viewBoxes are tuned to match the optical weight & proportions of macOS menu bar icons.
+# Optical (width, height) in logical px for a 28px bar
+OPTICAL_SIZES: dict[str, tuple[float, float]] = {
+    "user": (14.0, 14.0),
+    "media_play": (14.0, 14.0),
+    "media_pause": (14.0, 14.0),
+    "dnd": (14.0, 14.0),
+    "dnd_outline": (14.0, 14.0),
+    "search": (14.0, 14.0),
+    "volume_high": (14.0, 14.0),
+    "volume_mid": (14.0, 14.0),
+    "volume_low": (14.0, 14.0),
+    "volume_mute": (14.0, 14.0),
+    "bluetooth": (14.0, 14.0),
+    "wifi_3": (15.0, 13.0),
+    "wifi_2": (15.0, 13.0),
+    "wifi_1": (15.0, 13.0),
+    "wifi_off": (15.0, 13.0),
+    "control_center": (15.0, 13.0),
+    "overflow": (15.0, 13.0),
+    "airplay": (15.0, 13.0),
+}
+
+UNIFORM_BAR_ICON_HEIGHT = 20.0
+
 SVG_ICONS: dict[str, str] = {
-    # Exact two-stacked-toggles Control Center icon (Screenshots 1 & 3)
-    "control_center": """<svg viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg">
-  <rect x="2.2" y="2.8" width="15.6" height="6.2" rx="3.1" stroke="CURRENT" stroke-width="1.45"/>
-  <circle cx="5.4" cy="5.9" r="2.1" fill="CURRENT"/>
-  <rect x="2.2" y="11" width="15.6" height="6.2" rx="3.1" stroke="CURRENT" stroke-width="1.45"/>
-  <circle cx="14.6" cy="14.1" r="2.1" fill="CURRENT"/>
+    # Hand-crafted macOS Control Center (15x13 optical box):
+    # Top pill: hollow outline with filled knob on RIGHT
+    # Bottom pill: filled pill with hollow knob cutout on LEFT
+    "control_center": """<svg viewBox="0 0 24 21" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <rect x="1.5" y="1.6" width="21" height="7.6" rx="3.8" stroke="CURRENT" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="18.5" cy="5.4" r="2.35" fill="CURRENT"/>
+  <mask id="cc-cut">
+    <rect x="0" y="0" width="24" height="21" fill="white"/>
+    <circle cx="5.5" cy="15.6" r="2.5" fill="black"/>
+  </mask>
+  <rect x="1.5" y="11.8" width="21" height="7.6" rx="3.8" fill="CURRENT" mask="url(#cc-cut)"/>
 </svg>""",
-    # Spotlight magnifying glass (Screenshots 1, 2 & 3)
-    "search": """<svg viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg">
-  <circle cx="9.1" cy="9.1" r="5.3" stroke="CURRENT" stroke-width="1.65"/>
-  <path d="M13.1 13.1L16.7 16.7" stroke="CURRENT" stroke-width="1.65" stroke-linecap="round"/>
+    # Overflow (•••): 3 dots with ~2.2px diameter and ~2px gaps inside 15x13 optical box
+    "overflow": """<svg viewBox="0 0 15 13" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <circle cx="3.3" cy="6.5" r="1.2" fill="CURRENT"/>
+  <circle cx="7.5" cy="6.5" r="1.2" fill="CURRENT"/>
+  <circle cx="11.7" cy="6.5" r="1.2" fill="CURRENT"/>
 </svg>""",
-    # Wi-Fi strength levels (macOS 3-arc fan)
-    "wifi_3": """<svg viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg">
-  <path d="M2.2 7.4C4.4 5.2 7.1 4.1 10 4.1C12.9 4.1 15.6 5.2 17.8 7.4" stroke="CURRENT" stroke-width="1.75" stroke-linecap="round"/>
-  <path d="M4.9 10.3C6.3 8.9 8.1 8.1 10 8.1C11.9 8.1 13.7 8.9 15.1 10.3" stroke="CURRENT" stroke-width="1.75" stroke-linecap="round"/>
-  <path d="M7.6 13.2C8.3 12.5 9.1 12.1 10 12.1C10.9 12.1 11.7 12.5 12.4 13.2" stroke="CURRENT" stroke-width="1.75" stroke-linecap="round"/>
-  <circle cx="10" cy="15.7" r="1.25" fill="CURRENT"/>
+    # Cupertino Search (stroke-width="2" on 24x24 viewBox, rounded caps/joins)
+    "search": """<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <circle cx="10.8" cy="10.8" r="6.6" stroke="CURRENT" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M15.8 15.8L20.5 20.5" stroke="CURRENT" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>""",
-    "wifi_2": """<svg viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg">
-  <path d="M2.2 7.4C4.4 5.2 7.1 4.1 10 4.1C12.9 4.1 15.6 5.2 17.8 7.4" stroke="CURRENT" stroke-opacity="0.28" stroke-width="1.75" stroke-linecap="round"/>
-  <path d="M4.9 10.3C6.3 8.9 8.1 8.1 10 8.1C11.9 8.1 13.7 8.9 15.1 10.3" stroke="CURRENT" stroke-width="1.75" stroke-linecap="round"/>
-  <path d="M7.6 13.2C8.3 12.5 9.1 12.1 10 12.1C10.9 12.1 11.7 12.5 12.4 13.2" stroke="CURRENT" stroke-width="1.75" stroke-linecap="round"/>
-  <circle cx="10" cy="15.7" r="1.25" fill="CURRENT"/>
+    # Cupertino Wi-Fi (FILLED crisp arcs)
+    "wifi_3": """<svg viewBox="0 0 24 20" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <path d="M12 15.2a1.9 1.9 0 1 0 0 3.8 1.9 1.9 0 0 0 0-3.8Z" fill="CURRENT"/>
+  <path d="M12 10.6c-2.2 0-4.2.9-5.7 2.3a1.25 1.25 0 1 0 1.75 1.8c1.05-1 2.45-1.6 3.95-1.6s2.9.6 3.95 1.6a1.25 1.25 0 1 0 1.75-1.8A8 8 0 0 0 12 10.6Z" fill="CURRENT"/>
+  <path d="M12 6c-3.45 0-6.6 1.4-8.85 3.65a1.25 1.25 0 1 0 1.75 1.8A10 10 0 0 1 12 8.5c2.75 0 5.25 1.1 7.1 2.95a1.25 1.25 0 1 0 1.75-1.8A12.5 12.5 0 0 0 12 6Z" fill="CURRENT"/>
+  <path d="M12 1.3C7.25 1.3 2.95 3.2-.1 6.3a1.25 1.25 0 0 0 1.8 1.75A14.5 14.5 0 0 1 12 3.8c4.05 0 7.7 1.65 10.3 4.25a1.25 1.25 0 0 0 1.8-1.75A17 17 0 0 0 12 1.3Z" fill="CURRENT"/>
 </svg>""",
-    "wifi_1": """<svg viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg">
-  <path d="M2.2 7.4C4.4 5.2 7.1 4.1 10 4.1C12.9 4.1 15.6 5.2 17.8 7.4" stroke="CURRENT" stroke-opacity="0.28" stroke-width="1.75" stroke-linecap="round"/>
-  <path d="M4.9 10.3C6.3 8.9 8.1 8.1 10 8.1C11.9 8.1 13.7 8.9 15.1 10.3" stroke="CURRENT" stroke-opacity="0.28" stroke-width="1.75" stroke-linecap="round"/>
-  <path d="M7.6 13.2C8.3 12.5 9.1 12.1 10 12.1C10.9 12.1 11.7 12.5 12.4 13.2" stroke="CURRENT" stroke-width="1.75" stroke-linecap="round"/>
-  <circle cx="10" cy="15.7" r="1.25" fill="CURRENT"/>
+    "wifi_2": """<svg viewBox="0 0 24 20" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <path d="M12 15.2a1.9 1.9 0 1 0 0 3.8 1.9 1.9 0 0 0 0-3.8Z" fill="CURRENT"/>
+  <path d="M12 10.6c-2.2 0-4.2.9-5.7 2.3a1.25 1.25 0 1 0 1.75 1.8c1.05-1 2.45-1.6 3.95-1.6s2.9.6 3.95 1.6a1.25 1.25 0 1 0 1.75-1.8A8 8 0 0 0 12 10.6Z" fill="CURRENT"/>
+  <path d="M12 6c-3.45 0-6.6 1.4-8.85 3.65a1.25 1.25 0 1 0 1.75 1.8A10 10 0 0 1 12 8.5c2.75 0 5.25 1.1 7.1 2.95a1.25 1.25 0 1 0 1.75-1.8A12.5 12.5 0 0 0 12 6Z" fill="CURRENT"/>
+  <path d="M12 1.3C7.25 1.3 2.95 3.2-.1 6.3a1.25 1.25 0 0 0 1.8 1.75A14.5 14.5 0 0 1 12 3.8c4.05 0 7.7 1.65 10.3 4.25a1.25 1.25 0 0 0 1.8-1.75A17 17 0 0 0 12 1.3Z" fill="CURRENT" fill-opacity="0.28"/>
 </svg>""",
-    "wifi_off": """<svg viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg">
-  <path d="M2.2 7.4C4.4 5.2 7.1 4.1 10 4.1C12.9 4.1 15.6 5.2 17.8 7.4" stroke="CURRENT" stroke-opacity="0.32" stroke-width="1.75" stroke-linecap="round"/>
-  <path d="M4.9 10.3C6.3 8.9 8.1 8.1 10 8.1C11.9 8.1 13.7 8.9 15.1 10.3" stroke="CURRENT" stroke-opacity="0.32" stroke-width="1.75" stroke-linecap="round"/>
-  <path d="M7.6 13.2C8.3 12.5 9.1 12.1 10 12.1C10.9 12.1 11.7 12.5 12.4 13.2" stroke="CURRENT" stroke-opacity="0.32" stroke-width="1.75" stroke-linecap="round"/>
-  <circle cx="10" cy="15.7" r="1.25" fill="CURRENT" fill-opacity="0.32"/>
-  <path d="M3.2 3.2L16.8 16.8" stroke="CURRENT" stroke-width="1.7" stroke-linecap="round"/>
+    "wifi_1": """<svg viewBox="0 0 24 20" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <path d="M12 15.2a1.9 1.9 0 1 0 0 3.8 1.9 1.9 0 0 0 0-3.8Z" fill="CURRENT"/>
+  <path d="M12 10.6c-2.2 0-4.2.9-5.7 2.3a1.25 1.25 0 1 0 1.75 1.8c1.05-1 2.45-1.6 3.95-1.6s2.9.6 3.95 1.6a1.25 1.25 0 1 0 1.75-1.8A8 8 0 0 0 12 10.6Z" fill="CURRENT"/>
+  <path d="M12 6c-3.45 0-6.6 1.4-8.85 3.65a1.25 1.25 0 1 0 1.75 1.8A10 10 0 0 1 12 8.5c2.75 0 5.25 1.1 7.1 2.95a1.25 1.25 0 1 0 1.75-1.8A12.5 12.5 0 0 0 12 6Z" fill="CURRENT" fill-opacity="0.28"/>
+  <path d="M12 1.3C7.25 1.3 2.95 3.2-.1 6.3a1.25 1.25 0 0 0 1.8 1.75A14.5 14.5 0 0 1 12 3.8c4.05 0 7.7 1.65 10.3 4.25a1.25 1.25 0 0 0 1.8-1.75A17 17 0 0 0 12 1.3Z" fill="CURRENT" fill-opacity="0.28"/>
 </svg>""",
-    "ethernet": """<svg viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg">
-  <rect x="3" y="4" width="14" height="12" rx="2" stroke="CURRENT" stroke-width="1.5"/>
-  <path d="M7 11H13M8.5 13.5H11.5M6.5 7V9M9 7V9M11.5 7V9M13.5 7V9" stroke="CURRENT" stroke-width="1.4" stroke-linecap="round"/>
+    "wifi_off": """<svg viewBox="0 0 24 20" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <path d="M12 15.2a1.9 1.9 0 1 0 0 3.8 1.9 1.9 0 0 0 0-3.8Z" fill="CURRENT" fill-opacity="0.30"/>
+  <path d="M12 10.6c-2.2 0-4.2.9-5.7 2.3a1.25 1.25 0 1 0 1.75 1.8c1.05-1 2.45-1.6 3.95-1.6s2.9.6 3.95 1.6a1.25 1.25 0 1 0 1.75-1.8A8 8 0 0 0 12 10.6Z" fill="CURRENT" fill-opacity="0.30"/>
+  <path d="M12 6c-3.45 0-6.6 1.4-8.85 3.65a1.25 1.25 0 1 0 1.75 1.8A10 10 0 0 1 12 8.5c2.75 0 5.25 1.1 7.1 2.95a1.25 1.25 0 1 0 1.75-1.8A12.5 12.5 0 0 0 12 6Z" fill="CURRENT" fill-opacity="0.30"/>
+  <path d="M12 1.3C7.25 1.3 2.95 3.2-.1 6.3a1.25 1.25 0 0 0 1.8 1.75A14.5 14.5 0 0 1 12 3.8c4.05 0 7.7 1.65 10.3 4.25a1.25 1.25 0 0 0 1.8-1.75A17 17 0 0 0 12 1.3Z" fill="CURRENT" fill-opacity="0.30"/>
+  <path d="M3.2 2.2L20.8 18.2" stroke="CURRENT" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>""",
-    # Volume icons
-    "volume_high": """<svg viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg">
-  <path d="M3.5 8.2H6.4L10 4.9V15.1L6.4 11.8H3.5C3.1 11.8 2.8 11.5 2.8 11.1V8.9C2.8 8.5 3.1 8.2 3.5 8.2Z" fill="CURRENT"/>
-  <path d="M12.6 7.5C13.4 8.2 13.9 9.1 13.9 10C13.9 10.9 13.4 11.8 12.6 12.5" stroke="CURRENT" stroke-width="1.55" stroke-linecap="round"/>
-  <path d="M14.9 5.3C16.3 6.5 17.1 8.2 17.1 10C17.1 11.8 16.3 13.5 14.9 14.7" stroke="CURRENT" stroke-width="1.55" stroke-linecap="round"/>
+    # Cupertino Volume (FILLED speaker cone + crisp filled arcs)
+    "volume_high": """<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <path d="M3.2 8.8H7.2L12.4 4.2C13.0 3.7 13.8 4.1 13.8 4.9V19.1C13.8 19.9 13.0 20.3 12.4 19.8L7.2 15.2H3.2C2.4 15.2 1.8 14.6 1.8 13.8V10.2C1.8 9.4 2.4 8.8 3.2 8.8Z" fill="CURRENT"/>
+  <path d="M16.4 8.4C17.6 9.3 18.3 10.6 18.3 12C18.3 13.4 17.6 14.7 16.4 15.6" stroke="CURRENT" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M19.2 5.4C21.2 7.1 22.3 9.4 22.3 12C22.3 14.6 21.2 16.9 19.2 18.6" stroke="CURRENT" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>""",
-    "volume_mid": """<svg viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg">
-  <path d="M3.5 8.2H6.4L10 4.9V15.1L6.4 11.8H3.5C3.1 11.8 2.8 11.5 2.8 11.1V8.9C2.8 8.5 3.1 8.2 3.5 8.2Z" fill="CURRENT"/>
-  <path d="M12.6 7.5C13.4 8.2 13.9 9.1 13.9 10C13.9 10.9 13.4 11.8 12.6 12.5" stroke="CURRENT" stroke-width="1.55" stroke-linecap="round"/>
+    "volume_mid": """<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <path d="M3.8 8.8H7.8L13.0 4.2C13.6 3.7 14.4 4.1 14.4 4.9V19.1C14.4 19.9 13.6 20.3 13.0 19.8L7.8 15.2H3.8C3.0 15.2 2.4 14.6 2.4 13.8V10.2C2.4 9.4 3.0 8.8 3.8 8.8Z" fill="CURRENT"/>
+  <path d="M17.2 8.4C18.4 9.3 19.1 10.6 19.1 12C19.1 13.4 18.4 14.7 17.2 15.6" stroke="CURRENT" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>""",
-    "volume_low": """<svg viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg">
-  <path d="M4.2 8.2H7.1L10.7 4.9V15.1L7.1 11.8H4.2C3.8 11.8 3.5 11.5 3.5 11.1V8.9C3.5 8.5 3.8 8.2 4.2 8.2Z" fill="CURRENT"/>
+    "volume_low": """<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <path d="M5.2 8.8H9.2L14.4 4.2C15.0 3.7 15.8 4.1 15.8 4.9V19.1C15.8 19.9 15.0 20.3 14.4 19.8L9.2 15.2H5.2C4.4 15.2 3.8 14.6 3.8 13.8V10.2C3.8 9.4 4.4 8.8 5.2 8.8Z" fill="CURRENT"/>
 </svg>""",
-    # Exact slashed muted speaker (Screenshot 2)
-    "volume_mute": """<svg viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg">
-  <path d="M4.2 8.2H7.1L10.7 4.9V15.1L7.1 11.8H4.2C3.8 11.8 3.5 11.5 3.5 11.1V8.9C3.5 8.5 3.8 8.2 4.2 8.2Z" fill="CURRENT" fill-opacity="0.78"/>
-  <path d="M3.2 3.2L16.6 16.6" stroke="CURRENT" stroke-width="1.75" stroke-linecap="round"/>
+    "volume_mute": """<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <path d="M3.8 8.8H7.8L13.0 4.2C13.6 3.7 14.4 4.1 14.4 4.9V19.1C14.4 19.9 13.6 20.3 13.0 19.8L7.8 15.2H3.8C3.0 15.2 2.4 14.6 2.4 13.8V10.2C2.4 9.4 3.0 8.8 3.8 8.8Z" fill="CURRENT" fill-opacity="0.72"/>
+  <path d="M3.5 3.5L20.5 20.5" stroke="CURRENT" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>""",
-    # Bluetooth
-    "bluetooth": """<svg viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg">
-  <path d="M6.2 6.5L13.8 13.3L10 16.8V3.2L13.8 6.7L6.2 13.5" stroke="CURRENT" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+    # Cupertino Bluetooth (crisp bold glyph)
+    "bluetooth": """<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <path d="M6.8 7.5L17.2 16.5L12 21.2V2.8L17.2 7.5L6.8 16.5" stroke="CURRENT" stroke-width="2.15" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>""",
-    # Focus / Do Not Disturb moon (Screenshot 3)
-    "dnd": """<svg viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg">
-  <path d="M13.8 12.6C12.8 13.0 11.8 13.1 10.7 12.9C8.2 12.4 6.5 10.2 6.7 7.6C6.8 6.1 7.6 4.8 8.8 4.0C6.1 4.2 4.0 6.5 4.0 9.4C4.0 12.5 6.5 15.0 9.6 15.0C11.9 15.0 13.8 13.6 14.7 11.6C14.4 12.0 14.1 12.3 13.8 12.6Z" fill="CURRENT"/>
+    # Cupertino Focus / Moon (SOLID FILLED crescent moon)
+    "dnd": """<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <path d="M18.6 15.4C17.1 16.0 15.4 16.2 13.7 15.9C9.8 15.2 7.2 11.6 7.5 7.6C7.7 5.6 8.6 3.9 10.1 2.7C6.0 3.1 2.8 6.6 2.8 11.0C2.8 15.7 6.6 19.5 11.3 19.5C15.0 19.5 18.1 17.2 19.4 13.9C19.2 14.5 18.9 15.0 18.6 15.4Z" fill="CURRENT"/>
 </svg>""",
-    "dnd_outline": """<svg viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg">
-  <path d="M14.3 12.2C13.3 12.6 12.2 12.7 11.1 12.5C8.5 12.0 6.8 9.7 7.0 7.1C7.1 5.7 7.8 4.5 8.9 3.7C6.0 3.9 3.7 6.3 3.7 9.4C3.7 12.6 6.3 15.2 9.5 15.2C11.9 15.2 13.9 13.8 14.8 11.8L14.3 12.2Z" stroke="CURRENT" stroke-width="1.5" stroke-linejoin="round"/>
+    "dnd_outline": """<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <path d="M18.3 14.9C16.9 15.5 15.3 15.7 13.6 15.4C9.9 14.7 7.4 11.3 7.7 7.5C7.9 5.6 8.8 4.0 10.2 2.9C6.1 3.3 3.0 6.8 3.0 11.0C3.0 15.5 6.7 19.2 11.2 19.2C14.8 19.2 17.9 17.0 19.1 13.8L18.3 14.9Z" fill="CURRENT" fill-opacity="0.88"/>
 </svg>""",
-    # Media circle play / pause (Screenshot 3)
-    "media_play": """<svg viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg">
-  <circle cx="10" cy="10" r="6.7" stroke="CURRENT" stroke-width="1.5"/>
-  <path d="M8.6 7.2L13.2 10L8.6 12.8V7.2Z" fill="CURRENT"/>
+    # Cupertino Media Play / Pause (rounded 2px stroke on 24x24)
+    "media_play": """<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <circle cx="12" cy="12" r="9.0" stroke="CURRENT" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M10.1 8.4L16.1 12L10.1 15.6V8.4Z" fill="CURRENT"/>
 </svg>""",
-    "media_pause": """<svg viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg">
-  <circle cx="10" cy="10" r="6.7" stroke="CURRENT" stroke-width="1.5"/>
-  <rect x="7.8" y="7.1" width="1.7" height="5.8" rx="0.5" fill="CURRENT"/>
-  <rect x="10.5" y="7.1" width="1.7" height="5.8" rx="0.5" fill="CURRENT"/>
+    "media_pause": """<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <circle cx="12" cy="12" r="9.0" stroke="CURRENT" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="8.8" y="8.2" width="2.3" height="7.6" rx="0.8" fill="CURRENT"/>
+  <rect x="12.9" y="8.2" width="2.3" height="7.6" rx="0.8" fill="CURRENT"/>
 </svg>""",
-    "media_prev": """<svg viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg">
-  <path d="M15.8 6.4L10.3 10L15.8 13.6V6.4Z" fill="CURRENT"/>
-  <path d="M9.6 6.4L4.1 10L9.6 13.6V6.4Z" fill="CURRENT"/>
+    "media_prev": """<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <path d="M19.5 6.8L12.0 12L19.5 17.2V6.8Z" fill="CURRENT"/>
+  <path d="M11.6 6.8L4.1 12L11.6 17.2V6.8Z" fill="CURRENT"/>
 </svg>""",
-    "media_next": """<svg viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg">
-  <path d="M4.2 6.4L9.7 10L4.2 13.6V6.4Z" fill="CURRENT"/>
-  <path d="M10.4 6.4L15.9 10L10.4 13.6V6.4Z" fill="CURRENT"/>
+    "media_next": """<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <path d="M4.5 6.8L12.0 12L4.5 17.2V6.8Z" fill="CURRENT"/>
+  <path d="M12.4 6.8L19.9 12L12.4 17.2V6.8Z" fill="CURRENT"/>
 </svg>""",
-    # User circle avatar (Screenshot 2)
-    "user": """<svg viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg">
-  <circle cx="10" cy="10" r="6.9" stroke="CURRENT" stroke-width="1.55"/>
-  <circle cx="10" cy="8.1" r="2.3" fill="CURRENT"/>
-  <path d="M5.6 14.5C6.6 12.7 8.1 11.9 10 11.9C11.9 11.9 13.4 12.7 14.4 14.5" stroke="CURRENT" stroke-width="1.6" stroke-linecap="round"/>
+    # Cupertino User Profile (rounded 2px stroke on 24x24)
+    "user": """<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <circle cx="12" cy="12" r="9.2" stroke="CURRENT" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="12" cy="9.4" r="3.0" fill="CURRENT"/>
+  <path d="M6.4 17.9C7.7 15.5 9.7 14.3 12 14.3C14.3 14.3 16.3 15.5 17.6 17.9" stroke="CURRENT" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>""",
-    # Overflow dots (Screenshot 3)
-    "overflow": """<svg viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg">
-  <circle cx="5.2" cy="10" r="1.45" stroke="CURRENT" stroke-width="1.2"/>
-  <circle cx="10" cy="10" r="1.45" stroke="CURRENT" stroke-width="1.2"/>
-  <circle cx="14.8" cy="10" r="1.45" stroke="CURRENT" stroke-width="1.2"/>
+    # Helper icons for popups & Settings
+    "brightness": """<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <circle cx="12" cy="12" r="4.4" fill="CURRENT"/>
+  <path d="M12 2.8V5.0M12 19.0V21.2M2.8 12H5.0M19.0 12H21.2M5.5 5.5L7.1 7.1M16.9 16.9L18.5 18.5M18.5 5.5L16.9 7.1M7.1 16.9L5.5 18.5" stroke="CURRENT" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>""",
-    # Display / Brightness sun
-    "brightness": """<svg viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg">
-  <circle cx="10" cy="10" r="3.4" fill="CURRENT"/>
-  <path d="M10 3.2V4.7M10 15.3V16.8M3.2 10H4.7M15.3 10H16.8M5.2 5.2L6.3 6.3M13.7 13.7L14.8 14.8M14.8 5.2L13.7 6.3M6.3 13.7L5.2 14.8" stroke="CURRENT" stroke-width="1.5" stroke-linecap="round"/>
+    "settings": """<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <circle cx="12" cy="12" r="3.2" stroke="CURRENT" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M12 3.2L13.3 5.2C13.8 5.3 14.3 5.5 14.8 5.8L17.0 5.0L18.8 6.8L18.0 9.0C18.3 9.5 18.5 10.0 18.6 10.5L20.6 11.8L18.6 13.1C18.5 13.6 18.3 14.1 18.0 14.6L18.8 16.8L17.0 18.6L14.8 17.8C14.3 18.1 13.8 18.3 13.3 18.4L12 20.4L10.7 18.4C10.2 18.3 9.7 18.1 9.2 17.8L7.0 18.6L5.2 16.8L6.0 14.6C5.7 14.1 5.5 13.6 5.4 13.1L3.4 11.8L5.4 10.5C5.5 10.0 5.7 9.5 6.0 9.0L5.2 6.8L7.0 5.0L9.2 5.8C9.7 5.5 10.2 5.3 10.7 5.2L12 3.2Z" stroke="CURRENT" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>""",
-    # Settings gear
-    "settings": """<svg viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg">
-  <circle cx="10" cy="10" r="2.7" stroke="CURRENT" stroke-width="1.5"/>
-  <path d="M10 3.3L11.0 4.9C11.4 5.0 11.8 5.1 12.1 5.3L13.9 4.7L15.3 6.1L14.7 7.9C14.9 8.2 15.0 8.6 15.1 9.0L16.7 10L15.1 11.0C15.0 11.4 14.9 11.8 14.7 12.1L15.3 13.9L13.9 15.3L12.1 14.7C11.8 14.9 11.4 15.0 11.0 15.1L10 16.7L9.0 15.1C8.6 15.0 8.2 14.9 7.9 14.7L6.1 15.3L4.7 13.9L5.3 12.1C5.1 11.8 5.0 11.4 4.9 11.0L3.3 10L4.9 9.0C5.0 8.6 5.1 8.2 5.3 7.9L4.7 6.1L6.1 4.7L7.9 5.3C8.2 5.1 8.6 5.0 9.0 4.9L10 3.3Z" stroke="CURRENT" stroke-width="1.35" stroke-linejoin="round"/>
+    "lock": """<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <rect x="5" y="10.5" width="14" height="9.8" rx="2.4" stroke="CURRENT" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M8.3 10.5V7.8C8.3 5.6 9.9 4.0 12 4.0C14.1 4.0 15.7 5.6 15.7 7.8V10.5" stroke="CURRENT" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>""",
-    # Lock
-    "lock": """<svg viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg">
-  <rect x="4.5" y="8.8" width="11" height="7.6" rx="1.8" stroke="CURRENT" stroke-width="1.5"/>
-  <path d="M7 8.8V6.7C7 5.0 8.3 3.7 10 3.7C11.7 3.7 13 5.0 13 6.7V8.8" stroke="CURRENT" stroke-width="1.5" stroke-linecap="round"/>
+    "power": """<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <path d="M12 3.5V11.2" stroke="CURRENT" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M7.3 6.3C5.3 7.7 4.0 10.0 4.0 12.6C4.0 17.0 7.6 20.5 12 20.5C16.4 20.5 20.0 17.0 20.0 12.6C20.0 10.0 18.7 7.7 16.7 6.3" stroke="CURRENT" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>""",
-    # Power
-    "power": """<svg viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg">
-  <path d="M10 3.3V9.6" stroke="CURRENT" stroke-width="1.65" stroke-linecap="round"/>
-  <path d="M6.4 5.5C4.8 6.6 3.8 8.4 3.8 10.4C3.8 13.8 6.6 16.5 10 16.5C13.4 16.5 16.2 13.8 16.2 10.4C16.2 8.4 15.2 6.6 13.6 5.5" stroke="CURRENT" stroke-width="1.6" stroke-linecap="round"/>
-</svg>""",
-    # Chevron right / left
-    "chevron_right": """<svg viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg">
-  <path d="M7.8 5.2L12.6 10L7.8 14.8" stroke="CURRENT" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
-</svg>""",
-    "chevron_left": """<svg viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg">
-  <path d="M12.2 5.2L7.4 10L12.2 14.8" stroke="CURRENT" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
-</svg>""",
-    # AirPlay / Mirroring
-    "airplay": """<svg viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg">
-  <path d="M5.2 13.6H3.8C3.1 13.6 2.5 13.0 2.5 12.3V5.4C2.5 4.7 3.1 4.1 3.8 4.1H16.2C16.9 4.1 17.5 4.7 17.5 5.4V12.3C17.5 13.0 16.9 13.6 16.2 13.6H14.8" stroke="CURRENT" stroke-width="1.5" stroke-linecap="round"/>
-  <path d="M10 11.4L14 16.2H6L10 11.4Z" fill="CURRENT"/>
+    "airplay": """<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <path d="M6.0 16.8H4.2C3.1 16.8 2.2 15.9 2.2 14.8V6.2C2.2 5.1 3.1 4.2 4.2 4.2H19.8C20.9 4.2 21.8 5.1 21.8 6.2V14.8C21.8 15.9 20.9 16.8 19.8 16.8H18.0" stroke="CURRENT" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M12 13.8L17.0 20.0H7.0L12 13.8Z" fill="CURRENT"/>
 </svg>""",
 }
 
 
 @lru_cache(maxsize=256)
-def render_svg_pixmap(name: str, color: str, size: int = 18, dpr: float = 2.0) -> QPixmap:
-    """Render an SVG icon by name at `size` logical pixels scaled by `dpr`."""
+def render_svg_pixmap(name: str, color: str, size: int = 16, dpr: float = 2.0) -> QPixmap:
+    """Render an SVG icon into a square pixmap (for popups & Settings)."""
     raw = SVG_ICONS.get(name, SVG_ICONS["overflow"])
     svg_data = raw.replace("CURRENT", color).encode("utf-8")
     renderer = QSvgRenderer(QByteArray(svg_data))
-    px_size = max(1, int(round(size * dpr)))
-    pixmap = QPixmap(px_size, px_size)
+    px = max(1, int(round(size * dpr)))
+    pixmap = QPixmap(px, px)
     pixmap.fill(Qt.GlobalColor.transparent)
-    painter = QPainter(pixmap)
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-    renderer.render(painter, QRectF(0, 0, px_size, px_size))
-    painter.end()
+    p = QPainter(pixmap)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+    renderer.render(p, QRectF(0, 0, px, px))
+    p.end()
     pixmap.setDevicePixelRatio(dpr)
     return pixmap
 
 
-def render_svg_icon(name: str, color: str, size: int = 18, dpr: float = 2.0) -> QIcon:
+@lru_cache(maxsize=256)
+def render_bar_icon_pixmap(name: str, color: str, dpr: float = 2.0) -> QPixmap:
+    """Render an SVG icon at its exact optical size centered in a uniform 20px-tall canvas."""
+    opt_w, opt_h = OPTICAL_SIZES.get(name, (14.0, 14.0))
+    canvas_w = opt_w + 2.0
+    canvas_h = UNIFORM_BAR_ICON_HEIGHT
+
+    pw = max(1, int(round(canvas_w * dpr)))
+    ph = max(1, int(round(canvas_h * dpr)))
+    pixmap = QPixmap(pw, ph)
+    pixmap.fill(Qt.GlobalColor.transparent)
+
+    raw = SVG_ICONS.get(name, SVG_ICONS["overflow"])
+    svg_data = raw.replace("CURRENT", color).encode("utf-8")
+    renderer = QSvgRenderer(QByteArray(svg_data))
+
+    target_w = opt_w * dpr
+    target_h = opt_h * dpr
+    ox = (pw - target_w) / 2.0
+    oy = (ph - target_h) / 2.0
+
+    p = QPainter(pixmap)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+    renderer.render(p, QRectF(ox, oy, target_w, target_h))
+    p.end()
+    pixmap.setDevicePixelRatio(dpr)
+    return pixmap
+
+
+def render_svg_icon(name: str, color: str, size: int = 16, dpr: float = 2.0) -> QIcon:
     return QIcon(render_svg_pixmap(name, color, size, dpr))
 
 
@@ -177,12 +225,12 @@ def render_battery_pixmap(
     color: str,
     charging: bool = False,
     low_color: str = "#FF453A",
-    charging_color: str = "#30D158",
     dpr: float = 2.0,
 ) -> QPixmap:
-    """Render an exact macOS-style battery outline, terminal cap, fill, and charging bolt."""
-    w, h = 25, 14
-    pw, ph = int(round(w * dpr)), int(round(h * dpr))
+    """Exact macOS monochrome battery: 22x11 outer shell (rx=2.5, 1.3px stroke), dark bolt cutout."""
+    canvas_w = 26.0
+    canvas_h = UNIFORM_BAR_ICON_HEIGHT
+    pw, ph = int(round(canvas_w * dpr)), int(round(canvas_h * dpr))
     pixmap = QPixmap(pw, ph)
     pixmap.fill(Qt.GlobalColor.transparent)
 
@@ -191,48 +239,51 @@ def render_battery_pixmap(
     p.scale(dpr, dpr)
 
     base = QColor(color)
+    # Center the 22x11 shell vertically inside the 20px-tall canvas
+    shell_x = 1.0
+    shell_y = (canvas_h - 11.0) / 2.0
+    shell_w = 21.0
+    shell_h = 11.0
+
     outline = QColor(base)
-    outline.setAlphaF(0.48)
-
-    # Outer shell
-    shell = QRectF(0.9, 1.4, 20.6, 11.2)
-    p.setPen(QPen(outline, 1.15))
+    outline.setAlphaF(0.45)
+    p.setPen(QPen(outline, 1.3))
     p.setBrush(Qt.BrushStyle.NoBrush)
-    p.drawRoundedRect(shell, 2.8, 2.8)
+    p.drawRoundedRect(QRectF(shell_x, shell_y, shell_w, shell_h), 2.5, 2.5)
 
-    # Terminal cap on right
-    cap_color = QColor(base)
-    cap_color.setAlphaF(0.45)
+    # Positive terminal cap
+    cap = QColor(base)
+    cap.setAlphaF(0.45)
     p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(cap_color)
-    p.drawRoundedRect(QRectF(22.4, 4.9, 1.9, 4.2), 0.95, 0.95)
+    p.setBrush(cap)
+    p.drawRoundedRect(QRectF(shell_x + shell_w + 1.2, shell_y + 3.5, 1.8, 4.0), 0.9, 0.9)
 
-    # Inner fill bar
+    # Inner monochrome fill (turns red ONLY when critically low <= 15% and not charging)
     clamped = max(0, min(100, percent))
-    max_fill_w = 17.0
-    fill_w = max(1.6, max_fill_w * (clamped / 100.0)) if clamped > 0 else 0.0
+    pad = 2.0
+    max_fill_w = shell_w - pad * 2.0
+    fill_w = max(1.8, max_fill_w * (clamped / 100.0)) if clamped > 0 else 0.0
     if fill_w > 0:
-        if charging:
-            fill_c = QColor(charging_color)
-        elif clamped <= 15:
-            fill_c = QColor(low_color)
-        else:
-            fill_c = QColor(base)
+        fill_c = QColor(low_color) if (clamped <= 15 and not charging) else QColor(base)
         p.setBrush(fill_c)
-        p.drawRoundedRect(QRectF(2.7, 3.2, fill_w, 7.6), 1.45, 1.45)
+        p.drawRoundedRect(QRectF(shell_x + pad, shell_y + pad, fill_w, shell_h - pad * 2.0), 1.3, 1.3)
 
-    # Charging lightning bolt centered over the shell
+    # Crisp dark bolt cutout when charging (no clashing neon green!)
     if charging:
+        cx = shell_x + shell_w / 2.0
+        cy = shell_y + shell_h / 2.0
         bolt = QPainterPath()
-        bolt.moveTo(12.2, 2.0)
-        bolt.lineTo(8.5, 7.3)
-        bolt.lineTo(11.1, 7.3)
-        bolt.lineTo(10.0, 12.0)
-        bolt.lineTo(13.9, 6.6)
-        bolt.lineTo(11.3, 6.6)
+        bolt.moveTo(cx + 1.2, cy - 4.4)
+        bolt.lineTo(cx - 2.3, cy + 0.5)
+        bolt.lineTo(cx + 0.1, cy + 0.5)
+        bolt.lineTo(cx - 1.2, cy + 4.4)
+        bolt.lineTo(cx + 2.3, cy - 0.5)
+        bolt.lineTo(cx - 0.1, cy - 0.5)
         bolt.closeSubpath()
-        p.setPen(QPen(QColor("#000000" if base.lightness() > 140 else "#FFFFFF"), 0.7))
-        p.setBrush(base)
+
+        cut_color = QColor("#1C1C22") if base.lightness() > 140 else QColor("#F5F5F7")
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(cut_color)
         p.drawPath(bolt)
 
     p.end()
@@ -241,11 +292,13 @@ def render_battery_pixmap(
 
 
 def render_language_badge(code: str, fg_color: str, dpr: float = 2.0) -> QPixmap:
-    """Render macOS rounded filled input source badge like `[A]` in Screenshot 2."""
+    """Render macOS rounded filled input source badge centered in 20px-tall canvas."""
     text = (code or "A").strip().upper()[:2]
-    w = 18 if len(text) == 1 else 23
-    h = 16
-    pixmap = QPixmap(int(round(w * dpr)), int(round(h * dpr)))
+    bw = 16.0 if len(text) == 1 else 21.0
+    bh = 14.0
+    canvas_w = bw + 2.0
+    canvas_h = UNIFORM_BAR_ICON_HEIGHT
+    pixmap = QPixmap(int(round(canvas_w * dpr)), int(round(canvas_h * dpr)))
     pixmap.fill(Qt.GlobalColor.transparent)
 
     p = QPainter(pixmap)
@@ -255,19 +308,20 @@ def render_language_badge(code: str, fg_color: str, dpr: float = 2.0) -> QPixmap
 
     fg = QColor(fg_color)
     bg = QColor(fg)
-    bg.setAlphaF(0.88)
+    bg.setAlphaF(0.90)
+    ox = (canvas_w - bw) / 2.0
+    oy = (canvas_h - bh) / 2.0
     p.setPen(Qt.PenStyle.NoPen)
     p.setBrush(bg)
-    p.drawRoundedRect(QRectF(0.5, 0.5, w - 1, h - 1), 3.4, 3.4)
+    p.drawRoundedRect(QRectF(ox, oy, bw, bh), 3.2, 3.2)
 
     font = p.font()
-    font.setPixelSize(10)
+    font.setPixelSize(9)
     font.setBold(True)
     p.setFont(font)
-    # Invert text color inside filled badge
     inv = QColor("#1D1D1F") if fg.lightness() > 140 else QColor("#FFFFFF")
     p.setPen(inv)
-    p.drawText(QRectF(0, 0, w, h), Qt.AlignmentFlag.AlignCenter, text)
+    p.drawText(QRectF(ox, oy, bw, bh), Qt.AlignmentFlag.AlignCenter, text)
 
     p.end()
     pixmap.setDevicePixelRatio(dpr)
@@ -278,50 +332,50 @@ def render_language_badge(code: str, fg_color: str, dpr: float = 2.0) -> QPixmap
 def render_avatar_pixmap(
     image_path: str | None,
     fallback_color: str,
-    size: int = 18,
+    size: int = 16,
     dpr: float = 2.0,
 ) -> QPixmap:
-    """Render Windows account picture as a razor-sharp circular avatar with hairline border."""
+    """Render Windows account picture as a crisp circular avatar centered in a 20px canvas if <=18."""
     if not image_path:
-        return render_svg_pixmap("user", fallback_color, size, dpr)
+        return render_bar_icon_pixmap("user", fallback_color, dpr) if size <= 18 else render_svg_pixmap("user", fallback_color, size, dpr)
 
     src = QPixmap(image_path)
     if src.isNull():
-        return render_svg_pixmap("user", fallback_color, size, dpr)
+        return render_bar_icon_pixmap("user", fallback_color, dpr) if size <= 18 else render_svg_pixmap("user", fallback_color, size, dpr)
 
+    canvas_h = int(UNIFORM_BAR_ICON_HEIGHT) if size <= 18 else size
+    canvas_w = size + 2 if size <= 18 else size
+    cw, ch = int(round(canvas_w * dpr)), int(round(canvas_h * dpr))
     px = max(1, int(round(size * dpr)))
-    # Center-crop to square before scaling
+
     sw, sh = src.width(), src.height()
     side = min(sw, sh)
     cx, cy = (sw - side) // 2, (sh - side) // 2
     cropped = src.copy(cx, cy, side, side).scaled(
-        px,
-        px,
-        Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-        Qt.TransformationMode.SmoothTransformation,
+        px, px, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation
     )
 
-    out = QPixmap(px, px)
+    out = QPixmap(cw, ch)
     out.fill(Qt.GlobalColor.transparent)
 
+    ox = (cw - px) / 2.0
+    oy = (ch - px) / 2.0
     p = QPainter(out)
     p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
     p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
 
     clip = QPainterPath()
-    margin = max(1.0, dpr * 0.5)
-    clip.addEllipse(QRectF(margin, margin, px - margin * 2, px - margin * 2))
+    clip.addEllipse(QRectF(ox, oy, px, px))
     p.setClipPath(clip)
-    p.drawPixmap(0, 0, cropped)
+    p.drawPixmap(int(round(ox)), int(round(oy)), cropped)
 
     p.setClipping(False)
     ring = QColor(fallback_color)
     ring.setAlphaF(0.28)
-    p.setPen(QPen(ring, max(1.0, dpr * 0.8)))
+    p.setPen(QPen(ring, max(1.0, dpr * 0.75)))
     p.setBrush(Qt.BrushStyle.NoBrush)
-    p.drawEllipse(QRectF(margin, margin, px - margin * 2, px - margin * 2))
+    p.drawEllipse(QRectF(ox + 0.5, oy + 0.5, px - 1.0, px - 1.0))
 
     p.end()
     out.setDevicePixelRatio(dpr)
     return out
-
