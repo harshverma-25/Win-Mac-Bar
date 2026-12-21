@@ -72,6 +72,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "spotlight_conversions": True,
     "spotlight_clipboard": True,
     "spotlight_recents": True,
+    "taskbar_hide_tray": False,
+    "taskbar_hide_clock": False,
+    "taskbar_pill_mode": False,
+    "taskbar_pill_radius": 10,
+    "taskbar_pill_padding": 10,
     "popup_blur": False,
     "motion_mode": "expressive",  # "expressive" | "crisp" | "reduced"
     "preview_wallpaper": "aurora",  # "aurora" | "midnight" | "sunset" | "ocean" | "daylight"

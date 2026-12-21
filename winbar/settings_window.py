@@ -402,6 +402,7 @@ class SettingsWindow(QWidget):
 
         nav_items = [
             ("Menu Bar", "control_center"),
+            ("Taskbar", "app_window"),
             ("Appearance", "palette"),
             ("Date & Time", "clock"),
             ("Widgets", "widgets_icon"),
@@ -427,6 +428,7 @@ class SettingsWindow(QWidget):
         self._stack = QStackedWidget()
         self._stack.setStyleSheet("background: transparent;")
         self._stack.addWidget(self._build_menubar_page())
+        self._stack.addWidget(self._build_taskbar_page())
         self._stack.addWidget(self._build_appearance_page())
         self._stack.addWidget(self._build_datetime_page())
         self._stack.addWidget(self._build_widgets_page())
@@ -455,7 +457,7 @@ class SettingsWindow(QWidget):
         cur = self._stack.currentWidget()
         if cur is not None:
             fade_widget_in(cur, 140)
-        if idx == 4:
+        if idx == 5:
             self._refresh_ram()
 
     # ------------------------------------------------------------------
@@ -643,7 +645,192 @@ class SettingsWindow(QWidget):
         return scroll
 
     # ------------------------------------------------------------------
-    # Page 2: Appearance
+    # Page 2: Windows 11 Taskbar
+    # ------------------------------------------------------------------
+    def _build_taskbar_page(self) -> QWidget:
+        from winbar.services import taskbar_service as tb
+
+        scroll, v = self._page_shell("Taskbar")
+        state = tb.get_taskbar_state(
+            hide_tray_pref=bool(self.config.get("taskbar_hide_tray", False)),
+            pill_mode_pref=bool(self.config.get("taskbar_pill_mode", False)),
+        )
+
+        v.addWidget(self._section_title("LAYOUT & BEHAVIOR"))
+        c1 = self._new_card()
+        r_al, self.cb_tb_align = self._combo_row(
+            "Alignment",
+            [("center", "Center"), ("left", "Left")],
+            state.alignment,
+            lambda k: self._apply_tb(lambda: tb.set_alignment(k), f"Aligned {k}"),
+        )
+        c1.add_row(r_al)
+        r_sz, self.cb_tb_size = self._combo_row(
+            "Taskbar size",
+            [("small", "Small"), ("normal", "Normal")],
+            state.size,
+            lambda k: self._apply_tb(
+                lambda: tb.set_taskbar_size(k),
+                f"Size set to {k.title()} (restart Explorer if unchanged)",
+            ),
+        )
+        c1.add_row(r_sz)
+        r_ah, self.sw_tb_autohide = self._toggle_row(
+            "Auto-hide taskbar",
+            "Slide the Windows taskbar away until you move to the bottom edge.",
+            state.auto_hide,
+            lambda ch: self._apply_tb(lambda: tb.set_auto_hide(ch), "Auto-hide updated"),
+        )
+        c1.add_row(r_ah)
+        r_sb, self.cb_tb_search = self._combo_row(
+            "Search bar",
+            [("hidden", "Hidden"), ("icon", "Icon only"), ("pill", "Search pill"), ("box", "Full box")],
+            state.search_mode,
+            lambda k: self._apply_tb(lambda: tb.set_search_mode(k), "Search bar updated"),
+        )
+        c1.add_row(r_sb)
+        r_cm, self.cb_tb_combine = self._combo_row(
+            "Combine taskbar buttons",
+            [("always", "Always"), ("full", "When taskbar is full"), ("never", "Never")],
+            state.combine_mode,
+            lambda k: self._apply_tb(lambda: tb.set_combine_mode(k), "Button grouping updated"),
+        )
+        c1.add_row(r_cm)
+        v.addWidget(c1)
+
+        v.addWidget(self._section_title("TASKBAR TRIM (UIA CLIPPING)"))
+        c_clip = self._new_card()
+        cur_clip = "pill" if state.pill_mode else ("hide_tray" if not state.show_tray else "none")
+        r_cl, self.cb_tb_clip = self._combo_row(
+            "Trim mode",
+            [
+                ("none", "Full width (Default)"),
+                ("hide_tray", "Hide right-side tray"),
+                ("pill", "Floating pill (Apps only)"),
+            ],
+            cur_clip,
+            lambda k: (
+                self.config.update(taskbar_pill_mode=(k == "pill"), taskbar_hide_tray=(k == "hide_tray")),
+                self._apply_tb(lambda: tb.apply_clip_mode(k, int(self.config.get("taskbar_pill_radius", 10)), int(self.config.get("taskbar_pill_padding", 10))), f"Trim: {k.replace('_', ' ')}"),
+            ),
+        )
+        c_clip.add_row(r_cl)
+        r_pr, self.sl_tb_rad = self._slider_row(
+            "Pill corner radius",
+            "0px",
+            f"{int(self.config.get('taskbar_pill_radius', 10))}px",
+            int(self.config.get("taskbar_pill_radius", 10)),
+            0,
+            18,
+            lambda val: self.config.update(taskbar_pill_radius=int(val)),
+        )
+        c_clip.add_row(r_pr)
+        r_pp, self.sl_tb_pad = self._slider_row(
+            "Pill side padding",
+            "0px",
+            f"{int(self.config.get('taskbar_pill_padding', 10))}px",
+            int(self.config.get("taskbar_pill_padding", 10)),
+            0,
+            24,
+            lambda val: self.config.update(taskbar_pill_padding=int(val)),
+        )
+        c_clip.add_row(r_pp)
+        v.addWidget(c_clip)
+
+        v.addWidget(self._section_title("VISIBLE ITEMS"))
+        c2 = self._new_card()
+        r_tv, self.sw_tb_tv = self._toggle_row(
+            "Task View button",
+            "Show or hide the virtual desktops switcher icon.",
+            state.show_task_view,
+            lambda ch: self._apply_tb(lambda: tb.set_task_view_visible(ch), "Task View updated"),
+        )
+        c2.add_row(r_tv)
+        r_wg, self.sw_tb_wg = self._toggle_row(
+            "Widgets button",
+            "Show or hide the Windows Widgets / Weather button.",
+            state.show_widgets,
+            lambda ch: self._apply_tb(lambda: tb.set_widgets_visible(ch), "Widgets button updated"),
+        )
+        c2.add_row(r_wg)
+        r_ch, self.sw_tb_ch = self._toggle_row(
+            "Chat button",
+            "Show or hide the Microsoft Teams Chat icon.",
+            state.show_chat,
+            lambda ch: self._apply_tb(lambda: tb.set_chat_visible(ch), "Chat button updated"),
+        )
+        c2.add_row(r_ch)
+        r_ck, self.sw_tb_ck = self._toggle_row(
+            "Show clock & date",
+            "Hide the taskbar clock when using WinBar's top menu bar clock (Win11 23H2+).",
+            state.show_clock and not bool(self.config.get("taskbar_hide_clock", False)),
+            lambda ch: (
+                self.config.update(taskbar_hide_clock=not ch),
+                self._apply_tb(lambda: tb.set_clock_visible(ch), "Taskbar clock updated"),
+            ),
+        )
+        c2.add_row(r_ck)
+        v.addWidget(c2)
+
+        v.addWidget(self._section_title("RESET"))
+        c3 = self._new_card()
+        rw = QWidget()
+        rw.setStyleSheet("background: transparent;")
+        rl = QHBoxLayout(rw)
+        rl.setContentsMargins(16, 12, 16, 12)
+        rl.setSpacing(8)
+        self._tb_status_lbl = _lbl("Clips Shell_TrayWnd via UIA — zero DLL injection.", 12, muted=True)
+        rl.addWidget(self._tb_status_lbl, 1)
+        ex_btn = QPushButton("Restart Explorer")
+        ex_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        ex_btn.setStyleSheet(self._btn_style())
+        ex_btn.clicked.connect(lambda: (tb.restart_explorer(), self._apply_tb(lambda: None, "Restarting Explorer…")))
+        rs_btn = QPushButton("Restore Windows Defaults")
+        rs_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        rs_btn.setStyleSheet(self._btn_style())
+        rs_btn.clicked.connect(self._restore_taskbar_defaults)
+        rl.addWidget(ex_btn)
+        rl.addWidget(rs_btn)
+        c3.add_row(rw)
+        v.addWidget(c3)
+        v.addStretch()
+        return scroll
+
+    def _apply_tb(self, fn, msg: str) -> None:
+        try:
+            fn()
+            if hasattr(self, "_tb_status_lbl") and not sip.isdeleted(self._tb_status_lbl):
+                self._tb_status_lbl.setText(f"●  {msg}")
+                self._tb_status_lbl.setStyleSheet("color: #30D158; background: transparent; font-size: 12px;")
+        except Exception:
+            if hasattr(self, "_tb_status_lbl") and not sip.isdeleted(self._tb_status_lbl):
+                self._tb_status_lbl.setText("Could not apply taskbar change.")
+                self._tb_status_lbl.setStyleSheet("color: #FF453A; background: transparent; font-size: 12px;")
+
+    def _restore_taskbar_defaults(self) -> None:
+        from winbar.services import taskbar_service as tb
+
+        tb.restore_windows_defaults()
+        self.config.update(taskbar_hide_tray=False, taskbar_hide_clock=False, taskbar_pill_mode=False)
+        for sw, val in (
+            (getattr(self, "sw_tb_autohide", None), False),
+            (getattr(self, "sw_tb_tv", None), True),
+            (getattr(self, "sw_tb_wg", None), True),
+            (getattr(self, "sw_tb_ch", None), False),
+            (getattr(self, "sw_tb_ck", None), True),
+        ):
+            if sw is not None and not sip.isdeleted(sw):
+                sw.setChecked(val)
+        if hasattr(self, "cb_tb_clip") and not sip.isdeleted(self.cb_tb_clip):
+            self.cb_tb_clip.setCurrentIndex(0)
+        if hasattr(self, "cb_tb_size") and not sip.isdeleted(self.cb_tb_size):
+            self.cb_tb_size.setCurrentIndex(1)
+        if hasattr(self, "_tb_status_lbl") and not sip.isdeleted(self._tb_status_lbl):
+            self._tb_status_lbl.setText("●  Restored Windows 11 taskbar defaults.")
+            self._tb_status_lbl.setStyleSheet("color: #30D158; background: transparent; font-size: 12px;")
+
+    # ------------------------------------------------------------------
+    # Page 3: Appearance
     # ------------------------------------------------------------------
     def _build_appearance_page(self) -> QWidget:
         scroll, v = self._page_shell("Appearance")
@@ -886,9 +1073,8 @@ class SettingsWindow(QWidget):
 
         v.addWidget(self._section_title("SPOTLIGHT SEARCH"))
         c2 = self._new_card()
-        r_hk = self._combo_row(
+        r_hk, self.cb_sp_hotkey = self._combo_row(
             "Global shortcut",
-            "Opens macOS-style Spotlight in the upper center of the screen.",
             [("alt_space", "Alt + Space"), ("ctrl_space", "Ctrl + Space")],
             str(self.config.get("spotlight_hotkey", "alt_space")),
             lambda k: self.config.update(spotlight_hotkey=k),

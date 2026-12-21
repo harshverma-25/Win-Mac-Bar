@@ -592,6 +592,7 @@ class WinBarWindow(QWidget):
                     msg = wintypes.MSG.from_address(addr)
                     if msg.message == WM_TASKBAR_CREATED:
                         QTimer.singleShot(600, self._reposition_and_blur)
+                        QTimer.singleShot(900, self._apply_taskbar_overrides)
                     elif msg.message == WM_HOTKEY and msg.wParam == HOTKEY_SPOTLIGHT_ID:
                         QTimer.singleShot(0, self._toggle_spotlight)
         except Exception:
@@ -636,6 +637,8 @@ class WinBarWindow(QWidget):
         if not self._hotkey_registered:
             self._register_spotlight_hotkey(hwnd)
         self._reposition_and_blur()
+        # Re-apply Windows taskbar tray/clock visibility preferences if enabled
+        QTimer.singleShot(400, self._apply_taskbar_overrides)
         # Lazy-start SMTC worker after the bar window is shown so startup stays instant
         QTimer.singleShot(250, self._media_service.start)
         # Pre-build Spotlight app index on a background daemon thread ~1.1s after startup
@@ -1447,7 +1450,50 @@ class WinBarWindow(QWidget):
             self._register_spotlight_hotkey(int(self.winId()))
             if self._settings_is_alive() and self._settings_win is not None and hasattr(self._settings_win, "refresh_hotkey_status"):
                 self._settings_win.refresh_hotkey_status()
+        if dirty & {"taskbar_hide_tray", "taskbar_hide_clock", "taskbar_pill_mode", "taskbar_pill_radius", "taskbar_pill_padding"}:
+            self._apply_taskbar_overrides()
         self.update()
+
+    def _taskbar_clip_mode(self) -> str:
+        if bool(self.config.get("taskbar_pill_mode", False)):
+            return "pill"
+        if bool(self.config.get("taskbar_hide_tray", False)):
+            return "hide_tray"
+        return "none"
+
+    def _apply_taskbar_overrides(self) -> None:
+        mode = self._taskbar_clip_mode()
+        if not hasattr(self, "_tb_clip_timer"):
+            self._tb_clip_timer = QTimer(self)
+            self._tb_clip_timer.setInterval(220)
+            self._tb_clip_timer.timeout.connect(self._tick_taskbar_clip)
+        try:
+            from winbar.services import taskbar_service as tb
+
+            if mode == "none":
+                self._tb_clip_timer.stop()
+                tb.restore_clip_region()
+            else:
+                self._tick_taskbar_clip()
+                if not self._tb_clip_timer.isActive():
+                    self._tb_clip_timer.start()
+        except Exception:
+            pass
+
+    def _tick_taskbar_clip(self) -> None:
+        mode = self._taskbar_clip_mode()
+        if mode == "none":
+            if hasattr(self, "_tb_clip_timer"):
+                self._tb_clip_timer.stop()
+            return
+        try:
+            from winbar.services import taskbar_service as tb
+
+            rad = int(self.config.get("taskbar_pill_radius", 10))
+            pad = int(self.config.get("taskbar_pill_padding", 10))
+            tb.apply_clip_mode(mode, corner_radius=rad, pad_x=pad)
+        except Exception:
+            pass
 
     def _register_spotlight_hotkey(self, hwnd: int) -> None:
         if self._hotkey_registered:
@@ -1756,6 +1802,16 @@ class WinBarWindow(QWidget):
 
     def cleanup(self) -> None:
         self._close_active_popup()
+        if hasattr(self, "_tb_clip_timer"):
+            self._tb_clip_timer.stop()
+        # Always restore native Windows taskbar region on exit so user is never stuck without a tray
+        if self._taskbar_clip_mode() != "none":
+            try:
+                from winbar.services import taskbar_service as tb
+
+                tb.restore_clip_region()
+            except Exception:
+                pass
         if hasattr(self, "_left_backdrop"):
             self._left_backdrop.hide()
         if hasattr(self, "_right_backdrop"):
