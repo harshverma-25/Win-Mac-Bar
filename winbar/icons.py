@@ -643,3 +643,27 @@ def render_album_art_pixmap(
     p.end()
     out.setDevicePixelRatio(dpr)
     return out
+
+
+def app_logo_icon(fallback_color: str = "#FFFFFF", size: int = 24) -> QIcon:
+    """Return the official WinBar app logo QIcon from assets/winbar.svg (or .png)."""
+    import sys
+    from pathlib import Path
+
+    candidates = [
+        Path(__file__).resolve().parent.parent / "assets" / "winbar.svg",
+        Path(__file__).resolve().parent.parent / "assets" / "winbar.png",
+    ]
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.extend([
+            Path(meipass) / "assets" / "winbar.svg",
+            Path(meipass) / "assets" / "winbar.png",
+        ])
+    for p in candidates:
+        if p.exists():
+            icon = QIcon(str(p))
+            if not icon.isNull():
+                return icon
+    return render_svg_icon("control_center", fallback_color, size)
+

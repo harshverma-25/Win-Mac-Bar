@@ -57,6 +57,7 @@ from winbar.appbar import (
 )
 from winbar.config import CONFIG_DIR, ConfigManager, WIDGET_CATALOG
 from winbar.icons import (
+    app_logo_icon,
     render_avatar_pixmap,
     render_bar_icon_pixmap,
     render_battery_pixmap,
@@ -549,7 +550,7 @@ class WinBarWindow(QWidget):
         if not QSystemTrayIcon.isSystemTrayAvailable():
             return
         tray = QSystemTrayIcon(self)
-        tray.setIcon(render_svg_icon("control_center", "#FFFFFF" if self.tokens.is_dark else "#1D1D1F", 24))
+        tray.setIcon(app_logo_icon("#FFFFFF" if self.tokens.is_dark else "#1D1D1F", 24))
         tray.setToolTip("WinBar")
 
         menu = QMenu()
@@ -1501,7 +1502,7 @@ class WinBarWindow(QWidget):
         if hasattr(self, "theme_watcher") and hasattr(self.theme_watcher, "_timer"):
             self.theme_watcher._timer.stop()
         if self._tray is not None:
-            self._tray.setIcon(render_svg_icon("control_center", "#FFFFFF" if tokens.is_dark else "#1D1D1F", 24))
+            self._tray.setIcon(app_logo_icon("#FFFFFF" if tokens.is_dark else "#1D1D1F", 24))
         self.update()
 
     def _on_keys_changed(self, _data: dict, dirty: set) -> None:

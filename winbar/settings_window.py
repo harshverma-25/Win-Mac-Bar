@@ -31,7 +31,7 @@ from PyQt6.QtWidgets import (
 from winbar import __version__
 from winbar.appbar import apply_window_chrome
 from winbar.config import CONFIG_DIR, ConfigManager, LAYOUT_ZONES, WIDGET_CATALOG
-from winbar.icons import render_battery_pixmap, render_svg_icon, render_svg_pixmap
+from winbar.icons import app_logo_icon, render_battery_pixmap, render_svg_icon, render_svg_pixmap
 from winbar.theme import (
     MacThemeTokens,
     PRESET_ORDER,
@@ -389,7 +389,7 @@ class SettingsWindow(QWidget):
         self._cards: list[_GroupedCard] = []
 
         self.setWindowTitle("WinBar Settings")
-        self.setWindowIcon(render_svg_icon("control_center", self.tokens.fg, 24))
+        self.setWindowIcon(app_logo_icon(self.tokens.fg, 24))
         self.resize(910, 640)
         self.setMinimumSize(820, 560)
         self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
@@ -1688,7 +1688,7 @@ class SettingsWindow(QWidget):
             pass
         down_arrow_css = f"image: url({arrow_path}); width: 10px; height: 10px;" if arrow_path else ""
 
-        self.setWindowIcon(render_svg_icon("control_center", t.fg, 24))
+        self.setWindowIcon(app_logo_icon(t.fg, 24))
         self._nav.set_tokens(t)
         self._preview.set_tokens(t)
         if hasattr(self, "_media_preview") and not sip.isdeleted(self._media_preview):
