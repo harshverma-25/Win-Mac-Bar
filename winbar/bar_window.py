@@ -1497,10 +1497,6 @@ class WinBarWindow(QWidget):
         self._render_cache.clear()
         self._reposition_and_blur()
         self._refresh_all_visuals()
-        if hasattr(self, "_scheduler"):
-            self._scheduler.stop()
-        if hasattr(self, "theme_watcher") and hasattr(self.theme_watcher, "_timer"):
-            self.theme_watcher._timer.stop()
         if self._tray is not None:
             self._tray.setIcon(app_logo_icon("#FFFFFF" if tokens.is_dark else "#1D1D1F", 24))
         self.update()
