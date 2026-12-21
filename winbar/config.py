@@ -51,16 +51,16 @@ LAYOUT_ZONES = ("left", "right", "overflow", "disabled")
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "preset": "adaptive_glass",  # see THEME_PRESETS in winbar.theme
-    "bar_style": "floating",  # "docked" | "floating" | "islands"
+    "bar_style": "docked",  # "docked" | "floating" | "islands"
     "theme_mode": "auto",  # "auto" | "dark" | "light"
     "corner_style": "rounded",  # "sharp" | "soft" | "rounded"
     "corner_radius": 10,  # 0..16 continuous radius
-    "blur_strength": 78,  # 0..100 Acrylic blur strength
-    "bar_height": 29,
-    "item_spacing": 2,
-    "bar_opacity": 0.48,
+    "blur_strength": 100,  # 0..100 Acrylic blur strength
+    "bar_height": 28,
+    "item_spacing": 0,
+    "bar_opacity": 1.0,
     "accent_color": "system",  # "system" or "#RRGGBB"
-    "adaptive_contrast": False,
+    "adaptive_contrast": True,
     "reactive_media_tint": False,
     "show_visualizer": True,
     "media_bar_style": "full",  # "dynamic_icon" | "controls" | "compact" | "full"
@@ -73,13 +73,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "spotlight_clipboard": True,
     "spotlight_recents": True,
     "taskbar_hide_tray": False,
-    "taskbar_hide_clock": False,
-    "taskbar_pill_mode": False,
-    "taskbar_pill_radius": 10,
+    "taskbar_hide_clock": True,
+    "taskbar_pill_mode": True,
+    "taskbar_pill_radius": 11,
     "taskbar_pill_padding": 10,
     "popup_blur": False,
     "motion_mode": "expressive",  # "expressive" | "crisp" | "reduced"
-    "preview_wallpaper": "aurora",  # "aurora" | "midnight" | "sunset" | "ocean" | "daylight"
+    "preview_wallpaper": "daylight",  # "aurora" | "midnight" | "sunset" | "ocean" | "daylight"
     "font_family": "SF Pro Text",
     "font_size": 12.5,
     "show_battery_percent": True,
@@ -92,10 +92,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "reserve_screen_space": True,
     "layout": {
         "left": [
+            "user",
             "active_app",
+            "media",
         ],
         "right": [
-            "media",
+            "sys_stats",
             "dnd",
             "bluetooth",
             "volume",
@@ -116,9 +118,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "weather",
         ],
         "disabled": [
-            "user",
             "language",
-            "sys_stats",
             "net_traffic",
             "power_plan",
             "recycle_bin",
