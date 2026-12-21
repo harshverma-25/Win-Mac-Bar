@@ -37,7 +37,7 @@ No Python installation required. Pick either option below:
 | **Portable `.exe`** | Running without installing (single executable) | [**Download WinBar-Portable.exe**](https://github.com/harshverma-25/Win-Mac-Bar/releases/latest/download/WinBar-Portable.exe) |
 | **All Releases** | Release notes & older versions | [**GitHub Releases**](https://github.com/harshverma-25/Win-Mac-Bar/releases/latest) |
 
-> **Built-in Auto-Updater:** WinBar automatically checks GitHub Releases and notifies you when a new version is available. You can update in-place from **Settings → General** without uninstalling.
+> **Built-in Auto-Updater:** WinBar checks GitHub Releases on launch and shows a macOS-style **Software Update** popup (plus a blue dot badge in **Settings → General**) so you can update in-place without uninstalling.
 
 ---
 
