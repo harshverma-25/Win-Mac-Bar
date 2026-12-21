@@ -41,7 +41,11 @@ DWMSBT_MAINWINDOW = 2  # Mica
 DWMSBT_TRANSIENTWINDOW = 3  # Acrylic
 DWMSBT_TABBEDWINDOW = 4  # Mica Alt
 
+GWL_STYLE = -16
 GWL_EXSTYLE = -20
+WS_CAPTION = 0x00C00000
+WS_THICKFRAME = 0x00040000
+WS_MAXIMIZE = 0x01000000
 WS_EX_TOOLWINDOW = 0x00000080
 WS_EX_NOACTIVATE = 0x08000000
 WS_EX_TRANSPARENT = 0x00000020
@@ -365,31 +369,80 @@ class AppBarController:
             self._registered = False
 
 
+_IGNORED_FULLSCREEN_CLASSES = frozenset({
+    "Progman",
+    "WorkerW",
+    "Shell_TrayWnd",
+    "Shell_SecondaryTrayWnd",
+    "NotifyIconOverflowWindow",
+    "MultitaskingViewFrame",
+    "XamlExplorerHostIslandWindow",
+    "Windows.UI.Core.CoreWindow",
+})
+
+
+def get_foreground_root_hwnd() -> int:
+    """Return top-level root HWND of the current foreground window (0 if none)."""
+    try:
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return 0
+        root = user32.GetAncestor(hwnd, GA_ROOT)
+        return int(root) if root else int(hwnd)
+    except Exception:
+        return 0
+
+
+def describe_foreground_window() -> str:
+    """Compact diagnostic string for the current foreground root window."""
+    try:
+        hwnd = get_foreground_root_hwnd()
+        if not hwnd:
+            return "hwnd=0"
+        h = wintypes.HWND(hwnd)
+        buf = ctypes.create_unicode_buffer(64)
+        user32.GetClassNameW(h, buf, 64)
+        rect = RECT()
+        user32.GetWindowRect(h, ctypes.byref(rect))
+        st = user32.GetWindowLongPtrW(h, GWL_STYLE) & 0xFFFFFFFF
+        mon = user32.MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST)
+        mi = MONITORINFO()
+        mi.cbSize = ctypes.sizeof(MONITORINFO)
+        m_str = w_str = "?"
+        if mon and user32.GetMonitorInfoW(mon, ctypes.byref(mi)):
+            m = mi.rcMonitor
+            w = mi.rcWork
+            m_str = f"({m.left},{m.top},{m.right},{m.bottom})"
+            w_str = f"({w.left},{w.top},{w.right},{w.bottom})"
+        qval = -1
+        if _sh_quns is not None:
+            q = ctypes.c_int(0)
+            if _sh_quns(ctypes.byref(q)) == 0:
+                qval = q.value
+        return (
+            f"hwnd={hwnd} cls={buf.value} rect=({rect.left},{rect.top},{rect.right},{rect.bottom}) "
+            f"mon={m_str} work={w_str} style=0x{st:08x} quns={qval}"
+        )
+    except Exception as exc:
+        return f"err={exc}"
+
+
 def is_foreground_fullscreen(
     ignore_hwnds: set[int] | None = None,
     bar_hwnd: int | None = None,
 ) -> bool:
-    """Return True if the active foreground window covers WinBar's monitor (or exclusive D3D fullscreen)."""
+    """Return True if the active foreground window is fullscreen on WinBar's monitor."""
     try:
-        hwnd = user32.GetForegroundWindow()
-        if not hwnd:
+        hwnd_int = get_foreground_root_hwnd()
+        if not hwnd_int:
             return False
-        root = user32.GetAncestor(hwnd, GA_ROOT)
-        if root:
-            hwnd = root
-        if ignore_hwnds and int(hwnd) in ignore_hwnds:
+        if ignore_hwnds and hwnd_int in ignore_hwnds:
             return False
+        hwnd = wintypes.HWND(hwnd_int)
 
         buf = ctypes.create_unicode_buffer(64)
         user32.GetClassNameW(hwnd, buf, 64)
-        if buf.value in (
-            "Progman",
-            "WorkerW",
-            "Shell_TrayWnd",
-            "Shell_SecondaryTrayWnd",
-            "NotifyIconOverflowWindow",
-            "MultitaskingViewFrame",
-        ):
+        if buf.value in _IGNORED_FULLSCREEN_CLASSES:
             return False
 
         if user32.IsIconic(hwnd):
@@ -422,12 +475,30 @@ def is_foreground_fullscreen(
             return False
 
         m = mi.rcMonitor
-        tol = 2  # handle 1-2px rounding under fractional DPI scaling (e.g. 125%, 150%)
-        return (
+        w = mi.rcWork
+        tol = 4  # handle fractional DPI rounding (125%, 150%, 175%)
+
+        # Case 1: Window covers the entire physical monitor (standard fullscreen)
+        if (
             rect.left <= m.left + tol
             and rect.top <= m.top + tol
             and rect.right >= m.right - tol
             and rect.bottom >= m.bottom - tol
-        )
+        ):
+            return True
+
+        # Case 2: Borderless video/browser fullscreen clamped to rcWork (below AppBar)
+        style = user32.GetWindowLongPtrW(hwnd, GWL_STYLE) & 0xFFFFFFFF
+        borderless = not (style & WS_CAPTION) and not (style & WS_THICKFRAME) and not (style & WS_MAXIMIZE)
+        if (
+            borderless
+            and rect.left <= w.left + tol
+            and rect.top <= w.top + tol
+            and rect.right >= w.right - tol
+            and rect.bottom >= w.bottom - tol
+        ):
+            return True
+
+        return False
     except Exception:
         return False

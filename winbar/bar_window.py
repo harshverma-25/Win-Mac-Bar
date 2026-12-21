@@ -52,6 +52,8 @@ from winbar.appbar import (
     AppBarController,
     WM_APPBAR_CALLBACK,
     apply_acrylic_blur,
+    describe_foreground_window,
+    get_foreground_root_hwnd,
     is_foreground_fullscreen,
     keep_behind,
     make_tool_window,
@@ -447,6 +449,7 @@ class WinBarWindow(QWidget):
         self._timer_sec = 0
         self._timer_running = False
         self._hidden_by_fullscreen = False
+        self._shell_fs_hwnd = 0
         self._adaptive_pending_dark: bool | None = None
         self._adaptive_pending_count = 0
         self._poll_in_flight = False
@@ -1371,7 +1374,7 @@ class WinBarWindow(QWidget):
         if str(self.config.get("theme_mode", "auto")) != "auto":
             return
         # Never sample video frames or transition flashes during fullscreen
-        if is_foreground_fullscreen(self._fullscreen_ignore_hwnds(), bar_hwnd=int(self.winId())):
+        if self._shell_fs_hwnd != 0 or is_foreground_fullscreen(self._fullscreen_ignore_hwnds(), bar_hwnd=int(self.winId())):
             return
         try:
             screen = QGuiApplication.primaryScreen()
@@ -1447,12 +1450,20 @@ class WinBarWindow(QWidget):
     def _on_shell_fullscreen(self, entering: bool) -> None:
         if not bool(self.config.get("auto_hide_fullscreen", True)):
             return
-        if entering and not self._hidden_by_fullscreen:
-            self._close_active_popup()
-            self._hidden_by_fullscreen = True
-            self._animate_bar_visibility(False)
-        elif not entering and self._hidden_by_fullscreen:
-            self._check_fullscreen()
+        if entering:
+            fg = get_foreground_root_hwnd()
+            if fg and fg not in self._fullscreen_ignore_hwnds():
+                self._shell_fs_hwnd = fg
+            logging.info("Fullscreen ENTER (shell ABN_FULLSCREENAPP): %s", describe_foreground_window())
+            if not self._hidden_by_fullscreen:
+                self._close_active_popup()
+                self._hidden_by_fullscreen = True
+                self._animate_bar_visibility(False)
+        else:
+            logging.info("Fullscreen EXIT (shell ABN_FULLSCREENAPP): %s", describe_foreground_window())
+            self._shell_fs_hwnd = 0
+            if self._hidden_by_fullscreen:
+                self._check_fullscreen()
 
     def _animate_bar_visibility(self, show: bool) -> None:
         if self._fs_anim is not None:
@@ -1504,13 +1515,21 @@ class WinBarWindow(QWidget):
 
     def _check_fullscreen(self) -> None:
         if not bool(self.config.get("auto_hide_fullscreen", True)):
+            self._shell_fs_hwnd = 0
             if self._hidden_by_fullscreen:
                 self._hidden_by_fullscreen = False
                 self._animate_bar_visibility(True)
             return
 
-        fs = is_foreground_fullscreen(self._fullscreen_ignore_hwnds(), bar_hwnd=int(self.winId()))
+        fg_root = get_foreground_root_hwnd()
+        ignore = self._fullscreen_ignore_hwnds()
+        if self._shell_fs_hwnd and fg_root != self._shell_fs_hwnd:
+            self._shell_fs_hwnd = 0
+        fs = (self._shell_fs_hwnd != 0 and fg_root == self._shell_fs_hwnd) or is_foreground_fullscreen(
+            ignore, bar_hwnd=int(self.winId())
+        )
         if fs and not self._hidden_by_fullscreen:
+            logging.info("Fullscreen ENTER (poll): %s", describe_foreground_window())
             self._close_active_popup()
             self._hidden_by_fullscreen = True
             self._animate_bar_visibility(False)
@@ -1520,6 +1539,7 @@ class WinBarWindow(QWidget):
             self._right_backdrop.hide()
             self.hide()
         elif not fs and self._hidden_by_fullscreen:
+            logging.info("Fullscreen EXIT (poll): %s", describe_foreground_window())
             self._hidden_by_fullscreen = False
             self._animate_bar_visibility(True)
 
