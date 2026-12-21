@@ -65,6 +65,7 @@ from winbar.icons import (
 )
 from winbar.popups.items import (
     BatteryPopup,
+    BluetoothPopup,
     CalendarPopup,
     ControlCenterPopup,
     OverflowPopup,
@@ -77,11 +78,13 @@ from winbar.services.local_player import BuiltInMusicPlayer
 from winbar.services.media_service import MediaService, MediaState
 from winbar.services.system_info import (
     BatteryStatus,
+    BluetoothStatus,
     NetworkStatus,
     VolumeController,
     cycle_input_language,
     get_active_app_info,
     get_battery_status,
+    get_bluetooth_status,
     get_brightness,
     get_dnd_state,
     get_input_language,
@@ -417,6 +420,7 @@ class WinBarWindow(QWidget):
 
         # Cached system states
         self._battery = BatteryStatus()
+        self._bluetooth = BluetoothStatus()
         self._network = NetworkStatus()
         self._volume = 50
         self._muted = False
@@ -1124,9 +1128,22 @@ class WinBarWindow(QWidget):
                     item.update_state(self._media_state)
                 continue
 
-            elif wid in ("bluetooth", "search", "control_center", "overflow"):
+            elif wid == "bluetooth":
+                key = ("bluetooth", self._bluetooth.radio_on, bool(self._bluetooth.connected_names), fg, dpr)
+                if self._render_cache.get(wid) != key:
+                    self._render_cache[wid] = key
+                    item.set_pixmap(render_bar_icon_pixmap("bluetooth", fg, dpr))
+                    item.set_text("")
+                item.set_feature_on(bool(self._bluetooth.connected_names))
+                if not self._bluetooth.radio_on:
+                    item.setToolTip("Bluetooth: Off")
+                elif self._bluetooth.connected_names:
+                    item.setToolTip(f"Bluetooth: {', '.join(self._bluetooth.connected_names[:2])}")
+                else:
+                    item.setToolTip("Bluetooth: On")
+
+            elif wid in ("search", "control_center", "overflow"):
                 icon_map = {
-                    "bluetooth": "bluetooth",
                     "search": "search",
                     "control_center": "control_center",
                     "overflow": "overflow",
@@ -1182,6 +1199,8 @@ class WinBarWindow(QWidget):
 
     def _poll_fast(self) -> None:
         self._battery = get_battery_status()
+        if "bluetooth" in self._items or "control_center" in self._items:
+            self._bluetooth = get_bluetooth_status()
         if "volume" in self._items or self._popup_is_alive():
             self._volume, self._muted = self.volume_ctrl.get_state()
         if "dnd" in self._items:
@@ -1713,7 +1732,7 @@ class WinBarWindow(QWidget):
         if not self._popup_is_alive() or sip.isdeleted(item):
             return
         wid = item.widget_id
-        if wid == self._active_popup_wid or wid in ("search", "dnd", "language", "bluetooth"):
+        if wid == self._active_popup_wid or wid in ("search", "dnd", "language"):
             return
         self._open_popup_for(wid, anchor=item)
 
@@ -1746,9 +1765,6 @@ class WinBarWindow(QWidget):
             else:
                 QTimer.singleShot(150, self._poll_fast)
             return
-        if wid == "bluetooth":
-            open_windows_settings("ms-settings:bluetooth")
-            return
 
         popup: QWidget | None = None
         tok = self._effective_tokens()
@@ -1776,8 +1792,16 @@ class WinBarWindow(QWidget):
                 on_open_settings=self.open_settings,
                 media_service=self._media_service,
                 local_player=self._local_player,
+                bt_status=self._bluetooth,
+                on_bluetooth_changed=lambda: QTimer.singleShot(150, self._poll_fast),
                 enable_blur=p_blur,
             )
+        elif wid == "bluetooth":
+            def _on_bt_upd(st: BluetoothStatus) -> None:
+                self._bluetooth = st
+                self._refresh_all_visuals()
+
+            popup = BluetoothPopup(tok, self._bluetooth, on_status_changed=_on_bt_upd, enable_blur=p_blur)
         elif wid == "wifi":
             popup = WifiPopup(tok, self._network, enable_blur=p_blur)
         elif wid == "battery":

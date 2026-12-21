@@ -30,6 +30,7 @@ from winbar.icons import render_album_art_pixmap, render_avatar_pixmap, render_b
 from winbar.popups.base import MacPopup
 from winbar.services.system_info import (
     BatteryStatus,
+    BluetoothStatus,
     NetworkStatus,
     VK_MEDIA_NEXT_TRACK,
     VK_MEDIA_PLAY_PAUSE,
@@ -39,6 +40,7 @@ from winbar.services.system_info import (
     eval_math_expression,
     format_seconds,
     get_audio_sessions,
+    get_bluetooth_status,
     get_user_avatar_path,
     get_username,
     launch_snip,
@@ -49,6 +51,7 @@ from winbar.services.system_info import (
     search_start_menu_apps,
     send_media_key,
     set_app_session_volume,
+    set_bluetooth_enabled,
     set_brightness,
     set_keep_awake,
     shutdown_pc,
@@ -248,6 +251,8 @@ class _CCSquareButton(QWidget):
 # Control Center Popup (Authentic macOS Reference Layout)
 # ---------------------------------------------------------------------------
 class ControlCenterPopup(MacPopup):
+    _bt_updated = pyqtSignal(object)
+
     def __init__(
         self,
         tokens: MacThemeTokens,
@@ -263,12 +268,15 @@ class ControlCenterPopup(MacPopup):
         on_open_settings: Callable[[], None],
         media_service=None,
         local_player=None,
+        bt_status: BluetoothStatus | None = None,
+        on_bluetooth_changed: Callable[[], None] | None = None,
         enable_blur: bool = False,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(tokens, width=348, parent=parent, enable_blur=enable_blur)
         self._dnd_on = dnd_on
         self._keep_awake = keep_awake
+        self._bt_status = bt_status if bt_status is not None else get_bluetooth_status()
         self.body.setSpacing(10)
 
         # Exact asymmetric 2-column top layout
@@ -286,8 +294,43 @@ class ControlCenterPopup(MacPopup):
         wifi_row = _CCRowButton("wifi_3" if net_status.connected else "wifi_off", "Wi-Fi", wifi_sub, tokens, active=net_status.connected)
         wifi_row.clicked.connect(lambda: (self.close(), open_windows_settings("ms-settings:network-wifi")))
 
-        bt_row = _CCRowButton("bluetooth", "Bluetooth", "Devices", tokens, active=False)
-        bt_row.clicked.connect(lambda: (self.close(), open_windows_settings("ms-settings:bluetooth")))
+        bt_conn = self._bt_status.connected_names
+        if not self._bt_status.radio_on:
+            bt_sub = "Off"
+        elif bt_conn:
+            bt_sub = QFontMetrics(QFont()).elidedText(bt_conn[0], Qt.TextElideMode.ElideRight, 86)
+        else:
+            bt_sub = "On"
+        bt_row = _CCRowButton("bluetooth", "Bluetooth", bt_sub, tokens, active=self._bt_status.radio_on)
+
+        def _on_bt_done(new_st: BluetoothStatus) -> None:
+            if sip.isdeleted(self):
+                return
+            self._bt_status = new_st
+            cn = new_st.connected_names
+            sub = "Off" if not new_st.radio_on else (QFontMetrics(QFont()).elidedText(cn[0], Qt.TextElideMode.ElideRight, 86) if cn else "On")
+            bt_row.set_state(new_st.radio_on, sub, "bluetooth")
+            if on_bluetooth_changed is not None:
+                on_bluetooth_changed()
+
+        self._bt_updated.connect(_on_bt_done)
+
+        def _flip_bt() -> None:
+            target = not self._bt_status.radio_on
+            bt_row.set_state(target, "Turning On…" if target else "Turning Off…", "bluetooth")
+
+            def _worker() -> None:
+                ok = set_bluetooth_enabled(target)
+                new_st = get_bluetooth_status() if ok else self._bt_status
+                if not sip.isdeleted(self):
+                    try:
+                        self._bt_updated.emit(new_st)
+                    except RuntimeError:
+                        pass
+
+            threading.Thread(target=_worker, name="WinBar-BT-Toggle", daemon=True).start()
+
+        bt_row.clicked.connect(_flip_bt)
 
         awake_row = _CCRowButton("coffee", "Keep Awake", "On" if keep_awake else "Off", tokens, active=keep_awake)
 
@@ -483,6 +526,154 @@ class ControlCenterPopup(MacPopup):
         ml.addWidget(pb)
         ml.addWidget(nb)
         self.body.addWidget(mc)
+
+
+# ---------------------------------------------------------------------------
+# Bluetooth Popup (Live Radio Toggle + Paired & Connected Devices)
+# ---------------------------------------------------------------------------
+class BluetoothPopup(MacPopup):
+    _status_ready = pyqtSignal(object)
+
+    def __init__(
+        self,
+        tokens: MacThemeTokens,
+        status: BluetoothStatus | None = None,
+        on_status_changed: Callable[[BluetoothStatus], None] | None = None,
+        enable_blur: bool = False,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(tokens, width=292, parent=parent, enable_blur=enable_blur)
+        self._status = status if status is not None else get_bluetooth_status()
+        self._on_status_changed = on_status_changed
+        self._status_ready.connect(self._apply_status)
+
+        hdr = QHBoxLayout()
+        hdr.setContentsMargins(0, 0, 0, 0)
+        hdr.addWidget(_label("Bluetooth", tokens.fg, 13, bold=True))
+        hdr.addStretch()
+        self._badge = _label("On" if self._status.radio_on else "Off", tokens.fg_muted, 10, bold=True)
+        self._badge.setStyleSheet(_chip_style(tokens, accent=bool(self._status.connected_names)))
+        hdr.addWidget(self._badge)
+        hdr.addSpacing(8)
+        self._sw = ToggleSwitch(self._status.radio_on, tokens)
+        self._sw.toggled.connect(self._on_toggle_radio)
+        hdr.addWidget(self._sw)
+        self.body.addLayout(hdr)
+
+        self._devices_box = QVBoxLayout()
+        self._devices_box.setSpacing(4)
+        self.body.addLayout(self._devices_box)
+        self._render_devices()
+
+        self.add_divider()
+        more = QPushButton("  Bluetooth Settings…")
+        more.setIcon(render_svg_icon("settings", tokens.fg, 14))
+        more.setStyleSheet(_action_row_style(tokens))
+        more.setCursor(Qt.CursorShape.PointingHandCursor)
+        more.clicked.connect(lambda: (self.close(), open_windows_settings("ms-settings:bluetooth")))
+        self.body.addWidget(more)
+
+        # Refresh live status in background on open
+        def _refresh_bg() -> None:
+            st = get_bluetooth_status()
+            if not sip.isdeleted(self):
+                try:
+                    self._status_ready.emit(st)
+                except RuntimeError:
+                    pass
+
+        threading.Thread(target=_refresh_bg, name="WinBar-BT-Refresh", daemon=True).start()
+
+    def _on_toggle_radio(self, target: bool) -> None:
+        self._badge.setText("Turning On…" if target else "Turning Off…")
+        self._sw.setEnabled(False)
+
+        def _worker() -> None:
+            set_bluetooth_enabled(target)
+            st = get_bluetooth_status()
+            if not sip.isdeleted(self):
+                try:
+                    self._status_ready.emit(st)
+                except RuntimeError:
+                    pass
+
+        threading.Thread(target=_worker, name="WinBar-BT-Toggle", daemon=True).start()
+
+    def _apply_status(self, st: BluetoothStatus) -> None:
+        if sip.isdeleted(self):
+            return
+        self._status = st
+        self._sw.setEnabled(True)
+        self._sw.setChecked(st.radio_on, animate=True)
+        conn = st.connected_names
+        if not st.radio_on:
+            self._badge.setText("Off")
+            self._badge.setStyleSheet(_chip_style(self.tokens, accent=False))
+        elif conn:
+            self._badge.setText(f"{len(conn)} Connected")
+            self._badge.setStyleSheet(_chip_style(self.tokens, accent=True))
+        else:
+            self._badge.setText("On")
+            self._badge.setStyleSheet(_chip_style(self.tokens, accent=False))
+        if self._on_status_changed is not None:
+            self._on_status_changed(st)
+        self._render_devices()
+        self.adjustSize()
+
+    def _render_devices(self) -> None:
+        while self._devices_box.count():
+            it = self._devices_box.takeAt(0)
+            w = it.widget()
+            if w is not None and not sip.isdeleted(w):
+                w.hide()
+                w.deleteLater()
+
+        t = self.tokens
+        if not self._status.radio_on:
+            card = GlassCard(t, radius=12)
+            cl = QVBoxLayout(card)
+            cl.setContentsMargins(14, 14, 14, 14)
+            cl.addWidget(_label("Bluetooth is turned off", t.fg_muted, 11), alignment=Qt.AlignmentFlag.AlignCenter)
+            self._devices_box.addWidget(card)
+            return
+
+        if not self._status.devices:
+            card = GlassCard(t, radius=12)
+            cl = QVBoxLayout(card)
+            cl.setContentsMargins(14, 14, 14, 14)
+            cl.addWidget(_label("No paired devices found", t.fg_muted, 11), alignment=Qt.AlignmentFlag.AlignCenter)
+            self._devices_box.addWidget(card)
+            return
+
+        self._devices_box.addWidget(_label("DEVICES", t.fg_muted, 9, bold=True))
+        for dev in self._status.devices[:8]:
+            row_btn = QPushButton()
+            row_btn.setFixedHeight(42)
+            row_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            row_btn.setToolTip("Open Windows Bluetooth Settings to connect or disconnect")
+            row_btn.setStyleSheet(_action_row_style(t, radius=10))
+            rl = QHBoxLayout(row_btn)
+            rl.setContentsMargins(6, 4, 8, 4)
+            rl.setSpacing(10)
+
+            badge = IconBadge("bluetooth", t, size=28, active=dev.connected, circular=True)
+            badge.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            rl.addWidget(badge)
+
+            col = QVBoxLayout()
+            col.setSpacing(0)
+            nm = QFontMetrics(QFont()).elidedText(dev.name, Qt.TextElideMode.ElideRight, 165)
+            tl = _label(nm, t.fg, 12, bold=dev.connected)
+            tl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            sub_txt = "Connected" if dev.connected else "Paired"
+            sl = _label(sub_txt, t.accent_blue if dev.connected else t.fg_muted, 10, bold=dev.connected)
+            sl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            col.addWidget(tl)
+            col.addWidget(sl)
+            rl.addLayout(col, 1)
+
+            row_btn.clicked.connect(lambda: (self.close(), open_windows_settings("ms-settings:bluetooth")))
+            self._devices_box.addWidget(row_btn)
 
 
 # ---------------------------------------------------------------------------

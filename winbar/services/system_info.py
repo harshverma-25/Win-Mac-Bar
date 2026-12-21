@@ -1244,3 +1244,157 @@ def launch_snip(mode: str = "region") -> None:
             subprocess.Popen(["DisplaySwitch.exe"], creationflags=CREATE_NO_WINDOW)
     except Exception:
         pass
+
+
+# ---------------------------------------------------------------------------
+# Bluetooth (Win32 bthprops.cpl enumeration + WinRT Radio toggle)
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class BluetoothDevice:
+    name: str
+    address: int
+    connected: bool
+    kind: str  # "audio" | "phone" | "input" | "device"
+
+
+@dataclass(frozen=True)
+class BluetoothStatus:
+    radio_on: bool = False
+    devices: tuple[BluetoothDevice, ...] = ()
+
+    @property
+    def connected_names(self) -> list[str]:
+        return [d.name for d in self.devices if d.connected]
+
+
+def _bt_kind_from_cod(cod: int) -> str:
+    major = (cod >> 8) & 0x1F
+    if major == 4:  # Audio/Video
+        return "audio"
+    if major == 2:  # Phone
+        return "phone"
+    if major == 5:  # Peripheral (mouse/keyboard)
+        return "input"
+    return "device"
+
+
+def get_bluetooth_status() -> BluetoothStatus:
+    """Fast (~1-3ms) Win32 Bluetooth radio & paired device query via bthprops.cpl."""
+    try:
+        bth = ctypes.windll.LoadLibrary("bthprops.cpl")
+
+        class _SYSTEMTIME(ctypes.Structure):
+            _fields_ = [
+                ("wYear", wintypes.WORD), ("wMonth", wintypes.WORD),
+                ("wDayOfWeek", wintypes.WORD), ("wDay", wintypes.WORD),
+                ("wHour", wintypes.WORD), ("wMinute", wintypes.WORD),
+                ("wSecond", wintypes.WORD), ("wMilliseconds", wintypes.WORD),
+            ]
+
+        class _FIND_RADIO_PARAMS(ctypes.Structure):
+            _fields_ = [("dwSize", wintypes.DWORD)]
+
+        class _DEVICE_SEARCH_PARAMS(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD),
+                ("fReturnAuthenticated", wintypes.BOOL),
+                ("fReturnRemembered", wintypes.BOOL),
+                ("fReturnUnknown", wintypes.BOOL),
+                ("fReturnConnected", wintypes.BOOL),
+                ("fIssueInquiry", wintypes.BOOL),
+                ("cTimeoutMultiplier", ctypes.c_ubyte),
+                ("hRadio", wintypes.HANDLE),
+            ]
+
+        class _DEVICE_INFO(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD),
+                ("Address", ctypes.c_uint64),
+                ("ulClassofDevice", ctypes.c_ulong),
+                ("fConnected", wintypes.BOOL),
+                ("fRemembered", wintypes.BOOL),
+                ("fAuthenticated", wintypes.BOOL),
+                ("stLastSeen", _SYSTEMTIME),
+                ("stLastUsed", _SYSTEMTIME),
+                ("szName", wintypes.WCHAR * 248),
+            ]
+
+        bth.BluetoothFindFirstRadio.argtypes = [ctypes.POINTER(_FIND_RADIO_PARAMS), ctypes.POINTER(wintypes.HANDLE)]
+        bth.BluetoothFindFirstRadio.restype = wintypes.HANDLE
+        bth.BluetoothFindRadioClose.argtypes = [wintypes.HANDLE]
+        bth.BluetoothFindRadioClose.restype = wintypes.BOOL
+        bth.BluetoothFindFirstDevice.argtypes = [ctypes.POINTER(_DEVICE_SEARCH_PARAMS), ctypes.POINTER(_DEVICE_INFO)]
+        bth.BluetoothFindFirstDevice.restype = wintypes.HANDLE
+        bth.BluetoothFindNextDevice.argtypes = [wintypes.HANDLE, ctypes.POINTER(_DEVICE_INFO)]
+        bth.BluetoothFindNextDevice.restype = wintypes.BOOL
+        bth.BluetoothFindDeviceClose.argtypes = [wintypes.HANDLE]
+        bth.BluetoothFindDeviceClose.restype = wintypes.BOOL
+
+        rp = _FIND_RADIO_PARAMS(ctypes.sizeof(_FIND_RADIO_PARAMS))
+        h_rad = wintypes.HANDLE()
+        h_find_r = bth.BluetoothFindFirstRadio(ctypes.byref(rp), ctypes.byref(h_rad))
+        radio_on = bool(h_find_r)
+        if h_find_r:
+            if h_rad:
+                kernel32.CloseHandle(h_rad)
+            bth.BluetoothFindRadioClose(h_find_r)
+
+        sp = _DEVICE_SEARCH_PARAMS(
+            dwSize=ctypes.sizeof(_DEVICE_SEARCH_PARAMS),
+            fReturnAuthenticated=True,
+            fReturnRemembered=True,
+            fReturnUnknown=False,
+            fReturnConnected=True,
+            fIssueInquiry=False,
+            cTimeoutMultiplier=0,
+            hRadio=None,
+        )
+        di = _DEVICE_INFO(dwSize=ctypes.sizeof(_DEVICE_INFO))
+        hf = bth.BluetoothFindFirstDevice(ctypes.byref(sp), ctypes.byref(di))
+        devices: list[BluetoothDevice] = []
+        if hf:
+            try:
+                while True:
+                    name = (di.szName or "").strip()
+                    if name:
+                        devices.append(
+                            BluetoothDevice(
+                                name=name,
+                                address=int(di.Address),
+                                connected=bool(di.fConnected),
+                                kind=_bt_kind_from_cod(int(di.ulClassofDevice)),
+                            )
+                        )
+                    if not bth.BluetoothFindNextDevice(hf, ctypes.byref(di)):
+                        break
+            finally:
+                bth.BluetoothFindDeviceClose(hf)
+
+        devices.sort(key=lambda d: (not d.connected, d.name.lower()))
+        return BluetoothStatus(radio_on=radio_on, devices=tuple(devices))
+    except Exception as exc:
+        logging.debug("get_bluetooth_status failed: %s", exc)
+        return BluetoothStatus(radio_on=False, devices=())
+
+
+def set_bluetooth_enabled(enabled: bool) -> bool:
+    """Toggle Windows Bluetooth radio via WinRT Radio.SetStateAsync."""
+    target = "On" if enabled else "Off"
+    ps = (
+        "[Windows.Devices.Radios.Radio, Windows.System.Devices, ContentType=WindowsRuntime] | Out-Null; "
+        "$op = [Windows.Devices.Radios.Radio]::GetRadiosAsync(); "
+        "while ($op.Status -eq 'Started') { Start-Sleep -Milliseconds 15 }; "
+        "$radios = $op.GetResults(); "
+        "$bt = $radios | Where-Object { $_.Kind -eq 'Bluetooth' } | Select-Object -First 1; "
+        f"if ($bt) {{ $s = $bt.SetStateAsync('{target}'); while ($s.Status -eq 'Started') {{ Start-Sleep -Milliseconds 15 }}; exit 0 }} else {{ exit 1 }}"
+    )
+    try:
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps],
+            creationflags=CREATE_NO_WINDOW,
+            timeout=6.0,
+        )
+        return res.returncode == 0
+    except Exception as exc:
+        logging.warning("set_bluetooth_enabled(%s) failed: %s", enabled, exc)
+        return False
