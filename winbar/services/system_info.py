@@ -278,6 +278,26 @@ class NetworkStatus:
 
 
 def get_local_ip() -> str:
+    """Return active LAN IPv4 address via psutil without opening external sockets."""
+    try:
+        import psutil
+
+        stats = psutil.net_if_stats()
+        addrs = psutil.net_if_addrs()
+        for iface, st in stats.items():
+            low = iface.lower()
+            if not st.isup or "loopback" in low or "virtual" in low:
+                continue
+            for a in addrs.get(iface, []):
+                if (
+                    a.family == socket.AF_INET
+                    and a.address
+                    and not a.address.startswith("169.254.")
+                    and a.address != "127.0.0.1"
+                ):
+                    return a.address
+    except Exception:
+        pass
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
             s.connect(("8.8.8.8", 80))
@@ -449,7 +469,7 @@ def set_dnd_state(enabled: bool) -> bool:
     try:
         import winreg
 
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _NOTIF_KEY, 0, winreg.KEY_SET_VALUE) as key:
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, _NOTIF_KEY, 0, winreg.KEY_SET_VALUE) as key:
             winreg.SetValueEx(key, "ToastEnabled", 0, winreg.REG_DWORD, 0 if enabled else 1)
             return True
     except OSError as exc:

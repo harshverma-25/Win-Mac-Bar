@@ -673,7 +673,7 @@ class SettingsWindow(QWidget):
             state.size,
             lambda k: self._apply_tb(
                 lambda: tb.set_taskbar_size(k),
-                f"Size set to {k.title()} (restart Explorer if unchanged)",
+                f"Size set to {k.title()} (requires supported Win11 build + Restart Explorer)",
             ),
         )
         c1.add_row(r_sz)

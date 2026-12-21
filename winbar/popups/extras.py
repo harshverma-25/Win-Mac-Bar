@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from typing import Callable
 
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtGui import QGuiApplication
 from PyQt6.QtWidgets import (
     QGridLayout,
@@ -97,7 +97,19 @@ class DisplayPopup(MacPopup):
         cl.addLayout(hdr)
 
         sl = CapsuleSlider(brightness, 5, 100, tokens, icon_name="brightness", height=28)
-        sl.valueChanged.connect(lambda v: (val_lbl.setText(f"{v}%"), set_brightness(v), on_brightness_changed(v)))
+        br_timer = QTimer(self)
+        br_timer.setSingleShot(True)
+        br_timer.setInterval(45)
+        pending_br = [brightness]
+        br_timer.timeout.connect(lambda: set_brightness(pending_br[0]))
+
+        def _on_br(v: int) -> None:
+            val_lbl.setText(f"{v}%")
+            pending_br[0] = v
+            on_brightness_changed(v)
+            br_timer.start()
+
+        sl.valueChanged.connect(_on_br)
         cl.addWidget(sl)
         self.body.addWidget(card)
 

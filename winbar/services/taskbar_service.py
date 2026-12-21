@@ -152,6 +152,18 @@ def _get_dpi_scale(hwnd: int) -> float:
     return 1.0
 
 
+def _find_secondary_trays() -> list[int]:
+    hwnds: list[int] = []
+    prev = 0
+    while True:
+        sec = _user32.FindWindowExW(None, wintypes.HWND(prev), "Shell_SecondaryTrayWnd", None)
+        if not sec:
+            break
+        hwnds.append(int(sec))
+        prev = int(sec)
+    return hwnds
+
+
 def get_shell_tray_hwnd() -> int:
     return int(_user32.FindWindowW("Shell_TrayWnd", None) or 0)
 
@@ -355,6 +367,8 @@ class TaskbarRegionClipper:
         shell_hwnd = get_shell_tray_hwnd()
         if shell_hwnd:
             _user32.SetWindowRgn(wintypes.HWND(shell_hwnd), None, True)
+        for sec in _find_secondary_trays():
+            _user32.SetWindowRgn(wintypes.HWND(sec), None, True)
         self._last_mode = "none"
         self._last_rect = None
         self._last_hwnd = 0

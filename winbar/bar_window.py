@@ -652,12 +652,15 @@ class WinBarWindow(QWidget):
         QTimer.singleShot(400, self._apply_taskbar_overrides)
         # Lazy-start SMTC worker after the bar window is shown so startup stays instant
         QTimer.singleShot(250, self._media_service.start)
-        # Pre-build Spotlight app index on a background daemon thread ~1.1s after startup
+        # Pre-build Spotlight app index & cache Windows user avatar in background ~1.1s after boot
         QTimer.singleShot(
             1100,
             lambda: threading.Thread(
-                target=lambda: __import__("winbar.services.spotlight_service", fromlist=["ensure_app_index"]).ensure_app_index(),
-                name="WinBar-AppIndex",
+                target=lambda: (
+                    __import__("winbar.services.spotlight_service", fromlist=["ensure_app_index"]).ensure_app_index(),
+                    get_user_avatar_path(),
+                ),
+                name="WinBar-BootCache",
                 daemon=True,
             ).start(),
         )
@@ -1428,6 +1431,10 @@ class WinBarWindow(QWidget):
         self._render_cache.clear()
         self._reposition_and_blur()
         self._refresh_all_visuals()
+        if hasattr(self, "_scheduler"):
+            self._scheduler.stop()
+        if hasattr(self, "theme_watcher") and hasattr(self.theme_watcher, "_timer"):
+            self.theme_watcher._timer.stop()
         if self._tray is not None:
             self._tray.setIcon(render_svg_icon("control_center", "#FFFFFF" if tokens.is_dark else "#1D1D1F", 24))
         self.update()
@@ -1451,8 +1458,10 @@ class WinBarWindow(QWidget):
 
         if dirty & {"bar_height", "item_spacing", "font_size"}:
             self._apply_live_sizing()
-        if dirty & {"bar_style", "corner_style", "corner_radius", "blur_strength", "bar_opacity", "reserve_screen_space", "preset", "reactive_media_tint"}:
+        if dirty & {"bar_style", "corner_style", "corner_radius", "reserve_screen_space"}:
             self._reposition_and_blur()
+        elif dirty & {"blur_strength", "bar_opacity", "preset", "reactive_media_tint"}:
+            self._update_blur_only()
         if dirty & {"show_battery_percent", "clock_24h", "clock_show_weekday", "clock_show_date", "clock_show_seconds", "show_visualizer", "reactive_media_tint", "media_bar_style", "media_show_art", "media_scroll_title"}:
             self._refresh_all_visuals()
         if "weather_unit" in dirty:
@@ -1465,6 +1474,18 @@ class WinBarWindow(QWidget):
                 self._settings_win.refresh_hotkey_status()
         if dirty & {"taskbar_hide_tray", "taskbar_hide_clock", "taskbar_pill_mode", "taskbar_pill_radius", "taskbar_pill_padding"}:
             self._apply_taskbar_overrides()
+        self.update()
+
+    def _update_blur_only(self) -> None:
+        """Update DWM Acrylic blur & paint without re-registering desktop AppBar geometry."""
+        style = str(self.config.get("bar_style", "floating"))
+        opacity = float(self.config.get("bar_opacity", 0.48))
+        blur = int(self.config.get("blur_strength", 78))
+        tok = self._effective_tokens()
+        if style == "islands":
+            self._sync_island_backdrops()
+        else:
+            apply_acrylic_blur(int(self.winId()), tok.bar_bg_rgb, opacity, blur)
         self.update()
 
     def _taskbar_clip_mode(self) -> str:
@@ -1521,6 +1542,9 @@ class WinBarWindow(QWidget):
             self._tb_clip_timer.timeout.connect(self._tick_taskbar_clip)
         try:
             from winbar.services import taskbar_service as tb
+
+            if bool(self.config.get("taskbar_hide_clock", False)):
+                tb.set_clock_visible(False)
 
             if mode == "none":
                 self._tb_clip_timer.stop()
@@ -1939,6 +1963,10 @@ class WinBarWindow(QWidget):
             except Exception:
                 pass
             self._hotkey_registered = False
+        if hasattr(self, "_scheduler"):
+            self._scheduler.stop()
+        if hasattr(self, "theme_watcher") and hasattr(self.theme_watcher, "_timer"):
+            self.theme_watcher._timer.stop()
         if self._tray is not None:
             self._tray.hide()
         if self._appbar is not None:
