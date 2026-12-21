@@ -197,12 +197,50 @@ class ConfigManager(QObject):
             merged["media_wheel_action"] = "volume"
         if merged["weather_unit"] not in ("C", "F"):
             merged["weather_unit"] = "C"
+        if merged["spotlight_hotkey"] not in ("alt_space", "ctrl_space"):
+            merged["spotlight_hotkey"] = "alt_space"
+        acc = merged.get("accent_color", "system")
+        if not isinstance(acc, str) or (acc != "system" and not (len(acc) == 7 and acc.startswith("#") and all(c in "0123456789abcdefABCDEF" for c in acc[1:]))):
+            merged["accent_color"] = "system"
+        if not isinstance(merged.get("font_family"), str) or not merged["font_family"].strip():
+            merged["font_family"] = "SF Pro Text"
 
         merged["layout"] = layout
         try:
             merged["corner_radius"] = max(0, min(16, int(merged["corner_radius"])))
         except Exception:
             merged["corner_radius"] = 10
+        try:
+            merged["taskbar_pill_radius"] = max(0, min(18, int(merged["taskbar_pill_radius"])))
+        except Exception:
+            merged["taskbar_pill_radius"] = 11
+        try:
+            merged["taskbar_pill_padding"] = max(0, min(24, int(merged["taskbar_pill_padding"])))
+        except Exception:
+            merged["taskbar_pill_padding"] = 10
+        for bkey in (
+            "spotlight_files",
+            "spotlight_conversions",
+            "spotlight_clipboard",
+            "spotlight_recents",
+            "taskbar_hide_tray",
+            "taskbar_hide_clock",
+            "taskbar_pill_mode",
+            "adaptive_contrast",
+            "reactive_media_tint",
+            "popup_blur",
+            "show_visualizer",
+            "media_show_art",
+            "media_scroll_title",
+            "show_battery_percent",
+            "clock_24h",
+            "clock_show_weekday",
+            "clock_show_date",
+            "clock_show_seconds",
+            "auto_hide_fullscreen",
+            "reserve_screen_space",
+        ):
+            merged[bkey] = bool(merged.get(bkey, DEFAULT_CONFIG[bkey]))
         try:
             merged["blur_strength"] = max(0, min(100, int(merged["blur_strength"])))
         except Exception:
@@ -228,7 +266,7 @@ class ConfigManager(QObject):
     def _load(self) -> dict[str, Any]:
         if CONFIG_FILE.exists():
             try:
-                with CONFIG_FILE.open("r", encoding="utf-8") as fh:
+                with CONFIG_FILE.open("r", encoding="utf-8-sig") as fh:
                     raw = json.load(fh)
                 if isinstance(raw, dict):
                     return self._sanitize(raw)

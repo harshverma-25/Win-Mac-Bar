@@ -388,6 +388,7 @@ class WinBarWindow(QWidget):
     _async_state_ready = pyqtSignal(object, object)
     _async_brightness_ready = pyqtSignal(object)
     _async_weather_ready = pyqtSignal(str, str)
+    _spotlight_track_ready = pyqtSignal(object)
 
     def __init__(self, config: ConfigManager) -> None:
         super().__init__()
@@ -485,6 +486,7 @@ class WinBarWindow(QWidget):
         self._async_state_ready.connect(self._apply_async_state)
         self._async_brightness_ready.connect(self._apply_brightness)
         self._async_weather_ready.connect(self._apply_weather)
+        self._spotlight_track_ready.connect(lambda t: self._local_player.play_track(t, queue=[t]))
 
         cb = QGuiApplication.clipboard()
         if cb is not None:
@@ -574,10 +576,17 @@ class WinBarWindow(QWidget):
 
     def _restart_app(self) -> None:
         self.cleanup()
+        # Delay child start briefly so the exiting instance releases its single-instance mutex first.
         if getattr(sys, "frozen", False):
-            subprocess.Popen([sys.executable])
+            cmd = f'ping -n 2 127.0.0.1 >nul & start "" "{sys.executable}"'
         else:
-            subprocess.Popen([sys.executable, str(os.path.abspath(sys.argv[0]))])
+            py_exe = sys.executable
+            pythonw = os.path.join(os.path.dirname(py_exe), "pythonw.exe")
+            if os.path.exists(pythonw):
+                py_exe = pythonw
+            script = os.path.abspath(sys.argv[0])
+            cmd = f'ping -n 2 127.0.0.1 >nul & start "" "{py_exe}" "{script}"'
+        subprocess.Popen(["cmd", "/c", cmd], creationflags=0x08000000, shell=False)
         QApplication.quit()
 
     def _quit_app(self) -> None:
@@ -1525,9 +1534,11 @@ class WinBarWindow(QWidget):
             from winbar.services.local_player import search_local_music, search_youtube
 
             hits = search_local_music(query, limit=1) or search_youtube(query, limit=1)
-            if hits:
-                track = hits[0]
-                QTimer.singleShot(0, lambda t=track: self._local_player.play_track(t, queue=[t]))
+            if hits and not sip.isdeleted(self):
+                try:
+                    self._spotlight_track_ready.emit(hits[0])
+                except RuntimeError:
+                    pass
 
         threading.Thread(target=_search_and_play, name="WinBar-SpotlightPlay", daemon=True).start()
 

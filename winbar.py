@@ -117,7 +117,13 @@ def main() -> int:
     signal.signal(signal.SIGTERM, _handle_signal)
 
     bar.show()
-    return app.exec()
+    try:
+        return app.exec()
+    finally:
+        try:
+            ctypes.windll.kernel32.CloseHandle(mutex)
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":

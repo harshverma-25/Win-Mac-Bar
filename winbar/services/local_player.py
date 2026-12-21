@@ -317,6 +317,7 @@ class BuiltInMusicPlayer(QObject):
         self._queue_idx: int = -1
         self._played_refs: set[str] = set()
         self._retry_counts: dict[str, int] = {}
+        self._stream_ok_since: float = 0.0
         self._consecutive_skips: int = 0
         self._current_ref: str = ""
         self._current_track: TrackResult | None = None
@@ -537,6 +538,7 @@ class BuiltInMusicPlayer(QObject):
         self._current_track = track
         self._resume_pos = 0.0
         self._play_next_on_radio = False
+        self._stream_ok_since = 0.0
         self._retry_counts.pop(track.ref, None)
         self._played_refs.add(track.ref)
         self._record_history(track)
@@ -799,6 +801,10 @@ class BuiltInMusicPlayer(QObject):
 
     def _schedule_retry_or_skip(self, track: TrackResult | None, gen: int, reason: str = "Playback Error") -> None:
         """Auto-retry failed YouTube tracks up to MAX_AUTO_RETRIES times, then skip to next."""
+        # Reset consecutive skip counter only after sustained playback (keep per-track retry cap intact).
+        if self._stream_ok_since > 0.0 and (time.monotonic() - self._stream_ok_since) >= 20.0:
+            self._consecutive_skips = 0
+        self._stream_ok_since = 0.0
         if not self._active or gen != self._play_gen:
             return
 
@@ -904,9 +910,10 @@ class BuiltInMusicPlayer(QObject):
                 except Exception:
                     pass
             if status == QMediaPlayer.MediaStatus.BufferedMedia:
-                self._consecutive_skips = 0
-                if self._current_track is not None:
-                    self._retry_counts.pop(self._current_track.ref, None)
+                if self._stream_ok_since <= 0.0:
+                    self._stream_ok_since = time.monotonic()
+                elif (time.monotonic() - self._stream_ok_since) >= 20.0:
+                    self._consecutive_skips = 0
                 if self._state.app_name in ("Buffering…", "Loading…", "Reconnecting…", "Skipping to next…") or self._state.app_name.startswith("Retrying"):
                     self._state.app_name = "YouTube" if self._state.app_id == "winbar_yt" else "WinBar Local"
                     self.state_changed.emit(self._state)
