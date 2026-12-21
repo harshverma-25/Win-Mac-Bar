@@ -35,6 +35,7 @@ _SEARCH_YDL: Any = None
 _STREAM_YDL: Any = None
 _SEARCH_LOCK = threading.Lock()
 _STREAM_LOCK = threading.Lock()
+_CACHE_LOCK = threading.Lock()
 
 
 _AUDIO_FORMAT = (
@@ -137,7 +138,8 @@ def search_youtube(query: str, limit: int = 6) -> list[TrackResult]:
     if not q:
         return []
     cache_key = f"{q.lower()}:{limit}"
-    cached = _SEARCH_CACHE.get(cache_key)
+    with _CACHE_LOCK:
+        cached = _SEARCH_CACHE.get(cache_key)
     if cached is not None:
         return cached
     try:
@@ -167,7 +169,8 @@ def search_youtube(query: str, limit: int = 6) -> list[TrackResult]:
                     thumb_url=thumb_url,
                 )
             )
-        _SEARCH_CACHE[cache_key] = results
+        with _CACHE_LOCK:
+            _SEARCH_CACHE[cache_key] = results
         # Pre-warm the #1 result's stream URL in the background so clicking Play is instant!
         if results:
             preload_youtube_stream(results[0].ref)
@@ -181,7 +184,8 @@ def preload_youtube_stream(video_url: str) -> None:
     """Resolve a YouTube stream URL in the background into _STREAM_CACHE."""
     if not video_url:
         return
-    cached = _STREAM_CACHE.get(video_url)
+    with _CACHE_LOCK:
+        cached = _STREAM_CACHE.get(video_url)
     if cached and (time.monotonic() - cached[3]) < _STREAM_TTL:
         return
     threading.Thread(target=lambda: _resolve_youtube_audio_url(video_url), daemon=True).start()
@@ -194,9 +198,11 @@ def _resolve_youtube_audio_url(
 ) -> tuple[str | None, str, float]:
     """Resolve direct HTTPS audio-only stream URL without blocking behind background pre-warms."""
     if force_refresh:
-        _STREAM_CACHE.pop(video_url, None)
+        with _CACHE_LOCK:
+            _STREAM_CACHE.pop(video_url, None)
     else:
-        cached = _STREAM_CACHE.get(video_url)
+        with _CACHE_LOCK:
+            cached = _STREAM_CACHE.get(video_url)
         if cached and (time.monotonic() - cached[3]) < _STREAM_TTL:
             return cached[0], cached[1], cached[2]
     try:
@@ -233,7 +239,8 @@ def _resolve_youtube_audio_url(
             return None, "", 0.0
         thumb = info.get("thumbnail") or ""
         dur = float(info.get("duration") or 0.0)
-        _STREAM_CACHE[video_url] = (stream_url, thumb, dur, time.monotonic())
+        with _CACHE_LOCK:
+            _STREAM_CACHE[video_url] = (stream_url, thumb, dur, time.monotonic())
         return stream_url, thumb, dur
     except Exception as exc:
         logging.warning("Failed resolving YouTube stream: %s", exc)
@@ -308,8 +315,9 @@ class BuiltInMusicPlayer(QObject):
     _thumb_ready = pyqtSignal(str, object, int)  # (video_ref, thumb_bytes, gen)
     _radio_ready = pyqtSignal(list, bool)  # (related_tracks, play_next)
 
-    def __init__(self, parent: QObject | None = None) -> None:
+    def __init__(self, config=None, parent: QObject | None = None) -> None:
         super().__init__(parent)
+        self._config = config
         self._player: Any = None
         self._audio: Any = None
         self._state = MediaState()
@@ -328,9 +336,10 @@ class BuiltInMusicPlayer(QObject):
         self._radio_fetching = False
         self._play_next_on_radio = False
         self._active = False
-        self._shuffle = False
-        self._repeat_mode = "off"  # "off" | "all" | "one"
-        self._volume = 85  # 0..100 independent player volume
+        self._shuffle = bool(config.get("media_shuffle", False)) if config is not None else False
+        rep = str(config.get("media_repeat", "off")) if config is not None else "off"
+        self._repeat_mode = rep if rep in ("off", "all", "one") else "off"
+        self._volume = int(config.get("media_volume", 85)) if config is not None else 85  # 0..100 independent player volume
         self._history: list[TrackResult] = self._load_history()
         self._stream_ready.connect(self._on_stream_ready)
         self._thumb_ready.connect(self._on_thumb_ready)
@@ -378,9 +387,13 @@ class BuiltInMusicPlayer(QObject):
                 self._audio.setVolume(self._volume / 100.0)
             except Exception:
                 pass
+        if self._config is not None:
+            self._config.update(media_volume=self._volume)
 
     def toggle_shuffle(self) -> bool:
         self._shuffle = not self._shuffle
+        if self._config is not None:
+            self._config.update(media_shuffle=self._shuffle)
         self.queue_changed.emit()
         return self._shuffle
 
@@ -388,6 +401,8 @@ class BuiltInMusicPlayer(QObject):
         order = ("off", "all", "one")
         idx = (order.index(self._repeat_mode) + 1) % len(order) if self._repeat_mode in order else 0
         self._repeat_mode = order[idx]
+        if self._config is not None:
+            self._config.update(media_repeat=self._repeat_mode)
         self.queue_changed.emit()
         return self._repeat_mode
 

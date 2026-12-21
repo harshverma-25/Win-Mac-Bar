@@ -67,6 +67,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "media_show_art": True,
     "media_scroll_title": True,
     "media_wheel_action": "volume",  # "volume" | "skip"
+    "media_volume": 85,
+    "media_shuffle": False,
+    "media_repeat": "off",  # "off" | "all" | "one"
     "spotlight_hotkey": "alt_space",  # "alt_space" | "ctrl_space"
     "spotlight_files": True,
     "spotlight_conversions": True,
@@ -195,6 +198,12 @@ class ConfigManager(QObject):
             merged["media_bar_style"] = "full"
         if merged["media_wheel_action"] not in ("volume", "skip"):
             merged["media_wheel_action"] = "volume"
+        if merged.get("media_repeat") not in ("off", "all", "one"):
+            merged["media_repeat"] = "off"
+        try:
+            merged["media_volume"] = max(0, min(100, int(merged.get("media_volume", 85))))
+        except Exception:
+            merged["media_volume"] = 85
         if merged["weather_unit"] not in ("C", "F"):
             merged["weather_unit"] = "C"
         if merged["spotlight_hotkey"] not in ("alt_space", "ctrl_space"):
@@ -232,6 +241,7 @@ class ConfigManager(QObject):
             "show_visualizer",
             "media_show_art",
             "media_scroll_title",
+            "media_shuffle",
             "show_battery_percent",
             "clock_24h",
             "clock_show_weekday",

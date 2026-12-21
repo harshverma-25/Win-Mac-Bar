@@ -23,6 +23,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from winbar.appbar import apply_acrylic_blur, set_window_rounded_region
 from winbar.icons import render_svg_icon, render_svg_pixmap
 from winbar.popups.base import MacPopup
 from winbar.services.spotlight_service import (
@@ -270,7 +271,7 @@ class SpotlightPopup(MacPopup):
         self.body.addWidget(self._split_wrap)
 
         # ---- Footer micro-hints ----
-        self._footer = _lbl("Enter Open   ·   Ctrl+Enter Reveal   ·   Tab Complete   ·   Esc Clear", tokens.fg_muted, 11)
+        self._footer = _lbl("Enter Open   ·   Ctrl+Enter Reveal   ·   Tab Complete / Next   ·   Esc Clear", tokens.fg_muted, 11)
         self._footer.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.body.addWidget(self._footer)
 
@@ -278,7 +279,7 @@ class SpotlightPopup(MacPopup):
         QTimer.singleShot(40, lambda: None if sip.isdeleted(self._inp) else self._inp.setFocus())
 
     def show_spotlight_centered(self) -> None:
-        """Show centered in the upper ~22% of the active monitor, matching macOS Spotlight."""
+        """Show centered in the upper ~20% of the active monitor, matching macOS Spotlight."""
         from PyQt6.QtGui import QCursor
 
         self.adjustSize()
@@ -289,8 +290,14 @@ class SpotlightPopup(MacPopup):
             y = geo.top() + int(geo.height() * 0.20)
             self.move(QPoint(x, y))
         self.show()
+        if self._enable_blur:
+            hwnd = int(self.winId())
+            dpr = float(screen.devicePixelRatio()) if screen is not None else 1.0
+            set_window_rounded_region(hwnd, self.width(), self.height(), self._radius, dpr)
+            apply_acrylic_blur(hwnd, self.tokens.popup_bg_rgb, 0.56, 75)
         self.raise_()
         self.activateWindow()
+        self._outside_timer.start()
         QTimer.singleShot(30, lambda: None if sip.isdeleted(self._inp) else self._inp.setFocus())
 
     # ------------------------------------------------------------------

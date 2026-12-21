@@ -33,6 +33,7 @@ from winbar.theme import MacThemeTokens, qcolor
 from winbar.ui.controls import CapsuleSlider, EqualizerBars, GlassCard, IconBadge, SegmentedControl, ShimmerBar
 
 _THUMB_CACHE: dict[str, bytes] = {}
+_THUMB_LOCK = threading.Lock()
 
 
 def _lbl(text: str, color: str, size: int = 12, bold: bool = False) -> QLabel:
@@ -69,16 +70,18 @@ def _clear_box(lay) -> None:
 def _download_thumb(url: str) -> bytes | None:
     if not url:
         return None
-    if url in _THUMB_CACHE:
-        return _THUMB_CACHE[url]
+    with _THUMB_LOCK:
+        if url in _THUMB_CACHE:
+            return _THUMB_CACHE[url]
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "WinBar/1.0"})
         with urllib.request.urlopen(req, timeout=3.5) as resp:
             data = resp.read(512 * 1024)
             if data:
-                if len(_THUMB_CACHE) > 60:
-                    _THUMB_CACHE.pop(next(iter(_THUMB_CACHE)))
-                _THUMB_CACHE[url] = data
+                with _THUMB_LOCK:
+                    if len(_THUMB_CACHE) > 60:
+                        _THUMB_CACHE.pop(next(iter(_THUMB_CACHE)))
+                    _THUMB_CACHE[url] = data
                 return data
     except Exception:
         pass
@@ -375,15 +378,22 @@ class MediaPopup(MacPopup):
             art = QLabel()
             art.setFixedSize(28, 28)
             art.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-            cached = _THUMB_CACHE.get(tr.thumb_url) if getattr(tr, "thumb_url", "") else None
+            with _THUMB_LOCK:
+                cached = _THUMB_CACHE.get(tr.thumb_url) if getattr(tr, "thumb_url", "") else None
             art.setPixmap(render_album_art_pixmap(cached, self.tokens.fg, size=28, radius=6, dpr=2.0))
             rl.addWidget(art)
             if getattr(tr, "thumb_url", "") and cached is None:
                 self._result_thumb_labels.setdefault(tr.thumb_url, []).append(art)
-                threading.Thread(
-                    target=lambda u=tr.thumb_url: (d := _download_thumb(u)) and not sip.isdeleted(self) and self._thumb_loaded.emit(u, d),
-                    daemon=True,
-                ).start()
+
+                def _bg_thumb(u: str = tr.thumb_url) -> None:
+                    d = _download_thumb(u)
+                    if d and not sip.isdeleted(self):
+                        try:
+                            self._thumb_loaded.emit(u, d)
+                        except RuntimeError:
+                            pass
+
+                threading.Thread(target=_bg_thumb, daemon=True).start()
 
             col = QVBoxLayout()
             col.setSpacing(0)
@@ -536,15 +546,22 @@ class MediaPopup(MacPopup):
                 art = QLabel()
                 art.setFixedSize(30, 30)
                 art.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-                cached = _THUMB_CACHE.get(tr.thumb_url) if tr.thumb_url else None
+                with _THUMB_LOCK:
+                    cached = _THUMB_CACHE.get(tr.thumb_url) if tr.thumb_url else None
                 art.setPixmap(render_album_art_pixmap(cached, self.tokens.fg, size=30, radius=6, dpr=2.0))
                 rl.addWidget(art)
                 if tr.thumb_url and cached is None:
                     self._result_thumb_labels.setdefault(tr.thumb_url, []).append(art)
-                    threading.Thread(
-                        target=lambda u=tr.thumb_url: (d := _download_thumb(u)) and not sip.isdeleted(self) and self._thumb_loaded.emit(u, d),
-                        daemon=True,
-                    ).start()
+
+                    def _bg_res_thumb(u: str = tr.thumb_url) -> None:
+                        d = _download_thumb(u)
+                        if d and not sip.isdeleted(self):
+                            try:
+                                self._thumb_loaded.emit(u, d)
+                            except RuntimeError:
+                                pass
+
+                    threading.Thread(target=_bg_res_thumb, daemon=True).start()
 
                 col = QVBoxLayout()
                 col.setSpacing(0)

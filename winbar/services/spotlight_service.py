@@ -360,7 +360,7 @@ _DATA_TO_B = {
     "b": 1.0, "kb": 1024.0, "mb": 1024.0**2, "gb": 1024.0**3, "tb": 1024.0**4,
 }
 _TIME_TO_S = {
-    "s": 1.0, "sec": 1.0, "secs": 1.0, "m_time": 60.0,
+    "s": 1.0, "sec": 1.0, "secs": 1.0,
     "min": 60.0, "mins": 60.0, "hr": 3600.0, "hrs": 3600.0, "h": 3600.0,
     "day": 86400.0, "days": 86400.0, "d": 86400.0,
 }
@@ -466,7 +466,7 @@ def eval_currency_conversion(expr: str) -> tuple[str, str] | None:
     if rates and u_from in rates and u_to in rates and rates[u_from] > 0:
         res = val * (rates[u_to] / rates[u_from])
         return f"{res:,.2f} {u_to.upper()}", f"{val:,.2f} {u_from.upper()} → {u_to.upper()} (cached)"
-    return None
+    return "Fetching rates…", f"{val:g} {u_from.upper()} → {u_to.upper()}"
 
 
 # ---------------------------------------------------------------------------

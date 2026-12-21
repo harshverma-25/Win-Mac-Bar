@@ -407,7 +407,7 @@ class WinBarWindow(QWidget):
         self._media_tint_hex: str | None = None
         self.volume_ctrl = VolumeController()
         self._media_service = MediaService(self)
-        self._local_player = BuiltInMusicPlayer(self)
+        self._local_player = BuiltInMusicPlayer(config=config, parent=self)
         self._media_state = MediaState()
         self._media_service.state_changed.connect(self._on_media_state_changed)
         self._local_player.state_changed.connect(self._on_local_media_state_changed)
