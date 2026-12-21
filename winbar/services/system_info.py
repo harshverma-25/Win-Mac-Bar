@@ -747,12 +747,26 @@ def _fmt_speed(bps: float) -> str:
     return f"{bps:.0f}B"
 
 
+_LAST_CPU_PCT: int = 0
+
+
+def _sample_cpu_percent() -> int:
+    global _LAST_CPU_PCT
+    import psutil
+
+    val = int(round(psutil.cpu_percent(interval=None)))
+    # psutil returns 0.0 when queried twice within milliseconds; keep last valid sample.
+    if val > 0 or _LAST_CPU_PCT == 0:
+        _LAST_CPU_PCT = val
+    return _LAST_CPU_PCT
+
+
 def get_system_stats_text() -> str:
     """Return compact live CPU % · RAM % string."""
     try:
         import psutil
 
-        cpu = int(round(psutil.cpu_percent(interval=None)))
+        cpu = _sample_cpu_percent()
         ram = int(round(psutil.virtual_memory().percent))
         return f"CPU {cpu}%  RAM {ram}%"
     except Exception:
@@ -764,7 +778,7 @@ def get_system_stats_detail() -> dict[str, str]:
     try:
         import psutil
 
-        cpu = int(round(psutil.cpu_percent(interval=None)))
+        cpu = _sample_cpu_percent()
         vm = psutil.virtual_memory()
         drive = os.environ.get("SystemDrive", "C:") + "\\"
         du = psutil.disk_usage(drive)
@@ -884,18 +898,19 @@ def get_audio_sessions() -> list[tuple[str, int, int]]:
     try:
         from pycaw.pycaw import AudioUtilities
 
-        seen: set[int] = set()
+        seen_names: dict[str, tuple[str, int, int]] = {}
         for session in AudioUtilities.GetAllSessions():
             proc = session.Process
             if proc is None:
                 continue
             pid = int(proc.pid)
-            if pid in seen or pid == _OWN_PID:
+            if pid == _OWN_PID:
                 continue
-            seen.add(pid)
             label = _clean_audio_name(proc.name())
-            vol = int(round(session.SimpleAudioVolume.GetMasterVolume() * 100))
-            result.append((label, pid, max(0, min(100, vol))))
+            vol = max(0, min(100, int(round(session.SimpleAudioVolume.GetMasterVolume() * 100))))
+            if label not in seen_names:
+                seen_names[label] = (label, pid, vol)
+        result = list(seen_names.values())
     except Exception as exc:
         logging.debug("get_audio_sessions failed: %s", exc)
     return result[:6]

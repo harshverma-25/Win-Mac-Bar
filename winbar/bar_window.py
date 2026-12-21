@@ -104,6 +104,7 @@ from winbar.theme import (
     MacThemeTokens,
     RADIUS_PILL,
     ThemeWatcher,
+    build_tokens,
     extract_dominant_color,
     get_vibrancy_noise_tile,
     make_bar_font,
@@ -1303,7 +1304,9 @@ class WinBarWindow(QWidget):
                 total += 0.2126 * c.red() + 0.7152 * c.green() + 0.0722 * c.blue()
                 count += 1
             want_dark = (total / max(1, count)) < 138.0
-            target = DARK_TOKENS if want_dark else LIGHT_TOKENS
+            preset_id = str(self.config.get("preset", "adaptive_glass"))
+            accent_pref = str(self.config.get("accent_color", "system"))
+            target = build_tokens(preset_id, "dark" if want_dark else "light", accent_pref)
             if target.is_dark != self.tokens.is_dark:
                 self._on_theme_changed(target)
         except Exception:
@@ -1473,17 +1476,29 @@ class WinBarWindow(QWidget):
 
     def _apply_taskbar_overrides(self) -> None:
         mode = self._taskbar_clip_mode()
+        if not hasattr(self, "_tb_clip_event"):
+            self._tb_clip_event = threading.Event()
+            self._tb_clip_stop = False
+            self._tb_clip_thread: threading.Thread | None = None
         if not hasattr(self, "_tb_clip_timer"):
             self._tb_clip_timer = QTimer(self)
-            self._tb_clip_timer.setInterval(220)
+            self._tb_clip_timer.setInterval(500)
             self._tb_clip_timer.timeout.connect(self._tick_taskbar_clip)
         try:
             from winbar.services import taskbar_service as tb
 
             if mode == "none":
                 self._tb_clip_timer.stop()
+                self._tb_clip_stop = True
+                self._tb_clip_event.set()
                 tb.restore_clip_region()
             else:
+                self._tb_clip_stop = False
+                if self._tb_clip_thread is None or not self._tb_clip_thread.is_alive():
+                    self._tb_clip_thread = threading.Thread(
+                        target=self._taskbar_clip_loop, name="WinBar-TaskbarClip", daemon=True
+                    )
+                    self._tb_clip_thread.start()
                 self._tick_taskbar_clip()
                 if not self._tb_clip_timer.isActive():
                     self._tb_clip_timer.start()
@@ -1496,14 +1511,44 @@ class WinBarWindow(QWidget):
             if hasattr(self, "_tb_clip_timer"):
                 self._tb_clip_timer.stop()
             return
+        if hasattr(self, "_tb_clip_event"):
+            self._tb_clip_event.set()
+
+    def _taskbar_clip_loop(self) -> None:
+        import comtypes
+
+        initialized = False
+        try:
+            comtypes.CoInitialize()
+            initialized = True
+        except Exception:
+            pass
         try:
             from winbar.services import taskbar_service as tb
 
-            rad = int(self.config.get("taskbar_pill_radius", 10))
-            pad = int(self.config.get("taskbar_pill_padding", 10))
-            tb.apply_clip_mode(mode, corner_radius=rad, pad_x=pad)
+            clipper = tb.TaskbarRegionClipper()
+            while not getattr(self, "_tb_clip_stop", False):
+                self._tb_clip_event.wait(timeout=1.0)
+                self._tb_clip_event.clear()
+                if getattr(self, "_tb_clip_stop", False):
+                    break
+                mode = self._taskbar_clip_mode()
+                if mode == "none":
+                    continue
+                try:
+                    rad = int(self.config.get("taskbar_pill_radius", 10))
+                    pad = int(self.config.get("taskbar_pill_padding", 10))
+                    clipper.apply(mode, corner_radius=rad, pad_x=pad)
+                except Exception:
+                    pass
         except Exception:
             pass
+        finally:
+            if initialized:
+                try:
+                    comtypes.CoUninitialize()
+                except Exception:
+                    pass
 
     def _register_spotlight_hotkey(self, hwnd: int) -> None:
         if self._hotkey_registered:
@@ -1826,6 +1871,9 @@ class WinBarWindow(QWidget):
 
     def cleanup(self) -> None:
         self._close_active_popup()
+        self._tb_clip_stop = True
+        if hasattr(self, "_tb_clip_event"):
+            self._tb_clip_event.set()
         if hasattr(self, "_tb_clip_timer"):
             self._tb_clip_timer.stop()
         # Always restore native Windows taskbar region on exit so user is never stuck without a tray

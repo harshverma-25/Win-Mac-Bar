@@ -524,7 +524,8 @@ class SettingsWindow(QWidget):
         sl.setFixedWidth(195)
         self._sliders.append(sl)
         rl = _lbl(right_lbl, 11, muted=True)
-        rl.setFixedWidth(44)
+        rl.setFixedWidth(48)
+        sl._winbar_right_lbl = rl  # type: ignore[attr-defined]
         sl.valueChanged.connect(on_change)
         h.addWidget(ll)
         h.addWidget(sl)
@@ -712,7 +713,7 @@ class SettingsWindow(QWidget):
             cur_clip,
             lambda k: (
                 self.config.update(taskbar_pill_mode=(k == "pill"), taskbar_hide_tray=(k == "hide_tray")),
-                self._apply_tb(lambda: tb.apply_clip_mode(k, int(self.config.get("taskbar_pill_radius", 10)), int(self.config.get("taskbar_pill_padding", 10))), f"Trim: {k.replace('_', ' ')}"),
+                self._apply_tb(lambda: True, f"Trim: {k.replace('_', ' ')}"),
             ),
         )
         c_clip.add_row(r_cl)
@@ -720,20 +721,26 @@ class SettingsWindow(QWidget):
             "Pill corner radius",
             "0px",
             f"{int(self.config.get('taskbar_pill_radius', 10))}px",
-            int(self.config.get("taskbar_pill_radius", 10)),
             0,
             18,
-            lambda val: self.config.update(taskbar_pill_radius=int(val)),
+            int(self.config.get("taskbar_pill_radius", 10)),
+            lambda val: (
+                self.config.update(taskbar_pill_radius=int(val)),
+                self.sl_tb_rad._winbar_right_lbl.setText(f"{int(val)}px"),
+            ),
         )
         c_clip.add_row(r_pr)
         r_pp, self.sl_tb_pad = self._slider_row(
             "Pill side padding",
             "0px",
             f"{int(self.config.get('taskbar_pill_padding', 10))}px",
-            int(self.config.get("taskbar_pill_padding", 10)),
             0,
             24,
-            lambda val: self.config.update(taskbar_pill_padding=int(val)),
+            int(self.config.get("taskbar_pill_padding", 10)),
+            lambda val: (
+                self.config.update(taskbar_pill_padding=int(val)),
+                self.sl_tb_pad._winbar_right_lbl.setText(f"{int(val)}px"),
+            ),
         )
         c_clip.add_row(r_pp)
         v.addWidget(c_clip)
@@ -850,10 +857,22 @@ class SettingsWindow(QWidget):
         ):
             if sw is not None and not sip.isdeleted(sw):
                 sw.setChecked(val)
+        if hasattr(self, "cb_tb_align") and not sip.isdeleted(self.cb_tb_align):
+            self._set_combo_key(self.cb_tb_align, "center")
+        if hasattr(self, "cb_tb_search") and not sip.isdeleted(self.cb_tb_search):
+            self._set_combo_key(self.cb_tb_search, "pill")
+        if hasattr(self, "cb_tb_combine") and not sip.isdeleted(self.cb_tb_combine):
+            self._set_combo_key(self.cb_tb_combine, "always")
         if hasattr(self, "cb_tb_clip") and not sip.isdeleted(self.cb_tb_clip):
-            self.cb_tb_clip.setCurrentIndex(0)
+            self._set_combo_key(self.cb_tb_clip, "none")
         if hasattr(self, "cb_tb_size") and not sip.isdeleted(self.cb_tb_size):
-            self.cb_tb_size.setCurrentIndex(1)
+            self._set_combo_key(self.cb_tb_size, "normal")
+        if hasattr(self, "sl_tb_rad") and not sip.isdeleted(self.sl_tb_rad):
+            self.sl_tb_rad.setValue(int(self.config.get("taskbar_pill_radius", 11)))
+            self.sl_tb_rad._winbar_right_lbl.setText(f"{self.sl_tb_rad.value()}px")
+        if hasattr(self, "sl_tb_pad") and not sip.isdeleted(self.sl_tb_pad):
+            self.sl_tb_pad.setValue(int(self.config.get("taskbar_pill_padding", 10)))
+            self.sl_tb_pad._winbar_right_lbl.setText(f"{self.sl_tb_pad.value()}px")
         if hasattr(self, "_tb_status_lbl") and not sip.isdeleted(self._tb_status_lbl):
             self._tb_status_lbl.setText("●  Restored Windows 11 taskbar defaults.")
             self._tb_status_lbl.setStyleSheet("color: #30D158; background: transparent; font-size: 12px;")
@@ -921,13 +940,13 @@ class SettingsWindow(QWidget):
         )
         c_g.add_row(r_bl)
         r_rad, self.radius_slider = self._slider_row(
-            "Corner radius", "0 px", "16 px", 0, 16, int(self.config.get("corner_radius", 10)),
-            lambda val: self.config.update(corner_radius=val),
+            "Corner radius", "0 px", f"{int(self.config.get('corner_radius', 10))} px", 0, 16, int(self.config.get("corner_radius", 10)),
+            lambda val: (self.config.update(corner_radius=val), self.radius_slider._winbar_right_lbl.setText(f"{val} px")),
         )
         c_g.add_row(r_rad)
         r_fn, self.font_slider = self._slider_row(
-            "Font size", "11 px", "15 px", 11, 15, int(round(float(self.config.get("font_size", 12.5)))),
-            lambda val: self.config.update(font_size=float(val)),
+            "Font size", "11 px", f"{int(round(float(self.config.get('font_size', 12.5))))} px", 11, 15, int(round(float(self.config.get("font_size", 12.5)))),
+            lambda val: (self.config.update(font_size=float(val)), self.font_slider._winbar_right_lbl.setText(f"{val} px")),
         )
         c_g.add_row(r_fn)
 
@@ -1113,28 +1132,28 @@ class SettingsWindow(QWidget):
         self._hk_status_lbl.setContentsMargins(16, 4, 16, 8)
         c2.add_row(self._hk_status_lbl)
         self.refresh_hotkey_status()
-        r_sf, _ = self._toggle_row(
+        r_sf, self.sw_sp_files = self._toggle_row(
             "File & folder search",
             "Search Desktop, Downloads, Documents, Music & Pictures.",
             bool(self.config.get("spotlight_files", True)),
             lambda ch: self.config.update(spotlight_files=ch),
         )
         c2.add_row(r_sf)
-        r_sc, _ = self._toggle_row(
+        r_sc, self.sw_sp_conv = self._toggle_row(
             "Unit & currency conversions",
             "Try '10 km to mi', '100 f to c', or '100 usd to inr'.",
             bool(self.config.get("spotlight_conversions", True)),
             lambda ch: self.config.update(spotlight_conversions=ch),
         )
         c2.add_row(r_sc)
-        r_scb, _ = self._toggle_row(
+        r_scb, self.sw_sp_clip = self._toggle_row(
             "Clipboard history search",
             "Type 'cb' or 'clip <text>' to search copied items.",
             bool(self.config.get("spotlight_clipboard", True)),
             lambda ch: self.config.update(spotlight_clipboard=ch),
         )
         c2.add_row(r_scb)
-        r_sr, _ = self._toggle_row(
+        r_sr, self.sw_sp_recents = self._toggle_row(
             "Show recent launches",
             "Display your last 4 launched items when Spotlight is empty.",
             bool(self.config.get("spotlight_recents", True)),
@@ -1474,6 +1493,35 @@ class SettingsWindow(QWidget):
         self.sw_appbar.setChecked(bool(self.config.get("reserve_screen_space", True)))
         self.sw_autohide.setChecked(bool(self.config.get("auto_hide_fullscreen", True)))
         self.sw_startup.setChecked(ConfigManager.is_startup_enabled())
+        # Sync Taskbar & Spotlight controls
+        if hasattr(self, "cb_tb_clip"):
+            cur_clip = "pill" if bool(self.config.get("taskbar_pill_mode", False)) else ("hide_tray" if bool(self.config.get("taskbar_hide_tray", False)) else "none")
+            self._set_combo_key(self.cb_tb_clip, cur_clip)
+        if hasattr(self, "sl_tb_rad"):
+            rv = int(self.config.get("taskbar_pill_radius", 11))
+            self.sl_tb_rad.setValue(rv)
+            self.sl_tb_rad._winbar_right_lbl.setText(f"{rv}px")
+        if hasattr(self, "sl_tb_pad"):
+            pv = int(self.config.get("taskbar_pill_padding", 10))
+            self.sl_tb_pad.setValue(pv)
+            self.sl_tb_pad._winbar_right_lbl.setText(f"{pv}px")
+        if hasattr(self, "sw_tb_ck"):
+            self.sw_tb_ck.setChecked(not bool(self.config.get("taskbar_hide_clock", False)))
+        if hasattr(self, "cb_sp_hotkey"):
+            self._set_combo_key(self.cb_sp_hotkey, str(self.config.get("spotlight_hotkey", "alt_space")))
+        for attr, key in (
+            ("sw_sp_files", "spotlight_files"),
+            ("sw_sp_conv", "spotlight_conversions"),
+            ("sw_sp_clip", "spotlight_clipboard"),
+            ("sw_sp_recents", "spotlight_recents"),
+        ):
+            sw = getattr(self, attr, None)
+            if sw is not None and not sip.isdeleted(sw):
+                sw.setChecked(bool(self.config.get(key, True)))
+        if hasattr(self, "radius_slider"):
+            self.radius_slider._winbar_right_lbl.setText(f"{self.radius_slider.value()} px")
+        if hasattr(self, "font_slider"):
+            self.font_slider._winbar_right_lbl.setText(f"{self.font_slider.value()} px")
         self._preview.update()
         self._update_clock_preview()
 

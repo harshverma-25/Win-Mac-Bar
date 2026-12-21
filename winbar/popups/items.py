@@ -823,13 +823,23 @@ class VolumePopup(MacPopup):
 
         def _load_sessions() -> None:
             import comtypes
+
+            initialized = False
             try:
                 comtypes.CoInitialize()
+                initialized = True
             except Exception:
                 pass
-            sessions = get_audio_sessions()
-            if not sip.isdeleted(self):
-                self._sessions_loaded.emit(sessions)
+            try:
+                sessions = get_audio_sessions()
+                if not sip.isdeleted(self):
+                    self._sessions_loaded.emit(sessions)
+            finally:
+                if initialized:
+                    try:
+                        comtypes.CoUninitialize()
+                    except Exception:
+                        pass
 
         threading.Thread(target=_load_sessions, daemon=True).start()
 
