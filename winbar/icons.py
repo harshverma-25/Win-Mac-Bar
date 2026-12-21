@@ -295,6 +295,40 @@ SVG_ICONS: dict[str, str] = {
   <circle cx="7.0" cy="17.5" r="2.6" fill="CURRENT"/>
   <circle cx="16.5" cy="15.5" r="2.6" fill="CURRENT"/>
 </svg>""",
+    "chevron_left": """<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <path d="M14.8 5.5L8.3 12L14.8 18.5" stroke="CURRENT" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>""",
+    "chevron_right": """<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <path d="M9.2 5.5L15.7 12L9.2 18.5" stroke="CURRENT" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>""",
+    "sparkles": """<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <path d="M12 2.8L13.9 8.6L19.7 10.5L13.9 12.4L12 18.2L10.1 12.4L4.3 10.5L10.1 8.6L12 2.8Z" fill="CURRENT"/>
+  <path d="M19.0 15.2L19.9 17.6L22.3 18.5L19.9 19.4L19.0 21.8L18.1 19.4L15.7 18.5L18.1 17.6L19.0 15.2Z" fill="CURRENT" fill-opacity="0.85"/>
+</svg>""",
+    "globe": """<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <circle cx="12" cy="12" r="8.8" stroke="CURRENT" stroke-width="2.0"/>
+  <ellipse cx="12" cy="12" rx="4.0" ry="8.8" stroke="CURRENT" stroke-width="1.8"/>
+  <path d="M3.6 12H20.4" stroke="CURRENT" stroke-width="1.8"/>
+</svg>""",
+    "info": """<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <circle cx="12" cy="12" r="9.0" stroke="CURRENT" stroke-width="2.0"/>
+  <circle cx="12" cy="7.8" r="1.2" fill="CURRENT"/>
+  <path d="M12 11.2V16.8" stroke="CURRENT" stroke-width="2.1" stroke-linecap="round"/>
+</svg>""",
+    "spotify": """<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <path d="M6.4 9.1C10.1 7.9 14.5 8.1 18.0 10.1" stroke="CURRENT" stroke-width="2.1" stroke-linecap="round"/>
+  <path d="M7.3 12.6C10.4 11.7 13.9 11.9 16.8 13.5" stroke="CURRENT" stroke-width="1.9" stroke-linecap="round"/>
+  <path d="M8.3 15.9C10.8 15.2 13.5 15.4 15.7 16.6" stroke="CURRENT" stroke-width="1.7" stroke-linecap="round"/>
+</svg>""",
+    "screen_mirror": """<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <rect x="3.2" y="5.0" width="12.2" height="9.2" rx="1.8" stroke="CURRENT" stroke-width="1.9"/>
+  <rect x="8.6" y="9.8" width="12.2" height="9.2" rx="1.8" stroke="CURRENT" stroke-width="1.9"/>
+</svg>""",
+    "kbd_brightness": """<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <path d="M5.5 16.0H18.5" stroke="CURRENT" stroke-width="2.0" stroke-linecap="round"/>
+  <path d="M12 7.5V10.0M7.2 9.5L8.9 11.2M16.8 9.5L15.1 11.2M4.8 13.2H7.0M17.0 13.2H19.2" stroke="CURRENT" stroke-width="1.9" stroke-linecap="round"/>
+  <path d="M9.6 13.2C9.6 11.9 10.7 10.8 12 10.8C13.3 10.8 14.4 11.9 14.4 13.2" stroke="CURRENT" stroke-width="1.9" stroke-linecap="round"/>
+</svg>""",
 }
 
 
@@ -553,9 +587,10 @@ def render_album_art_pixmap(
         bg = QColor(fallback_color)
         bg.setAlphaF(0.12)
         p.fillPath(clip, bg)
-        note = render_svg_pixmap("music_note", fallback_color, int(size * 0.48), dpr)
-        nw, nh = note.width(), note.height()
-        p.drawPixmap((px - nw) // 2, (px - nh) // 2, note)
+        note_sz = int(size * 0.46)
+        note = render_svg_pixmap("music_note", fallback_color, note_sz, dpr)
+        target = note_sz * dpr
+        p.drawPixmap(QRectF((px - target) / 2.0, (px - target) / 2.0, target, target), note, QRectF(0, 0, note.width(), note.height()))
 
     p.setClipping(False)
     ring = QColor(fallback_color)

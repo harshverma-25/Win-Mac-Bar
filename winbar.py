@@ -6,6 +6,7 @@ import atexit
 import ctypes
 import logging
 import signal
+import subprocess
 import sys
 import threading
 from pathlib import Path
@@ -16,6 +17,23 @@ from PyQt6.QtWidgets import QApplication
 
 from winbar.bar_window import WinBarWindow
 from winbar.config import CONFIG_DIR, ConfigManager
+from winbar.theme import make_bar_font, resolve_ui_font_family
+
+
+def _suppress_child_console_windows() -> None:
+    """Prevent yt-dlp / JS runtimes (node/deno) from flashing a black console window on Windows."""
+    if sys.platform != "win32":
+        return
+    orig_popen = subprocess.Popen
+    create_no_window = 0x08000000
+
+    class _SilentPopen(orig_popen):  # type: ignore[misc,valid-type]
+        def __init__(self, *args, **kwargs):
+            flags = kwargs.get("creationflags") or 0
+            kwargs["creationflags"] = flags | create_no_window
+            super().__init__(*args, **kwargs)
+
+    subprocess.Popen = _SilentPopen  # type: ignore[misc]
 
 
 def _setup_logging() -> None:
@@ -56,6 +74,7 @@ def _acquire_single_instance() -> int | None:
 
 
 def main() -> int:
+    _suppress_child_console_windows()
     _setup_logging()
 
     mutex = _acquire_single_instance()
@@ -73,6 +92,8 @@ def main() -> int:
     _load_bundled_fonts()
 
     config = ConfigManager()
+    ui_fam = resolve_ui_font_family(str(config.get("font_family", "SF Pro Text")))
+    app.setFont(make_bar_font(ui_fam, 13.0))
     bar = WinBarWindow(config)
     atexit.register(bar.cleanup)
 

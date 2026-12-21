@@ -21,18 +21,24 @@ ACCENT_DISABLED = 0
 ACCENT_ENABLE_BLURBEHIND = 3
 ACCENT_ENABLE_ACRYLICBLURBEHIND = 4
 
+DWMWA_USE_IMMERSIVE_DARK_MODE = 20
 DWMWA_WINDOW_CORNER_PREFERENCE = 33
+DWMWA_BORDER_COLOR = 34
+DWMWA_CAPTION_COLOR = 35
 DWMWA_SYSTEMBACKDROP_TYPE = 38
 DWMWCP_DEFAULT = 0
 DWMWCP_DONOTROUND = 1
 DWMWCP_ROUND = 2
 DWMWCP_ROUNDSMALL = 3
 DWMSBT_NONE = 1
+DWMSBT_MAINWINDOW = 2  # Mica
 DWMSBT_TRANSIENTWINDOW = 3  # Acrylic
+DWMSBT_TABBEDWINDOW = 4  # Mica Alt
 
 GWL_EXSTYLE = -20
 WS_EX_TOOLWINDOW = 0x00000080
 WS_EX_NOACTIVATE = 0x08000000
+WS_EX_TRANSPARENT = 0x00000020
 MONITOR_DEFAULTTONEAREST = 2
 
 
@@ -122,6 +128,17 @@ user32.MonitorFromWindow.restype = wintypes.HANDLE
 user32.GetMonitorInfoW.argtypes = [wintypes.HANDLE, ctypes.POINTER(MONITORINFO)]
 user32.GetMonitorInfoW.restype = wintypes.BOOL
 
+user32.SetWindowPos.argtypes = [
+    wintypes.HWND,
+    wintypes.HWND,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    wintypes.UINT,
+]
+user32.SetWindowPos.restype = wintypes.BOOL
+
 try:
     _set_wca = user32.SetWindowCompositionAttribute
     _set_wca.argtypes = [wintypes.HWND, ctypes.POINTER(WINDOWCOMPOSITIONATTRIBDATA)]
@@ -130,12 +147,72 @@ except AttributeError:
     _set_wca = None
 
 
-def make_tool_window(hwnd: int) -> None:
-    """Keep WinBar out of Alt+Tab and taskbar."""
+def make_tool_window(hwnd: int, click_through: bool = False) -> None:
+    """Keep WinBar out of Alt+Tab and taskbar (optionally click-through for glass backdrops)."""
     try:
         h = wintypes.HWND(hwnd)
         style = user32.GetWindowLongPtrW(h, GWL_EXSTYLE)
-        user32.SetWindowLongPtrW(h, GWL_EXSTYLE, style | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)
+        extra = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+        if click_through:
+            extra |= WS_EX_TRANSPARENT
+        user32.SetWindowLongPtrW(h, GWL_EXSTYLE, style | extra)
+    except Exception:
+        pass
+
+
+def apply_window_chrome(
+    hwnd: int,
+    is_dark: bool,
+    caption_rgb: tuple[int, int, int] | None = None,
+    backdrop: str = "mica",
+) -> None:
+    """Apply immersive Win11 dark/light titlebar, caption color & Mica/Acrylic backdrop."""
+    if not hwnd:
+        return
+    h = wintypes.HWND(hwnd)
+    try:
+        dark_val = ctypes.c_int(1 if is_dark else 0)
+        dwmapi.DwmSetWindowAttribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE, ctypes.byref(dark_val), ctypes.sizeof(dark_val))
+    except Exception:
+        pass
+    if caption_rgb is not None:
+        try:
+            r, g, b = caption_rgb
+            colorref = ctypes.c_uint32((b << 16) | (g << 8) | r)
+            dwmapi.DwmSetWindowAttribute(h, DWMWA_CAPTION_COLOR, ctypes.byref(colorref), ctypes.sizeof(colorref))
+        except Exception:
+            pass
+    try:
+        btype = DWMSBT_NONE
+        if backdrop == "mica":
+            btype = DWMSBT_MAINWINDOW
+        elif backdrop == "acrylic":
+            btype = DWMSBT_TRANSIENTWINDOW
+        elif backdrop == "tabbed":
+            btype = DWMSBT_TABBEDWINDOW
+        val = ctypes.c_int(btype)
+        dwmapi.DwmSetWindowAttribute(h, DWMWA_SYSTEMBACKDROP_TYPE, ctypes.byref(val), ctypes.sizeof(val))
+    except Exception:
+        pass
+
+
+def keep_behind(back_hwnd: int, front_hwnd: int) -> None:
+    """Place glass backdrop window immediately behind the bar window in z-order (non-activating)."""
+    if not back_hwnd or not front_hwnd:
+        return
+    SWP_NOSIZE = 0x0001
+    SWP_NOMOVE = 0x0002
+    SWP_NOACTIVATE = 0x0010
+    try:
+        user32.SetWindowPos(
+            wintypes.HWND(back_hwnd),
+            wintypes.HWND(front_hwnd),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        )
     except Exception:
         pass
 

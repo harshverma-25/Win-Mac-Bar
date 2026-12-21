@@ -15,6 +15,7 @@ from typing import Any, Callable
 from PyQt6 import sip
 from PyQt6.QtCore import (
     QEasingCurve,
+    QPoint,
     QPropertyAnimation,
     QRectF,
     QRunnable,
@@ -29,6 +30,7 @@ from PyQt6.QtGui import (
     QColor,
     QFont,
     QGuiApplication,
+    QLinearGradient,
     QPainter,
     QPainterPath,
     QPen,
@@ -47,6 +49,7 @@ from winbar.appbar import (
     AppBarController,
     apply_acrylic_blur,
     is_foreground_fullscreen,
+    keep_behind,
     make_tool_window,
     set_window_rounded_region,
 )
@@ -100,10 +103,14 @@ from winbar.theme import (
     MacThemeTokens,
     RADIUS_PILL,
     ThemeWatcher,
+    extract_dominant_color,
     get_vibrancy_noise_tile,
     make_bar_font,
     resolve_ui_font_family,
+    tokens_with_media_tint,
 )
+from winbar.ui.controls import EqualizerBars
+from winbar.ui.motion import scaled_ms, set_motion_mode
 
 _user32 = ctypes.windll.user32
 _user32.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
@@ -155,8 +162,34 @@ class _AsyncWeatherTask(QRunnable):
         self._on_done(temp, detail)
 
 
+class _IslandBackdrop(QWidget):
+    """Click-through sibling window providing true DWM Acrylic blur behind each Island pill."""
+
+    def __init__(self) -> None:
+        super().__init__(None)
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.WindowTransparentForInput
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+
+    def showEvent(self, event) -> None:  # type: ignore[override]
+        super().showEvent(event)
+        make_tool_window(int(self.winId()), click_through=True)
+
+    def paintEvent(self, event) -> None:  # type: ignore[override]
+        # DWM renders the real blurred backdrop; keep Qt buffer transparent
+        p = QPainter(self)
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+        p.fillRect(self.rect(), Qt.GlobalColor.transparent)
+        p.end()
+
+
 class BarItem(QWidget):
-    """Menu bar item with smooth ~105ms hover fade, subtle press feedback, and active state tint."""
+    """Menu bar item with smooth hover fade, subtle press feedback, gradient active pill & equalizer."""
 
     clicked = pyqtSignal(object)
     hovered_signal = pyqtSignal(object)
@@ -176,7 +209,7 @@ class BarItem(QWidget):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
         self._hover_anim = QPropertyAnimation(self, b"hoverAlpha", self)
-        self._hover_anim.setDuration(105)
+        self._hover_anim.setDuration(110)
         self._hover_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
 
         self._layout = QHBoxLayout(self)
@@ -187,12 +220,19 @@ class BarItem(QWidget):
         self.icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.icon_label.setStyleSheet("background: transparent;")
 
+        self.eq_bars: EqualizerBars | None = None
+        if widget_id == "media":
+            self.eq_bars = EqualizerBars(DARK_TOKENS, bar_count=3, width=12, height=12, parent=self)
+            self.eq_bars.hide()
+
         self.text_label = QLabel()
         self.text_label.setAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft)
         self.text_label.setStyleSheet("background: transparent;")
         self.text_label.hide()
 
         self._layout.addWidget(self.icon_label)
+        if self.eq_bars is not None:
+            self._layout.addWidget(self.eq_bars)
         self._layout.addWidget(self.text_label)
         if widget_id == "battery":
             self._layout.setDirection(QHBoxLayout.Direction.RightToLeft)
@@ -208,7 +248,13 @@ class BarItem(QWidget):
 
     def _animate_hover(self) -> None:
         target = 1.0 if (self._active or self._hovered) else 0.0
+        dur = scaled_ms(110)
         self._hover_anim.stop()
+        if dur <= 0:
+            self._hover_alpha = target
+            self.update()
+            return
+        self._hover_anim.setDuration(dur)
         self._hover_anim.setStartValue(self._hover_alpha)
         self._hover_anim.setEndValue(target)
         self._hover_anim.start()
@@ -218,6 +264,8 @@ class BarItem(QWidget):
             return
         self._tokens = tokens
         self.text_label.setStyleSheet(f"color: {tokens.fg}; background: transparent;")
+        if self.eq_bars is not None:
+            self.eq_bars.set_tokens(tokens)
         self.update()
 
     def set_active(self, active: bool) -> None:
@@ -295,22 +343,38 @@ class BarItem(QWidget):
         if self._feature_on and self._hover_alpha <= 0.05:
             p = QPainter(self)
             p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-            acc = QColor(self._tokens.accent_blue)
-            acc.setAlpha(60 if self._tokens.is_dark else 42)
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(acc)
-            p.drawRoundedRect(QRectF(self.rect()).adjusted(1, 3, -1, -3), RADIUS_PILL, RADIUS_PILL)
+            rect = QRectF(self.rect()).adjusted(1, 3, -1, -3)
+            g = QLinearGradient(rect.left(), rect.top(), rect.right(), rect.bottom())
+            c1 = QColor(self._tokens.accent_blue)
+            c2 = QColor(self._tokens.accent_secondary)
+            c1.setAlpha(74 if self._tokens.is_dark else 52)
+            c2.setAlpha(60 if self._tokens.is_dark else 42)
+            g.setColorAt(0.0, c1)
+            g.setColorAt(1.0, c2)
+            p.setPen(QPen(QColor(self._tokens.accent_blue if self._tokens.is_dark else self._tokens.accent_blue), 0.7))
+            p.setBrush(g)
+            p.drawRoundedRect(rect, RADIUS_PILL, RADIUS_PILL)
             p.end()
         elif self._hover_alpha > 0.01:
             p = QPainter(self)
             p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-            max_a = (60 if self._active else 32) if self._tokens.is_dark else (40 if self._active else 20)
-            alpha = int(round(max_a * self._hover_alpha))
-            fill = QColor(255, 255, 255, alpha) if self._tokens.is_dark else QColor(0, 0, 0, alpha)
             inset = 1.5 if self._pressed else 0.0
             rect = QRectF(self.rect()).adjusted(1 + inset, 3 + inset * 0.4, -1 - inset, -3 - inset * 0.4)
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(fill)
+            if self._active:
+                g = QLinearGradient(rect.left(), rect.top(), rect.right(), rect.bottom())
+                c1 = QColor(255, 255, 255, int(68 * self._hover_alpha)) if self._tokens.is_dark else QColor(0, 0, 0, int(42 * self._hover_alpha))
+                c2 = QColor(255, 255, 255, int(46 * self._hover_alpha)) if self._tokens.is_dark else QColor(0, 0, 0, int(28 * self._hover_alpha))
+                g.setColorAt(0.0, c1)
+                g.setColorAt(1.0, c2)
+                p.setBrush(g)
+                border_c = QColor(255, 255, 255, int(48 * self._hover_alpha)) if self._tokens.is_dark else QColor(0, 0, 0, int(26 * self._hover_alpha))
+                p.setPen(QPen(border_c, 0.8))
+            else:
+                max_a = 36 if self._tokens.is_dark else 22
+                alpha = int(round(max_a * self._hover_alpha))
+                fill = QColor(255, 255, 255, alpha) if self._tokens.is_dark else QColor(0, 0, 0, alpha)
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(fill)
             p.drawRoundedRect(rect, RADIUS_PILL, RADIUS_PILL)
             p.end()
         super().paintEvent(event)
@@ -326,12 +390,16 @@ class WinBarWindow(QWidget):
     def __init__(self, config: ConfigManager) -> None:
         super().__init__()
         self.config = config
+        set_motion_mode(str(config.get("motion_mode", "expressive")))
         self.theme_watcher = ThemeWatcher(
             accent_pref=str(config.get("accent_color", "system")),
             theme_mode=str(config.get("theme_mode", "auto")),
+            preset_id=str(config.get("preset", "adaptive_glass")),
             parent=self,
         )
         self.tokens = self.theme_watcher.tokens
+        self._media_tint_key: tuple[str, str, str] | None = None
+        self._media_tint_hex: str | None = None
         self.volume_ctrl = VolumeController()
         self._media_service = MediaService(self)
         self._local_player = BuiltInMusicPlayer(self)
@@ -339,6 +407,8 @@ class WinBarWindow(QWidget):
         self._media_service.state_changed.connect(self._on_media_state_changed)
         self._local_player.state_changed.connect(self._on_local_media_state_changed)
         self._pool = QThreadPool.globalInstance()
+        self._left_backdrop = _IslandBackdrop()
+        self._right_backdrop = _IslandBackdrop()
 
         # Cached system states
         self._battery = BatteryStatus()
@@ -576,8 +646,54 @@ class WinBarWindow(QWidget):
         style = str(self.config.get("bar_style", "floating"))
         if style == "docked":
             return 0
+        if "corner_radius" in self.config.data:
+            try:
+                return max(0, min(16, int(self.config.get("corner_radius", 10))))
+            except Exception:
+                pass
         cstyle = str(self.config.get("corner_style", "rounded"))
         return CORNER_STYLE_RADIUS.get(cstyle, 10)
+
+    def _effective_tokens(self) -> MacThemeTokens:
+        if bool(self.config.get("reactive_media_tint", True)) and self._media_state.has_session and self._media_tint_hex:
+            return tokens_with_media_tint(self.tokens, self._media_tint_hex)
+        return self.tokens
+
+    def _update_media_tint(self, state: MediaState) -> None:
+        if not state.has_session:
+            self._media_tint_key = None
+            self._media_tint_hex = None
+            return
+        if state.thumbnail_bytes and self._media_tint_key != state.track_key:
+            self._media_tint_key = state.track_key
+            self._media_tint_hex = extract_dominant_color(state.thumbnail_bytes)
+            self.update()
+
+    def _sync_island_backdrops(self) -> None:
+        style = str(self.config.get("bar_style", "floating"))
+        if style != "islands" or self._hidden_by_fullscreen or not self.isVisible():
+            self._left_backdrop.hide()
+            self._right_backdrop.hide()
+            return
+        blur = int(self.config.get("blur_strength", 78))
+        opacity = float(self.config.get("bar_opacity", 0.48))
+        radius = self._current_radius()
+        dpr = self._dpr()
+        main_hwnd = int(self.winId())
+        tok = self._effective_tokens()
+
+        for island, bd in ((self.left_island, self._left_backdrop), (self.right_island, self._right_backdrop)):
+            if island.isVisible() and island.width() > 10:
+                tl = island.mapToGlobal(QPoint(0, 0))
+                bd.setGeometry(tl.x(), tl.y(), island.width(), island.height())
+                if not bd.isVisible():
+                    bd.show()
+                bh = int(bd.winId())
+                set_window_rounded_region(bh, island.width(), island.height(), radius, dpr)
+                apply_acrylic_blur(bh, tok.bar_bg_rgb, opacity, blur)
+                keep_behind(bh, main_hwnd)
+            else:
+                bd.hide()
 
     def _reposition_and_blur(self) -> None:
         screen = QGuiApplication.primaryScreen()
@@ -588,6 +704,8 @@ class WinBarWindow(QWidget):
         style = str(self.config.get("bar_style", "floating"))
         radius = self._current_radius()
         opacity = float(self.config.get("bar_opacity", 0.48))
+        blur = int(self.config.get("blur_strength", 78))
+        tok = self._effective_tokens()
 
         top_margin = 5 if style in ("floating", "islands") else 0
         side_margin = 10 if style in ("floating", "islands") else 0
@@ -600,14 +718,14 @@ class WinBarWindow(QWidget):
         hwnd = int(self.winId())
         dpr = self._dpr()
         if style == "islands":
-            apply_acrylic_blur(hwnd, self.tokens.bar_bg_rgb, 0.0, 0)
+            apply_acrylic_blur(hwnd, tok.bar_bg_rgb, 0.0, 0)
             set_window_rounded_region(hwnd, w, height, 0, dpr)
         elif style == "floating":
             set_window_rounded_region(hwnd, w, height, radius, dpr)
-            apply_acrylic_blur(hwnd, self.tokens.bar_bg_rgb, opacity, 75)
+            apply_acrylic_blur(hwnd, tok.bar_bg_rgb, opacity, blur)
         else:
             set_window_rounded_region(hwnd, w, height, 0, dpr)
-            apply_acrylic_blur(hwnd, self.tokens.bar_bg_rgb, opacity, 75)
+            apply_acrylic_blur(hwnd, tok.bar_bg_rgb, opacity, blur)
 
         if self._appbar is not None:
             if bool(self.config.get("reserve_screen_space", True)) and not self._hidden_by_fullscreen:
@@ -615,34 +733,68 @@ class WinBarWindow(QWidget):
             else:
                 self._appbar.unregister()
 
+        self._sync_island_backdrops()
+        QTimer.singleShot(0, self._sync_island_backdrops)
         self.update()
 
     def _paint_glass_rect(self, p: QPainter, rect: QRectF, radius: float, is_island: bool = False) -> None:
-        r, g, b = self.tokens.bar_bg_rgb
+        tok = self._effective_tokens()
+        r, g, b = tok.bar_bg_rgb
         base_opacity = float(self.config.get("bar_opacity", 0.48))
-        alpha = max(0.76, base_opacity + 0.25) if is_island else base_opacity * 0.48
-
-        bg = QColor(r, g, b)
-        bg.setAlphaF(max(0.08, min(0.95, alpha)))
+        blur = int(self.config.get("blur_strength", 78))
+        if is_island:
+            alpha = base_opacity * 0.56 if blur > 0 else max(0.76, base_opacity + 0.25)
+        else:
+            alpha = base_opacity * 0.44 if blur > 0 else max(0.78, base_opacity + 0.25)
 
         path = QPainterPath()
         if radius > 0:
             path.addRoundedRect(rect, radius, radius)
         else:
             path.addRect(rect)
-        p.fillPath(path, bg)
+
+        # Subtle vertical glass depth gradient
+        bg_top = QColor(r, g, b)
+        bg_bot = QColor(r, g, b)
+        bg_top.setAlphaF(max(0.08, min(0.95, alpha * 1.08)))
+        bg_bot.setAlphaF(max(0.06, min(0.95, alpha * 0.90)))
+        grad = QLinearGradient(rect.left(), rect.top(), rect.left(), rect.bottom())
+        grad.setColorAt(0.0, bg_top)
+        grad.setColorAt(1.0, bg_bot)
+        p.fillPath(path, grad)
 
         p.save()
         p.setClipPath(path)
+
+        # Ultra-subtle ambient media-reactive glow along the bar when music plays
+        if bool(self.config.get("reactive_media_tint", True)) and self._media_state.has_session and self._media_tint_hex:
+            glow = QColor(self._media_tint_hex)
+            glow.setAlpha(46 if tok.is_dark else 34)
+            gw = QLinearGradient(rect.right() - 260, 0, rect.right(), 0)
+            gw.setColorAt(0.0, QColor(0, 0, 0, 0))
+            gw.setColorAt(0.7, glow)
+            gw.setColorAt(1.0, QColor(0, 0, 0, 0))
+            p.fillRect(rect, gw)
+
         p.fillRect(rect, QBrush(get_vibrancy_noise_tile()))
         p.restore()
 
-        hairline = QColor(255, 255, 255, 30) if self.tokens.is_dark else QColor(0, 0, 0, 24)
+        hairline = QColor(255, 255, 255, 34) if tok.is_dark else QColor(0, 0, 0, 24)
+        spec_top = QColor(255, 255, 255, 58) if tok.is_dark else QColor(255, 255, 255, 195)
         p.setPen(QPen(hairline, 1.0))
         if radius > 0:
             p.drawPath(path)
+            p.setPen(QPen(spec_top, 1.0))
+            p.drawLine(
+                int(rect.left() + radius * 0.85),
+                int(rect.top() + 1),
+                int(rect.right() - radius * 0.85),
+                int(rect.top() + 1),
+            )
         else:
             p.drawLine(int(rect.left()), int(rect.bottom()), int(rect.right()), int(rect.bottom()))
+            p.setPen(QPen(spec_top, 1.0))
+            p.drawLine(int(rect.left()), int(rect.top()), int(rect.right()), int(rect.top()))
 
     def paintEvent(self, event) -> None:  # type: ignore[override]
         p = QPainter(self)
@@ -662,7 +814,7 @@ class WinBarWindow(QWidget):
             rect = QRectF(self.rect()).adjusted(0, 0, 0, -0.5)
             self._paint_glass_rect(p, rect, 0.0)
 
-        # macOS Privacy Dots placed cleanly in the gap directly to the right of Control Center (never overlapping!)
+        # macOS Privacy Dots with subtle halo glow in the gap directly right of Control Center
         if self._mic_active or self._cam_active:
             cc = self._items.get("control_center")
             if cc is not None and not sip.isdeleted(cc) and cc.isVisible():
@@ -671,10 +823,18 @@ class WinBarWindow(QWidget):
                 dot_x = top_right.x() - 1.0
                 p.setPen(Qt.PenStyle.NoPen)
                 if self._mic_active:
+                    halo = QColor("#FF9500")
+                    halo.setAlpha(72)
+                    p.setBrush(halo)
+                    p.drawEllipse(QRectF(dot_x - 2.0, dot_y - 2.0, 9.0, 9.0))
                     p.setBrush(QColor("#FF9500"))
                     p.drawEllipse(QRectF(dot_x, dot_y, 5.0, 5.0))
                     dot_y += 7.0
                 if self._cam_active:
+                    halo = QColor("#30D158")
+                    halo.setAlpha(72)
+                    p.setBrush(halo)
+                    p.drawEllipse(QRectF(dot_x - 2.0, dot_y - 2.0, 9.0, 9.0))
                     p.setBrush(QColor("#30D158"))
                     p.drawEllipse(QRectF(dot_x, dot_y, 5.0, 5.0))
 
@@ -685,7 +845,8 @@ class WinBarWindow(QWidget):
             item = box.takeAt(0)
             w = item.widget()
             if w is not None and not sip.isdeleted(w):
-                w.setParent(None)
+                # Hide before deleteLater instead of setParent(None), which flashes a top-level window on Windows.
+                w.hide()
                 w.deleteLater()
 
     def _rebuild_widgets(self) -> None:
@@ -910,15 +1071,25 @@ class WinBarWindow(QWidget):
 
             elif wid == "media":
                 ms = self._media_state
+                use_viz = bool(self.config.get("show_visualizer", True))
                 if ms.has_session and ms.title:
                     icon_name = "media_pause" if ms.is_playing else "media_play"
                     raw_label = f"{ms.title} — {ms.artist}" if ms.artist else ms.title
                     from PyQt6.QtGui import QFontMetrics
                     label_txt = QFontMetrics(self._bar_font).elidedText(raw_label, Qt.TextElideMode.ElideRight, 165)
-                    key = ("media", icon_name, label_txt, ms.is_playing, fg, dpr)
+                    key = ("media", icon_name, label_txt, ms.is_playing, use_viz, self._media_tint_hex, fg, dpr)
                     if self._render_cache.get(wid) != key:
                         self._render_cache[wid] = key
-                        item.set_pixmap(render_bar_icon_pixmap(icon_name, fg, dpr))
+                        if use_viz and item.eq_bars is not None:
+                            item.hide_icon()
+                            item.eq_bars.set_color(self._media_tint_hex if bool(self.config.get("reactive_media_tint", True)) else None)
+                            item.eq_bars.set_playing(ms.is_playing)
+                            item.eq_bars.show()
+                        else:
+                            if item.eq_bars is not None:
+                                item.eq_bars.set_playing(False)
+                                item.eq_bars.hide()
+                            item.set_pixmap(render_bar_icon_pixmap(icon_name, fg, dpr))
                         item.set_text(label_txt)
                     item.set_feature_on(ms.is_playing)
                     item.setToolTip(f"{ms.app_name}: {raw_label}")
@@ -926,6 +1097,9 @@ class WinBarWindow(QWidget):
                     key = ("media_idle", fg, dpr)
                     if self._render_cache.get(wid) != key:
                         self._render_cache[wid] = key
+                        if item.eq_bars is not None:
+                            item.eq_bars.set_playing(False)
+                            item.eq_bars.hide()
                         item.set_pixmap(render_bar_icon_pixmap("media_play", fg, dpr))
                         item.set_text("")
                     item.set_feature_on(False)
@@ -1124,8 +1298,19 @@ class WinBarWindow(QWidget):
         if self._fs_anim is not None:
             self._fs_anim.stop()
             self._fs_anim.deleteLater()
+        dur = scaled_ms(190)
+        if dur <= 0:
+            if show:
+                self.setWindowOpacity(1.0)
+                self.show()
+                self._reposition_and_blur()
+            else:
+                self._left_backdrop.hide()
+                self._right_backdrop.hide()
+                self.hide()
+            return
         self._fs_anim = QPropertyAnimation(self, b"windowOpacity", self)
-        self._fs_anim.setDuration(180)
+        self._fs_anim.setDuration(dur)
         self._fs_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         if show:
             self.setWindowOpacity(0.0)
@@ -1134,6 +1319,8 @@ class WinBarWindow(QWidget):
             self._fs_anim.setStartValue(0.0)
             self._fs_anim.setEndValue(1.0)
         else:
+            self._left_backdrop.hide()
+            self._right_backdrop.hide()
             self._fs_anim.setStartValue(self.windowOpacity())
             self._fs_anim.setEndValue(0.0)
             self._fs_anim.finished.connect(self.hide)
@@ -1182,14 +1369,18 @@ class WinBarWindow(QWidget):
             self._local_player.pause()
         if not self._local_player.is_active:
             self._media_state = state
+            self._update_media_tint(state)
             self._refresh_all_visuals()
+            self._sync_island_backdrops()
 
     def _on_local_media_state_changed(self, state: MediaState) -> None:
         if self._local_player.is_active:
             self._media_state = state
         else:
             self._media_state = self._media_service.state
+        self._update_media_tint(self._media_state)
         self._refresh_all_visuals()
+        self._sync_island_backdrops()
 
     def _on_theme_changed(self, tokens: MacThemeTokens) -> None:
         self.tokens = tokens
@@ -1202,6 +1393,10 @@ class WinBarWindow(QWidget):
 
     def _on_keys_changed(self, _data: dict, dirty: set) -> None:
         """Smart diffed config update — zero widget rebuilds while dragging sliders!"""
+        if "motion_mode" in dirty:
+            set_motion_mode(str(self.config.get("motion_mode", "expressive")))
+        if "preset" in dirty:
+            self.theme_watcher.set_preset(str(self.config.get("preset", "adaptive_glass")))
         if "accent_color" in dirty:
             self.theme_watcher.set_accent_pref(str(self.config.get("accent_color", "system")))
         if "theme_mode" in dirty:
@@ -1215,9 +1410,9 @@ class WinBarWindow(QWidget):
 
         if dirty & {"bar_height", "item_spacing", "font_size"}:
             self._apply_live_sizing()
-        if dirty & {"bar_style", "corner_style", "bar_opacity", "reserve_screen_space"}:
+        if dirty & {"bar_style", "corner_style", "corner_radius", "blur_strength", "bar_opacity", "reserve_screen_space", "preset", "reactive_media_tint"}:
             self._reposition_and_blur()
-        if dirty & {"show_battery_percent", "clock_24h", "clock_show_weekday", "clock_show_date", "clock_show_seconds"}:
+        if dirty & {"show_battery_percent", "clock_24h", "clock_show_weekday", "clock_show_date", "clock_show_seconds", "show_visualizer", "reactive_media_tint"}:
             self._refresh_all_visuals()
         if "weather_unit" in dirty:
             self._weather_temp, self._weather_detail = load_cached_weather(str(self.config.get("weather_unit", "C")))
@@ -1277,6 +1472,8 @@ class WinBarWindow(QWidget):
             return
 
         popup: QWidget | None = None
+        tok = self._effective_tokens()
+        p_blur = bool(self.config.get("popup_blur", True))
         if wid == "control_center":
             self._poll_brightness_once()
 
@@ -1287,7 +1484,7 @@ class WinBarWindow(QWidget):
                 self._refresh_all_visuals()
 
             popup = ControlCenterPopup(
-                self.tokens,
+                tok,
                 self.volume_ctrl,
                 self._network,
                 self._brightness,
@@ -1298,49 +1495,54 @@ class WinBarWindow(QWidget):
                 on_brightness_changed=lambda v: setattr(self, "_brightness", v),
                 on_volume_changed=lambda _v: self._poll_fast(),
                 on_open_settings=self.open_settings,
+                media_service=self._media_service,
+                local_player=self._local_player,
+                enable_blur=p_blur,
             )
         elif wid == "wifi":
-            popup = WifiPopup(self.tokens, self._network)
+            popup = WifiPopup(tok, self._network, enable_blur=p_blur)
         elif wid == "battery":
             popup = BatteryPopup(
-                self.tokens,
+                tok,
                 self._battery,
                 bool(self.config.get("show_battery_percent", True)),
                 on_toggle_percent=lambda: self.config.update(
                     show_battery_percent=not bool(self.config.get("show_battery_percent", True))
                 ),
+                enable_blur=p_blur,
             )
         elif wid == "volume":
-            popup = VolumePopup(self.tokens, self.volume_ctrl, on_volume_changed=lambda _v: self._poll_fast())
+            popup = VolumePopup(tok, self.volume_ctrl, on_volume_changed=lambda _v: self._poll_fast(), enable_blur=p_blur)
         elif wid == "clock":
-            popup = CalendarPopup(self.tokens)
+            popup = CalendarPopup(tok, enable_blur=p_blur)
         elif wid == "media":
-            popup = MediaPopup(self.tokens, media_service=self._media_service, local_player=self._local_player)
+            popup = MediaPopup(tok, media_service=self._media_service, local_player=self._local_player, enable_blur=p_blur)
         elif wid == "user":
-            popup = UserPopup(self.tokens, on_open_settings=self.open_settings)
+            popup = UserPopup(tok, on_open_settings=self.open_settings, enable_blur=p_blur)
         elif wid == "search":
             popup = SearchPopup(
-                self.tokens,
+                tok,
                 on_open_settings=self.open_settings,
                 on_reload=lambda: (self._poll_fast(), self._poll_slow_async()),
+                enable_blur=p_blur,
             )
         elif wid == "overflow":
             overflow_ids = list(self.config.get("layout", {}).get("overflow", []))
-            popup = OverflowPopup(self.tokens, overflow_ids, WIDGET_CATALOG, on_trigger=self._open_popup_for)
+            popup = OverflowPopup(tok, overflow_ids, WIDGET_CATALOG, on_trigger=self._open_popup_for, enable_blur=p_blur)
         else:
             from winbar.popups import extras
 
             if wid == "active_app":
-                popup = extras.ActiveAppPopup(self.tokens, self._active_app, self._active_hwnd, self.open_settings)
+                popup = extras.ActiveAppPopup(tok, self._active_app, self._active_hwnd, self.open_settings, enable_blur=p_blur)
             elif wid == "sys_stats":
-                popup = extras.SystemStatsPopup(self.tokens)
+                popup = extras.SystemStatsPopup(tok, enable_blur=p_blur)
             elif wid == "net_traffic":
-                popup = extras.NetTrafficPopup(self.tokens)
+                popup = extras.NetTrafficPopup(tok, enable_blur=p_blur)
             elif wid == "capslock":
-                popup = extras.CapsLockPopup(self.tokens)
+                popup = extras.CapsLockPopup(tok, enable_blur=p_blur)
             elif wid == "display":
                 self._poll_brightness_once()
-                popup = extras.DisplayPopup(self.tokens, self._brightness, lambda v: setattr(self, "_brightness", v))
+                popup = extras.DisplayPopup(tok, self._brightness, lambda v: setattr(self, "_brightness", v), enable_blur=p_blur)
             elif wid == "keep_awake":
                 rem_txt = f"{self._keep_awake_sec // 60}m" if self._keep_awake_sec > 0 else ""
 
@@ -1359,11 +1561,11 @@ class WinBarWindow(QWidget):
                         set_keep_awake(True)
                     self._refresh_all_visuals()
 
-                popup = extras.KeepAwakePopup(self.tokens, self._keep_awake, rem_txt, _set_awake)
+                popup = extras.KeepAwakePopup(tok, self._keep_awake, rem_txt, _set_awake, enable_blur=p_blur)
             elif wid == "screenshot":
-                popup = extras.ScreenshotPopup(self.tokens)
+                popup = extras.ScreenshotPopup(tok, enable_blur=p_blur)
             elif wid == "clipboard":
-                popup = extras.ClipboardPopup(self.tokens, self._clipboard_history, lambda: self._clipboard_history.clear())
+                popup = extras.ClipboardPopup(tok, self._clipboard_history, lambda: self._clipboard_history.clear(), enable_blur=p_blur)
             elif wid == "timer":
                 def _start_timer(secs: int) -> None:
                     self._timer_sec = secs
@@ -1379,15 +1581,15 @@ class WinBarWindow(QWidget):
                     self._timer_running = False
                     self._refresh_all_visuals()
 
-                popup = extras.TimerPopup(self.tokens, self._timer_sec, self._timer_running, _start_timer, _toggle_pause, _reset_timer)
+                popup = extras.TimerPopup(tok, self._timer_sec, self._timer_running, _start_timer, _toggle_pause, _reset_timer, enable_blur=p_blur)
             elif wid == "notes":
-                popup = extras.NotesPopup(self.tokens)
+                popup = extras.NotesPopup(tok, enable_blur=p_blur)
             elif wid == "recycle_bin":
-                popup = extras.RecycleBinPopup(self.tokens, lambda: None)
+                popup = extras.RecycleBinPopup(tok, lambda: None, enable_blur=p_blur)
             elif wid == "power_plan":
-                popup = extras.PowerPlanPopup(self.tokens)
+                popup = extras.PowerPlanPopup(tok, enable_blur=p_blur)
             elif wid == "weather":
-                popup = extras.WeatherPopup(self.tokens, self._weather_temp, self._weather_detail, self._poll_weather_async)
+                popup = extras.WeatherPopup(tok, self._weather_temp, self._weather_detail, self._poll_weather_async, enable_blur=p_blur)
 
         if popup is not None:
             self._active_popup = popup
@@ -1438,6 +1640,10 @@ class WinBarWindow(QWidget):
 
     def cleanup(self) -> None:
         self._close_active_popup()
+        if hasattr(self, "_left_backdrop"):
+            self._left_backdrop.hide()
+        if hasattr(self, "_right_backdrop"):
+            self._right_backdrop.hide()
         if hasattr(self, "_local_player"):
             self._local_player.stop()
         if hasattr(self, "_media_service"):

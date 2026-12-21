@@ -50,14 +50,22 @@ WIDGET_CATALOG: dict[str, dict[str, str]] = {
 LAYOUT_ZONES = ("left", "right", "overflow", "disabled")
 
 DEFAULT_CONFIG: dict[str, Any] = {
+    "preset": "adaptive_glass",  # see THEME_PRESETS in winbar.theme
     "bar_style": "floating",  # "docked" | "floating" | "islands"
     "theme_mode": "auto",  # "auto" | "dark" | "light"
     "corner_style": "rounded",  # "sharp" | "soft" | "rounded"
+    "corner_radius": 10,  # 0..16 continuous radius
+    "blur_strength": 78,  # 0..100 Acrylic blur strength
     "bar_height": 29,
     "item_spacing": 2,
     "bar_opacity": 0.48,
     "accent_color": "system",  # "system" or "#RRGGBB"
     "adaptive_contrast": False,
+    "reactive_media_tint": False,
+    "show_visualizer": True,
+    "popup_blur": False,
+    "motion_mode": "expressive",  # "expressive" | "crisp" | "reduced"
+    "preview_wallpaper": "aurora",  # "aurora" | "midnight" | "sunset" | "ocean" | "daylight"
     "font_family": "SF Pro Text",
     "font_size": 12.5,
     "show_battery_percent": True,
@@ -165,10 +173,22 @@ class ConfigManager(QObject):
             merged["theme_mode"] = "auto"
         if merged["corner_style"] not in ("sharp", "soft", "rounded"):
             merged["corner_style"] = "rounded"
+        if merged["motion_mode"] not in ("expressive", "crisp", "reduced"):
+            merged["motion_mode"] = "expressive"
+        if merged["preview_wallpaper"] not in ("aurora", "midnight", "sunset", "ocean", "daylight"):
+            merged["preview_wallpaper"] = "aurora"
         if merged["weather_unit"] not in ("C", "F"):
             merged["weather_unit"] = "C"
 
         merged["layout"] = layout
+        try:
+            merged["corner_radius"] = max(0, min(16, int(merged["corner_radius"])))
+        except Exception:
+            merged["corner_radius"] = 10
+        try:
+            merged["blur_strength"] = max(0, min(100, int(merged["blur_strength"])))
+        except Exception:
+            merged["blur_strength"] = 78
         try:
             merged["bar_height"] = max(24, min(40, int(merged["bar_height"])))
         except Exception:

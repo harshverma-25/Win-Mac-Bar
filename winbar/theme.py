@@ -1,4 +1,4 @@
-"""Single authentic macOS Menu Bar theme with Windows Accent Color & vibrancy helpers."""
+"""Dynamic Liquid Glass theme engine with curated presets, accent gradients & media tinting."""
 
 from __future__ import annotations
 
@@ -6,18 +6,19 @@ import random
 import winreg
 from dataclasses import dataclass, replace
 
-from PyQt6.QtCore import QObject, QTimer, Qt, pyqtSignal
+from PyQt6.QtCore import QByteArray, QObject, QTimer, Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QFont, QFontDatabase, QImage, QPixmap
 
 PERSONALIZE_KEY = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
 DWM_KEY = r"Software\Microsoft\Windows\DWM"
 
-# Consistent corner-radius scale used across the whole app
+# Unified corner-radius scale used across the whole app
 RADIUS_BAR = 10
-RADIUS_POPUP = 14
-RADIUS_TILE = 10
-RADIUS_BUTTON = 8
-RADIUS_PILL = 6
+RADIUS_POPUP = 16
+RADIUS_CARD = 12
+RADIUS_TILE = 11
+RADIUS_BUTTON = 9
+RADIUS_PILL = 7
 
 
 @dataclass(frozen=True)
@@ -42,53 +43,200 @@ class MacThemeTokens:
     divider: str
     slider_track: str
     slider_fill: str
+    # Dynamic Liquid Glass extensions (all defaulted for full backwards compatibility)
+    preset_id: str = "adaptive_glass"
+    preset_name: str = "Adaptive Glass"
+    accent_secondary: str = "#5AC8FA"
+    popup_bg_rgb: tuple[int, int, int] = (28, 28, 36)
+    popup_alpha: float = 0.86
+    card_bg_rgb: tuple[int, int, int] = (255, 255, 255)
+    card_alpha: float = 0.08
+    specular_top: str = "rgba(255, 255, 255, 0.22)"
+    ambient_glow: str = "#0A84FF"
+    window_bg: str = "#14141A"
+    sidebar_bg: str = "#191920"
+    card_bg_hex: str = "#22222B"
+    shadow_alpha: int = 24
 
 
 DARK_TOKENS = MacThemeTokens(
     is_dark=True,
-    bar_bg_rgb=(28, 28, 34),
-    bar_border="rgba(255, 255, 255, 0.11)",
-    fg="#F5F5F7",
-    fg_muted="rgba(245, 245, 247, 0.62)",
-    pill_hover="rgba(255, 255, 255, 0.13)",
-    pill_active="rgba(255, 255, 255, 0.22)",
-    popup_bg="rgba(34, 34, 40, 0.90)",
-    popup_border="rgba(255, 255, 255, 0.16)",
-    tile_bg="rgba(255, 255, 255, 0.09)",
-    tile_bg_hover="rgba(255, 255, 255, 0.14)",
+    bar_bg_rgb=(28, 28, 30),
+    bar_border="rgba(255, 255, 255, 0.10)",
+    fg="#FFFFFF",
+    fg_muted="rgba(235, 235, 245, 0.56)",
+    pill_hover="rgba(255, 255, 255, 0.12)",
+    pill_active="rgba(255, 255, 255, 0.20)",
+    popup_bg="rgba(40, 40, 42, 0.94)",
+    popup_border="rgba(255, 255, 255, 0.12)",
+    tile_bg="rgba(255, 255, 255, 0.08)",
+    tile_bg_hover="rgba(255, 255, 255, 0.13)",
     tile_active_bg="#0A84FF",
     tile_active_fg="#FFFFFF",
     accent_blue="#0A84FF",
     accent_green="#30D158",
-    accent_purple="#BF5AF2",
+    accent_purple="#5E5CE6",
     accent_red="#FF453A",
-    divider="rgba(255, 255, 255, 0.12)",
+    divider="rgba(255, 255, 255, 0.09)",
     slider_track="rgba(255, 255, 255, 0.16)",
     slider_fill="#FFFFFF",
+    preset_id="adaptive_glass",
+    preset_name="macOS Dark",
+    accent_secondary="#0A84FF",
+    popup_bg_rgb=(40, 40, 42),
+    popup_alpha=0.94,
+    card_bg_rgb=(255, 255, 255),
+    card_alpha=0.06,
+    specular_top="rgba(255, 255, 255, 0.12)",
+    ambient_glow="",
+    window_bg="#1E1E1E",
+    sidebar_bg="#262626",
+    card_bg_hex="#262626",
+    shadow_alpha=24,
 )
 
 LIGHT_TOKENS = MacThemeTokens(
     is_dark=False,
-    bar_bg_rgb=(242, 242, 247),
-    bar_border="rgba(0, 0, 0, 0.10)",
+    bar_bg_rgb=(245, 245, 247),
+    bar_border="rgba(0, 0, 0, 0.09)",
     fg="#1D1D1F",
-    fg_muted="rgba(29, 29, 31, 0.58)",
-    pill_hover="rgba(0, 0, 0, 0.08)",
-    pill_active="rgba(0, 0, 0, 0.14)",
-    popup_bg="rgba(248, 248, 252, 0.92)",
-    popup_border="rgba(0, 0, 0, 0.12)",
-    tile_bg="rgba(0, 0, 0, 0.055)",
-    tile_bg_hover="rgba(0, 0, 0, 0.09)",
+    fg_muted="rgba(29, 29, 31, 0.56)",
+    pill_hover="rgba(0, 0, 0, 0.07)",
+    pill_active="rgba(0, 0, 0, 0.12)",
+    popup_bg="rgba(246, 246, 248, 0.94)",
+    popup_border="rgba(0, 0, 0, 0.11)",
+    tile_bg="rgba(0, 0, 0, 0.05)",
+    tile_bg_hover="rgba(0, 0, 0, 0.085)",
     tile_active_bg="#007AFF",
     tile_active_fg="#FFFFFF",
     accent_blue="#007AFF",
-    accent_green="#28CD41",
-    accent_purple="#AF52DE",
+    accent_green="#34C759",
+    accent_purple="#5856D6",
     accent_red="#FF3B30",
-    divider="rgba(0, 0, 0, 0.10)",
+    divider="rgba(0, 0, 0, 0.09)",
     slider_track="rgba(0, 0, 0, 0.12)",
     slider_fill="#FFFFFF",
+    preset_id="adaptive_glass",
+    preset_name="macOS Light",
+    accent_secondary="#007AFF",
+    popup_bg_rgb=(246, 246, 248),
+    popup_alpha=0.95,
+    card_bg_rgb=(255, 255, 255),
+    card_alpha=0.80,
+    specular_top="rgba(255, 255, 255, 0.85)",
+    ambient_glow="",
+    window_bg="#ECECEC",
+    sidebar_bg="#E5E5E7",
+    card_bg_hex="#FFFFFF",
+    shadow_alpha=14,
 )
+
+
+# Curated Dynamic Liquid Glass Presets Gallery
+THEME_PRESETS: dict[str, dict[str, object]] = {
+    "adaptive_glass": {
+        "name": "Adaptive Glass",
+        "desc": "Syncs with Windows theme & accent",
+        "is_dark": None,  # follows system / theme_mode
+        "bar_bg_rgb": None,
+        "accent": None,
+        "accent_secondary": None,
+        "ambient_glow": None,
+        "preview": ("#1C1C24", "#0A84FF", "#5AC8FA"),
+    },
+    "liquid_obsidian": {
+        "name": "Liquid Obsidian",
+        "desc": "Deep charcoal glass & ice rim",
+        "is_dark": True,
+        "bar_bg_rgb": (14, 16, 22),
+        "popup_bg_rgb": (16, 18, 25),
+        "popup_alpha": 0.90,
+        "accent": "#64D2FF",
+        "accent_secondary": "#0A84FF",
+        "ambient_glow": "#38BDF8",
+        "window_bg": "#0C0E13",
+        "sidebar_bg": "#11141B",
+        "card_bg_hex": "#181C26",
+        "preview": ("#0E1016", "#64D2FF", "#0A84FF"),
+    },
+    "aurora_frost": {
+        "name": "Aurora Frost",
+        "desc": "Translucent slate, cyan to violet",
+        "is_dark": True,
+        "bar_bg_rgb": (18, 24, 38),
+        "popup_bg_rgb": (20, 26, 42),
+        "popup_alpha": 0.86,
+        "accent": "#22D3EE",
+        "accent_secondary": "#A855F7",
+        "ambient_glow": "#7C3AED",
+        "window_bg": "#0F1523",
+        "sidebar_bg": "#141B2D",
+        "card_bg_hex": "#1C253B",
+        "preview": ("#121826", "#22D3EE", "#A855F7"),
+    },
+    "midnight_indigo": {
+        "name": "Midnight Indigo",
+        "desc": "Velvet indigo & electric blue",
+        "is_dark": True,
+        "bar_bg_rgb": (20, 18, 42),
+        "popup_bg_rgb": (24, 21, 48),
+        "popup_alpha": 0.88,
+        "accent": "#6366F1",
+        "accent_secondary": "#38BDF8",
+        "ambient_glow": "#6366F1",
+        "window_bg": "#100E21",
+        "sidebar_bg": "#16132C",
+        "card_bg_hex": "#1E1A3B",
+        "preview": ("#14122A", "#6366F1", "#38BDF8"),
+    },
+    "warm_graphite": {
+        "name": "Warm Graphite",
+        "desc": "Studio dark with amber warmth",
+        "is_dark": True,
+        "bar_bg_rgb": (28, 24, 22),
+        "popup_bg_rgb": (32, 27, 24),
+        "popup_alpha": 0.88,
+        "accent": "#FF9F0A",
+        "accent_secondary": "#FF6B35",
+        "ambient_glow": "#FF9F0A",
+        "window_bg": "#151211",
+        "sidebar_bg": "#1C1816",
+        "card_bg_hex": "#26201D",
+        "preview": ("#1C1816", "#FF9F0A", "#FF6B35"),
+    },
+    "daylight_pearl": {
+        "name": "Daylight Pearl",
+        "desc": "Crisp alabaster frosted glass",
+        "is_dark": False,
+        "bar_bg_rgb": (246, 247, 252),
+        "popup_bg_rgb": (248, 249, 254),
+        "popup_alpha": 0.90,
+        "accent": "#007AFF",
+        "accent_secondary": "#5E5CE6",
+        "ambient_glow": "#60A5FA",
+        "window_bg": "#EEF1F7",
+        "sidebar_bg": "#E4E8F2",
+        "card_bg_hex": "#FFFFFF",
+        "preview": ("#EFF2F8", "#007AFF", "#5E5CE6"),
+    },
+    "sakura_glass": {
+        "name": "Sakura Glass",
+        "desc": "Soft blush rose translucent tint",
+        "is_dark": True,
+        "bar_bg_rgb": (36, 22, 32),
+        "popup_bg_rgb": (40, 24, 36),
+        "popup_alpha": 0.87,
+        "accent": "#FF5C8D",
+        "accent_secondary": "#C084FC",
+        "ambient_glow": "#EC4899",
+        "window_bg": "#1A1017",
+        "sidebar_bg": "#23151F",
+        "card_bg_hex": "#2E1C29",
+        "preview": ("#241620", "#FF5C8D", "#C084FC"),
+    },
+}
+
+PRESET_ORDER = tuple(THEME_PRESETS.keys())
 
 
 def read_windows_is_dark() -> bool:
@@ -120,16 +268,152 @@ def read_windows_accent_color() -> str | None:
         return None
 
 
+def derive_secondary_accent(primary_hex: str) -> str:
+    """Generate a harmonious analogous secondary gradient stop from any hex accent."""
+    c = QColor(primary_hex)
+    if not c.isValid():
+        return "#5AC8FA"
+    h, s, l, _ = c.getHslF()
+    if h < 0:
+        h = 0.58
+    h2 = (h + 0.085) % 1.0
+    s2 = max(0.35, min(0.95, s * 1.02))
+    l2 = max(0.42, min(0.72, l + 0.08))
+    return QColor.fromHslF(h2, s2, l2).name()
+
+
+def qcolor(spec: str) -> QColor:
+    """Parse '#RRGGBB' OR CSS 'rgba(r, g, b, a)' cleanly into a QColor (never defaults to black)."""
+    s = (spec or "").strip()
+    if s.startswith("rgba(") and s.endswith(")"):
+        parts = [p.strip() for p in s[5:-1].split(",")]
+        if len(parts) == 4:
+            try:
+                r, g, b = int(float(parts[0])), int(float(parts[1])), int(float(parts[2]))
+                a = float(parts[3])
+                if a <= 1.0:
+                    a *= 255.0
+                return QColor(max(0, min(255, r)), max(0, min(255, g)), max(0, min(255, b)), max(0, min(255, int(round(a)))))
+            except Exception:
+                pass
+    c = QColor(s)
+    return c if c.isValid() else QColor("#F5F5F7")
+
+
+def blend_colors(c1: QColor, c2: QColor, t: float) -> QColor:
+    """Linearly interpolate between two QColors."""
+    t = max(0.0, min(1.0, t))
+    return QColor(
+        int(round(c1.red() + (c2.red() - c1.red()) * t)),
+        int(round(c1.green() + (c2.green() - c1.green()) * t)),
+        int(round(c1.blue() + (c2.blue() - c1.blue()) * t)),
+        int(round(c1.alpha() + (c2.alpha() - c1.alpha()) * t)),
+    )
+
+
+def extract_dominant_color(raw_bytes: bytes | None) -> str | None:
+    """Fast native QImage color sampling (24x24, zero Pillow) for album-art reactive tint."""
+    if not raw_bytes:
+        return None
+    try:
+        img = QImage.fromData(QByteArray(raw_bytes))
+        if img.isNull():
+            return None
+        small = img.scaled(24, 24, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.FastTransformation)
+        best_r = best_g = best_b = 0.0
+        best_w = 0.0
+        for y in range(small.height()):
+            for x in range(small.width()):
+                c = small.pixelColor(x, y)
+                if c.alpha() < 128:
+                    continue
+                _, s, l, _ = c.getHslF()
+                if l < 0.14 or l > 0.88:
+                    continue
+                # Favor vibrant, readable mid-tone album colors
+                w = (s ** 1.6) * (1.0 - abs(l - 0.52))
+                if w > 0.02:
+                    best_r += c.red() * w
+                    best_g += c.green() * w
+                    best_b += c.blue() * w
+                    best_w += w
+        if best_w <= 0.05:
+            return None
+        out = QColor(int(best_r / best_w), int(best_g / best_w), int(best_b / best_w))
+        h, s, l, _ = out.getHslF()
+        # Keep legible & tasteful
+        return QColor.fromHslF(max(0.0, h), max(0.45, min(0.88, s)), max(0.46, min(0.64, l))).name()
+    except Exception:
+        return None
+
+
 def tokens_with_accent(tokens: MacThemeTokens, accent_pref: str = "system") -> MacThemeTokens:
     """Apply either the Windows DWM accent color or a manual hex override."""
     chosen: str | None = None
     if accent_pref and accent_pref != "system" and accent_pref.startswith("#") and len(accent_pref) == 7:
         chosen = accent_pref
-    else:
+    elif tokens.preset_id == "adaptive_glass":
         chosen = read_windows_accent_color()
     if not chosen:
         return tokens
-    return replace(tokens, accent_blue=chosen, tile_active_bg=chosen)
+    sec = chosen if tokens.preset_id == "adaptive_glass" else derive_secondary_accent(chosen)
+    glow = "" if tokens.preset_id == "adaptive_glass" else chosen
+    return replace(tokens, accent_blue=chosen, tile_active_bg=chosen, accent_secondary=sec, ambient_glow=glow)
+
+
+def tokens_with_media_tint(tokens: MacThemeTokens, media_hex: str | None) -> MacThemeTokens:
+    """Subtly shift ambient glow & accent gradient stop toward the playing track's cover art."""
+    if not media_hex:
+        return tokens
+    mc = QColor(media_hex)
+    if not mc.isValid():
+        return tokens
+    sec = derive_secondary_accent(media_hex)
+    return replace(tokens, ambient_glow=mc.name(), accent_secondary=sec)
+
+
+def build_tokens(preset_id: str = "adaptive_glass", theme_mode: str = "auto", accent_pref: str = "system") -> MacThemeTokens:
+    """Resolve full DesignTokens from preset + theme_mode + accent override."""
+    if preset_id not in THEME_PRESETS:
+        preset_id = "adaptive_glass"
+    spec = THEME_PRESETS[preset_id]
+    sys_dark = read_windows_is_dark()
+
+    preset_is_dark = spec["is_dark"]
+    if preset_id == "adaptive_glass" or preset_is_dark is None:
+        is_dark = True if theme_mode == "dark" else (False if theme_mode == "light" else sys_dark)
+    else:
+        if theme_mode == "dark":
+            is_dark = True
+        elif theme_mode == "light":
+            is_dark = False
+        else:
+            is_dark = bool(preset_is_dark)
+
+    base = DARK_TOKENS if is_dark else LIGHT_TOKENS
+    tokens = replace(base, preset_id=preset_id, preset_name=str(spec["name"]))
+
+    if preset_id != "adaptive_glass":
+        if is_dark == bool(preset_is_dark):
+            if spec.get("bar_bg_rgb"):
+                tokens = replace(tokens, bar_bg_rgb=spec["bar_bg_rgb"])  # type: ignore[arg-type]
+            if spec.get("popup_bg_rgb"):
+                tokens = replace(tokens, popup_bg_rgb=spec["popup_bg_rgb"])  # type: ignore[arg-type]
+            if spec.get("popup_alpha"):
+                tokens = replace(tokens, popup_alpha=float(spec["popup_alpha"]))  # type: ignore[arg-type]
+            if spec.get("window_bg"):
+                tokens = replace(tokens, window_bg=str(spec["window_bg"]))
+            if spec.get("sidebar_bg"):
+                tokens = replace(tokens, sidebar_bg=str(spec["sidebar_bg"]))
+            if spec.get("card_bg_hex"):
+                tokens = replace(tokens, card_bg_hex=str(spec["card_bg_hex"]))
+        if spec.get("accent"):
+            acc = str(spec["accent"])
+            sec = str(spec.get("accent_secondary") or derive_secondary_accent(acc))
+            glow = str(spec.get("ambient_glow") or acc)
+            tokens = replace(tokens, accent_blue=acc, tile_active_bg=acc, accent_secondary=sec, ambient_glow=glow)
+
+    return tokens_with_accent(tokens, accent_pref)
 
 
 _NOISE_TILE: QPixmap | None = None
@@ -146,7 +430,7 @@ def get_vibrancy_noise_tile() -> QPixmap:
     for y in range(size):
         for x in range(size):
             v = rng.randint(110, 255)
-            a = rng.randint(3, 9)  # ultra-subtle frosted grain (~2%)
+            a = rng.randint(3, 8)
             img.setPixelColor(x, y, QColor(v, v, v, a))
     _NOISE_TILE = QPixmap.fromImage(img)
     return _NOISE_TILE
@@ -193,7 +477,7 @@ def bar_qcolor(tokens: MacThemeTokens, opacity: float) -> QColor:
 
 
 class ThemeWatcher(QObject):
-    """Polls Windows light/dark theme & accent color cleanly with Auto/Dark/Light override."""
+    """Watches Windows light/dark theme, accent color & active Liquid Glass preset."""
 
     theme_changed = pyqtSignal(object)  # emits MacThemeTokens
 
@@ -201,11 +485,13 @@ class ThemeWatcher(QObject):
         self,
         accent_pref: str = "system",
         theme_mode: str = "auto",
+        preset_id: str = "adaptive_glass",
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
         self._sys_is_dark = read_windows_is_dark()
         self._theme_mode = theme_mode if theme_mode in ("auto", "dark", "light") else "auto"
+        self._preset_id = preset_id if preset_id in THEME_PRESETS else "adaptive_glass"
         self._accent_pref = accent_pref
         self._accent = read_windows_accent_color()
         self._timer = QTimer(self)
@@ -215,16 +501,22 @@ class ThemeWatcher(QObject):
 
     @property
     def is_dark(self) -> bool:
-        if self._theme_mode == "dark":
-            return True
-        if self._theme_mode == "light":
-            return False
-        return self._sys_is_dark
+        return self.tokens.is_dark
+
+    @property
+    def preset_id(self) -> str:
+        return self._preset_id
 
     @property
     def tokens(self) -> MacThemeTokens:
-        base = DARK_TOKENS if self.is_dark else LIGHT_TOKENS
-        return tokens_with_accent(base, self._accent_pref)
+        return build_tokens(self._preset_id, self._theme_mode, self._accent_pref)
+
+    def set_preset(self, preset_id: str) -> None:
+        if preset_id not in THEME_PRESETS:
+            preset_id = "adaptive_glass"
+        if preset_id != self._preset_id:
+            self._preset_id = preset_id
+            self.theme_changed.emit(self.tokens)
 
     def set_theme_mode(self, mode: str) -> None:
         if mode not in ("auto", "dark", "light"):

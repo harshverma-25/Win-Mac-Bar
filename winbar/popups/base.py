@@ -1,14 +1,27 @@
-"""Base frosted macOS-style rounded glass popup with layered drop shadow & instant dismiss."""
+"""Base Liquid Glass popup shell with DWM blur option, ambient glow & smooth open/close motion."""
 
 from __future__ import annotations
 
 import ctypes
 
-from PyQt6.QtCore import QEasingCurve, QEvent, QPoint, QPropertyAnimation, QRect, QRectF, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QBrush, QColor, QCursor, QGuiApplication, QPainter, QPainterPath, QPen
-from PyQt6.QtWidgets import QVBoxLayout, QWidget
+from PyQt6.QtCore import QEasingCurve, QEvent, QPoint, QPointF, QPropertyAnimation, QRect, QRectF, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import (
+    QBrush,
+    QColor,
+    QCursor,
+    QFont,
+    QGuiApplication,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QRadialGradient,
+)
+from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
+from winbar.appbar import apply_acrylic_blur, set_window_rounded_region
 from winbar.theme import MacThemeTokens, RADIUS_POPUP, get_vibrancy_noise_tile
+from winbar.ui.motion import scaled_ms
 
 _user32 = ctypes.windll.user32
 _user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
@@ -19,20 +32,31 @@ VK_RBUTTON = 0x02
 
 
 class MacPopup(QWidget):
-    """Frameless rounded glass card with soft layered shadow, vibrancy grain & single-click dismiss."""
+    """Frameless rounded Liquid Glass card with specular rim, ambient glow & single-click dismiss."""
 
     closed = pyqtSignal()
 
-    def __init__(self, theme_tokens: MacThemeTokens, width: int = 310, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        theme_tokens: MacThemeTokens,
+        width: int = 310,
+        parent: QWidget | None = None,
+        enable_blur: bool = False,
+    ) -> None:
         super().__init__(parent)
         self.tokens = theme_tokens
         self._radius = RADIUS_POPUP
-        self._shadow_pad = 10
+        self._enable_blur = enable_blur
+        self._shadow_pad = 0 if enable_blur else 12
+        self._ambient_hex: str | None = None
         self._anim_opacity: QPropertyAnimation | None = None
         self._anim_pos: QPropertyAnimation | None = None
         self._closing = False
+        self._animating_out = False
+        self._allow_immediate_close = False
         self._anchor_rect = QRect()
         self._prev_btn_down = False
+        self._end_pos = QPoint()
 
         self.setWindowFlags(
             Qt.WindowType.Tool
@@ -49,7 +73,6 @@ class MacPopup(QWidget):
         self._root_layout.setContentsMargins(sp + 14, sp + 14, sp + 14, sp + 14)
         self._root_layout.setSpacing(10)
 
-        # Lightweight 30ms watcher active ONLY while the popup is visible.
         self._outside_timer = QTimer(self)
         self._outside_timer.setInterval(30)
         self._outside_timer.timeout.connect(self._check_outside_click)
@@ -58,62 +81,104 @@ class MacPopup(QWidget):
     def body(self) -> QVBoxLayout:
         return self._root_layout
 
+    def set_ambient_color(self, hex_color: str | None) -> None:
+        if hex_color != self._ambient_hex:
+            self._ambient_hex = hex_color
+            self.update()
+
     def apply_theme(self, tokens: MacThemeTokens) -> None:
         self.tokens = tokens
         self.update()
 
+    def add_divider(self) -> QFrame:
+        line = QFrame()
+        line.setFixedHeight(1)
+        line.setStyleSheet(f"background: {self.tokens.divider}; border: none;")
+        self._root_layout.addWidget(line)
+        return line
+
+    def add_header(self, title: str, badge_text: str | None = None) -> QHBoxLayout:
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        lbl = QLabel(title)
+        f = QFont()
+        f.setPixelSize(13)
+        f.setWeight(QFont.Weight.DemiBold)
+        lbl.setFont(f)
+        lbl.setStyleSheet(f"color: {self.tokens.fg}; background: transparent;")
+        row.addWidget(lbl)
+        row.addStretch()
+        if badge_text:
+            badge = QLabel(badge_text)
+            bf = QFont()
+            bf.setPixelSize(10)
+            bf.setWeight(QFont.Weight.DemiBold)
+            badge.setFont(bf)
+            badge.setStyleSheet(
+                f"color: {self.tokens.fg_muted}; background: {self.tokens.tile_bg};"
+                f" border-radius: 6px; padding: 2px 7px;"
+            )
+            row.addWidget(badge)
+        self._root_layout.addLayout(row)
+        return row
+
     def paintEvent(self, event) -> None:  # type: ignore[override]
+        t = self.tokens
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
         sp = self._shadow_pad
-        card = QRectF(self.rect()).adjusted(sp, sp, -sp, -sp)
+        card = QRectF(self.rect()).adjusted(sp + 0.5, sp + 0.5, -sp - 0.5, -sp - 0.5)
 
-        # Soft layered floating drop shadow (no QGraphicsDropShadowEffect glitches)
-        for i in range(sp, 0, -2):
-            alpha = int(14 * (1.0 - i / (sp + 2)) ** 1.6)
-            if self.tokens.is_dark:
-                alpha = int(alpha * 1.45)
-            s_path = QPainterPath()
-            s_path.addRoundedRect(card.adjusted(-i, -i + 2, i, i + 3), self._radius + i * 0.55, self._radius + i * 0.55)
-            p.fillPath(s_path, QColor(0, 0, 0, max(1, alpha)))
+        # Layered floating drop shadow when not relying on DWM native shadow
+        if sp > 0:
+            base_a = t.shadow_alpha if t.is_dark else int(t.shadow_alpha * 0.72)
+            for i in range(sp, 0, -2):
+                alpha = int(base_a * (1.0 - i / (sp + 2.5)) ** 1.75)
+                s_path = QPainterPath()
+                s_path.addRoundedRect(
+                    card.adjusted(-i * 0.85, -i * 0.4 + 2.0, i * 0.85, i * 0.9 + 3.5),
+                    self._radius + i * 0.55,
+                    self._radius + i * 0.55,
+                )
+                p.fillPath(s_path, QColor(0, 0, 0, max(1, alpha)))
 
-        # Rounded frosted glass body
         path = QPainterPath()
         path.addRoundedRect(card, self._radius, self._radius)
 
-        if self.tokens.is_dark:
-            bg = QColor(32, 32, 38, 236)
-            border = QColor(255, 255, 255, 36)
-            inner_glow = QColor(255, 255, 255, 16)
-        else:
-            bg = QColor(248, 248, 252, 244)
-            border = QColor(0, 0, 0, 24)
-            inner_glow = QColor(255, 255, 255, 120)
-
+        # Neutral calm macOS dark/light surface (only draw ambient glow if explicitly requested)
+        r, g, b = t.popup_bg_rgb
+        alpha_top = 0.78 if self._enable_blur else t.popup_alpha
+        bg = QColor(r, g, b)
+        bg.setAlphaF(alpha_top)
         p.fillPath(path, bg)
 
-        # Subtle vibrancy grain overlay clipped to card
-        p.save()
-        p.setClipPath(path)
-        p.fillRect(card, QBrush(get_vibrancy_noise_tile()))
-        p.restore()
+        glow_hex = self._ambient_hex or t.ambient_glow
+        if glow_hex:
+            p.save()
+            p.setClipPath(path)
+            glow_col = QColor(glow_hex)
+            glow_col.setAlpha(42 if t.is_dark else 24)
+            rg = QRadialGradient(QPointF(card.left() + card.width() * 0.22, card.top() + 18), max(160.0, card.width() * 0.72))
+            rg.setColorAt(0.0, glow_col)
+            rg.setColorAt(1.0, QColor(0, 0, 0, 0))
+            p.fillRect(card, rg)
+            p.restore()
 
-        # Crisp outer border + delicate 1px inner hairline highlight
-        p.setPen(QPen(border, 1.0))
+        # Subtle crisp macOS border (no fake bright white neon top line)
+        outer_border = QColor(255, 255, 255, 30) if t.is_dark else QColor(0, 0, 0, 24)
+        p.setPen(QPen(outer_border, 1.0))
         p.drawPath(path)
-        inner_path = QPainterPath()
-        inner_path.addRoundedRect(card.adjusted(1.0, 1.0, -1.0, -1.0), self._radius - 1, self._radius - 1)
-        p.setPen(QPen(inner_glow, 1.0))
-        p.drawPath(inner_path)
-
         p.end()
 
     def _stop_anims(self) -> None:
         for anim in (self._anim_opacity, self._anim_pos):
             if anim is not None:
-                anim.stop()
-                anim.deleteLater()
+                try:
+                    anim.stop()
+                    anim.deleteLater()
+                except RuntimeError:
+                    pass
         self._anim_opacity = None
         self._anim_pos = None
 
@@ -131,7 +196,7 @@ class MacPopup(QWidget):
         self._prev_btn_down = down
 
     def show_below(self, anchor: QWidget, center: bool = False) -> None:
-        """Position cleanly beneath `anchor`, activate, and enable instant outside-click dismiss."""
+        """Position cleanly beneath `anchor`, apply optional DWM blur & animate smoothly in."""
         self.adjustSize()
         anchor_global = anchor.mapToGlobal(QPoint(0, 0))
         self._anchor_rect = QRect(anchor_global, anchor.size())
@@ -146,16 +211,27 @@ class MacPopup(QWidget):
         else:
             target_x = bottom_pos.x() + anchor.width() - self.width() + sp
 
-        target_x = max(geo.left() + 4, min(geo.right() - self.width() - 4, target_x))
-        target_y = bottom_pos.y() + 6 - sp
+        target_x = max(geo.left() + 6, min(geo.right() - self.width() - 6, target_x))
+        target_y = bottom_pos.y() + 8 - sp
         end_pos = QPoint(target_x, target_y)
-        start_pos = QPoint(target_x, target_y - 6)
+        start_pos = QPoint(target_x, target_y - 10)
+        self._end_pos = end_pos
 
         self._stop_anims()
         self._closing = False
-        self.move(start_pos)
-        self.setWindowOpacity(0.0)
+        self._animating_out = False
+        self._allow_immediate_close = False
+
+        dur_o = scaled_ms(150)
+        dur_p = scaled_ms(185)
+        self.move(start_pos if dur_p > 0 else end_pos)
+        self.setWindowOpacity(0.0 if dur_o > 0 else 1.0)
         self.show()
+        if self._enable_blur:
+            hwnd = int(self.winId())
+            dpr = float(screen.devicePixelRatio()) if screen else 1.0
+            set_window_rounded_region(hwnd, self.width(), self.height(), self._radius, dpr)
+            apply_acrylic_blur(hwnd, self.tokens.popup_bg_rgb, 0.56, 75)
         self.raise_()
         self.activateWindow()
 
@@ -164,20 +240,20 @@ class MacPopup(QWidget):
         )
         self._outside_timer.start()
 
-        self._anim_opacity = QPropertyAnimation(self, b"windowOpacity", self)
-        self._anim_opacity.setDuration(130)
-        self._anim_opacity.setStartValue(0.0)
-        self._anim_opacity.setEndValue(1.0)
-        self._anim_opacity.setEasingCurve(QEasingCurve.Type.OutCubic)
-
-        self._anim_pos = QPropertyAnimation(self, b"pos", self)
-        self._anim_pos.setDuration(150)
-        self._anim_pos.setStartValue(start_pos)
-        self._anim_pos.setEndValue(end_pos)
-        self._anim_pos.setEasingCurve(QEasingCurve.Type.OutCubic)
-
-        self._anim_opacity.start()
-        self._anim_pos.start()
+        if dur_o > 0:
+            self._anim_opacity = QPropertyAnimation(self, b"windowOpacity", self)
+            self._anim_opacity.setDuration(dur_o)
+            self._anim_opacity.setStartValue(0.0)
+            self._anim_opacity.setEndValue(1.0)
+            self._anim_opacity.setEasingCurve(QEasingCurve.Type.OutCubic)
+            self._anim_opacity.start()
+        if dur_p > 0:
+            self._anim_pos = QPropertyAnimation(self, b"pos", self)
+            self._anim_pos.setDuration(dur_p)
+            self._anim_pos.setStartValue(start_pos)
+            self._anim_pos.setEndValue(end_pos)
+            self._anim_pos.setEasingCurve(QEasingCurve.Type.OutCubic)
+            self._anim_pos.start()
 
     def keyPressEvent(self, event) -> None:  # type: ignore[override]
         if event.key() == Qt.Key.Key_Escape:
@@ -186,10 +262,15 @@ class MacPopup(QWidget):
             return
         super().keyPressEvent(event)
 
+    def resizeEvent(self, event) -> None:  # type: ignore[override]
+        super().resizeEvent(event)
+        if self._enable_blur and self.isVisible():
+            screen = QGuiApplication.screenAt(self.pos()) or QGuiApplication.primaryScreen()
+            dpr = float(screen.devicePixelRatio()) if screen else 1.0
+            set_window_rounded_region(int(self.winId()), self.width(), self.height(), self._radius, dpr)
+
     def changeEvent(self, event) -> None:  # type: ignore[override]
         if event.type() == QEvent.Type.ActivationChange and not self.isActiveWindow() and self.isVisible() and not self._closing:
-            # If user clicked the same bar icon to toggle it closed, let BarItem.mousePressEvent handle it
-            # so it never closes and immediately reopens.
             if self._anchor_rect.contains(QCursor.pos()):
                 super().changeEvent(event)
                 return
@@ -198,16 +279,52 @@ class MacPopup(QWidget):
 
     def hideEvent(self, event) -> None:  # type: ignore[override]
         self._outside_timer.stop()
-        self._stop_anims()
-        if not self._closing:
-            self._closing = True
-            self.closed.emit()
+        if not self._animating_out:
+            self._stop_anims()
+            if not self._closing:
+                self._closing = True
+                self.closed.emit()
         super().hideEvent(event)
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
         self._outside_timer.stop()
+        if self._allow_immediate_close or scaled_ms(100) <= 0 or not self.isVisible():
+            self._stop_anims()
+            if not self._closing:
+                self._closing = True
+                self.closed.emit()
+            super().closeEvent(event)
+            return
+
+        if self._animating_out:
+            event.ignore()
+            return
+
+        # Smooth fast exit animation (105ms fade + slight slide up)
+        self._closing = True
+        self._animating_out = True
+        self.closed.emit()
         self._stop_anims()
-        if not self._closing:
-            self._closing = True
-            self.closed.emit()
-        super().closeEvent(event)
+        event.ignore()
+
+        dur = scaled_ms(105)
+        self._anim_opacity = QPropertyAnimation(self, b"windowOpacity", self)
+        self._anim_opacity.setDuration(dur)
+        self._anim_opacity.setStartValue(self.windowOpacity())
+        self._anim_opacity.setEndValue(0.0)
+        self._anim_opacity.setEasingCurve(QEasingCurve.Type.InCubic)
+
+        self._anim_pos = QPropertyAnimation(self, b"pos", self)
+        self._anim_pos.setDuration(dur)
+        self._anim_pos.setStartValue(self.pos())
+        self._anim_pos.setEndValue(QPoint(self.pos().x(), self.pos().y() - 6))
+        self._anim_pos.setEasingCurve(QEasingCurve.Type.InCubic)
+
+        def _finish() -> None:
+            self._allow_immediate_close = True
+            self._animating_out = False
+            self.close()
+
+        self._anim_opacity.finished.connect(_finish)
+        self._anim_opacity.start()
+        self._anim_pos.start()

@@ -1,24 +1,25 @@
-"""Interactive frosted popups for extra daily-driver WinBar widgets (lazy-loaded)."""
+"""Liquid Glass interactive popups for extra daily-driver WinBar widgets (lazy-loaded)."""
 
 from __future__ import annotations
 
+import re
 from typing import Callable
 
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QGuiApplication
 from PyQt6.QtWidgets import (
+    QGridLayout,
     QHBoxLayout,
-    QLineEdit,
     QPlainTextEdit,
     QPushButton,
-    QSlider,
+    QVBoxLayout,
     QWidget,
 )
 
 from winbar.config import CONFIG_DIR
 from winbar.icons import render_svg_icon
 from winbar.popups.base import MacPopup
-from winbar.popups.items import SmoothSlider, _action_row_style, _label, _slider_style
+from winbar.popups.items import _action_row_style, _chip_style, _label
 from winbar.services.system_info import (
     empty_recycle_bin,
     format_bytes,
@@ -36,8 +37,39 @@ from winbar.services.system_info import (
     window_is_topmost,
 )
 from winbar.theme import MacThemeTokens
+from winbar.ui.controls import CapsuleSlider, GlassCard, IconBadge, RingGauge, SparklineChart
 
 NOTES_FILE = CONFIG_DIR / "notes.md"
+_NET_HISTORY_DOWN: list[float] = [0.0, 0.0]
+_NET_HISTORY_UP: list[float] = [0.0, 0.0]
+
+
+def _parse_pct(text: str) -> float:
+    m = re.search(r"(\d+(?:\.\d+)?)\s*%", text or "")
+    if m:
+        return float(m.group(1))
+    # Support "59.3 GB free of 263 GB" format for Disk gauge
+    m2 = re.search(r"(\d+(?:\.\d+)?)\s*(?:GB|MB|TB)\s+free\s+of\s+(\d+(?:\.\d+)?)\s*(?:GB|MB|TB)", text or "", re.IGNORECASE)
+    if m2:
+        free_v, total_v = float(m2.group(1)), float(m2.group(2))
+        if total_v > 0:
+            return max(0.0, min(100.0, (1.0 - free_v / total_v) * 100.0))
+    return 0.0
+
+
+def _parse_rate_kb(text: str) -> float:
+    m = re.search(r"(\d+(?:\.\d+)?)\s*(B|K|KB|M|MB|G|GB)", (text or "").upper())
+    if not m:
+        return 0.0
+    val = float(m.group(1))
+    unit = m.group(2)
+    if unit.startswith("G"):
+        return val * 1024 * 1024
+    if unit.startswith("M"):
+        return val * 1024
+    if unit.startswith("K"):
+        return val
+    return val / 1024.0
 
 
 class DisplayPopup(MacPopup):
@@ -46,19 +78,27 @@ class DisplayPopup(MacPopup):
         tokens: MacThemeTokens,
         brightness: int,
         on_brightness_changed: Callable[[int], None],
+        enable_blur: bool = False,
         parent: QWidget | None = None,
     ) -> None:
-        super().__init__(tokens, width=268, parent=parent)
-        hdr = QHBoxLayout()
-        hdr.addWidget(_label("Display", tokens.fg, 13, bold=True))
-        hdr.addStretch()
-        val_lbl = _label(f"{brightness}%", tokens.fg_muted, 12, bold=True)
-        hdr.addWidget(val_lbl)
-        self.body.addLayout(hdr)
+        super().__init__(tokens, width=282, parent=parent, enable_blur=enable_blur)
+        self.add_header("Display", f"{brightness}%")
 
-        sl = SmoothSlider(brightness, 5, 100, tokens)
+        card = GlassCard(tokens, radius=12)
+        cl = QVBoxLayout(card)
+        cl.setContentsMargins(12, 10, 12, 10)
+        cl.setSpacing(6)
+        hdr = QHBoxLayout()
+        hdr.addWidget(_label("Brightness", tokens.fg, 12, bold=True))
+        hdr.addStretch()
+        val_lbl = _label(f"{brightness}%", tokens.fg_muted, 11, bold=True)
+        hdr.addWidget(val_lbl)
+        cl.addLayout(hdr)
+
+        sl = CapsuleSlider(brightness, 5, 100, tokens, icon_name="brightness", height=28)
         sl.valueChanged.connect(lambda v: (val_lbl.setText(f"{v}%"), set_brightness(v), on_brightness_changed(v)))
-        self.body.addWidget(sl)
+        cl.addWidget(sl)
+        self.body.addWidget(card)
 
         for label, icon_name, fn in (
             ("Night Light Settings…", "dnd_outline", lambda: open_windows_settings("ms-settings:nightlight")),
@@ -80,12 +120,24 @@ class KeepAwakePopup(MacPopup):
         active: bool,
         remaining_text: str,
         on_select_minutes: Callable[[int | None], None],
+        enable_blur: bool = False,
         parent: QWidget | None = None,
     ) -> None:
-        super().__init__(tokens, width=230, parent=parent)
-        status = f"Active ({remaining_text})" if (active and remaining_text) else ("Active (Indefinitely)" if active else "Off")
-        self.body.addWidget(_label("Keep Awake", tokens.fg, 13, bold=True))
-        self.body.addWidget(_label(status, tokens.fg_muted, 11))
+        super().__init__(tokens, width=248, parent=parent, enable_blur=enable_blur)
+        status = f"Active · {remaining_text}" if (active and remaining_text) else ("Indefinite" if active else "Off")
+        self.add_header("Keep Awake", status)
+
+        hero = GlassCard(tokens, radius=12)
+        hl = QHBoxLayout(hero)
+        hl.setContentsMargins(10, 9, 10, 9)
+        hl.setSpacing(10)
+        hl.addWidget(IconBadge("coffee", tokens, size=32, active=active))
+        col = QVBoxLayout()
+        col.setSpacing(1)
+        col.addWidget(_label("Screen Sleep Blocker", tokens.fg, 12, bold=True))
+        col.addWidget(_label("Display stays awake" if active else "Normal sleep schedule", tokens.fg_muted, 10))
+        hl.addLayout(col, 1)
+        self.body.addWidget(hero)
 
         options: list[tuple[str, int | None]] = [
             ("Turn Off" if active else "Indefinitely", 0 if active else -1),
@@ -103,18 +155,27 @@ class KeepAwakePopup(MacPopup):
 
 
 class ScreenshotPopup(MacPopup):
-    def __init__(self, tokens: MacThemeTokens, parent: QWidget | None = None) -> None:
-        super().__init__(tokens, width=230, parent=parent)
-        self.body.addWidget(_label("Capture", tokens.fg, 13, bold=True))
+    def __init__(self, tokens: MacThemeTokens, enable_blur: bool = False, parent: QWidget | None = None) -> None:
+        super().__init__(tokens, width=246, parent=parent, enable_blur=enable_blur)
+        self.add_header("Capture")
         for label, mode in (
             ("Region Snip", "region"),
             ("Open Snipping Tool", "snipping"),
             ("Screen Recorder", "record"),
         ):
-            btn = QPushButton(f"  {label}")
-            btn.setIcon(render_svg_icon("camera", tokens.fg, 14))
-            btn.setStyleSheet(_action_row_style(tokens))
+            btn = QPushButton()
+            btn.setFixedHeight(36)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setStyleSheet(_action_row_style(tokens))
+            rl = QHBoxLayout(btn)
+            rl.setContentsMargins(6, 4, 8, 4)
+            rl.setSpacing(8)
+            bd = IconBadge("camera", tokens, size=24, active=(mode == "region"), circular=False)
+            bd.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            rl.addWidget(bd)
+            tl = _label(label, tokens.fg, 12, bold=True)
+            tl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            rl.addWidget(tl, 1)
             btn.clicked.connect(lambda _, m=mode: (self.close(), launch_snip(m)))
             self.body.addWidget(btn)
 
@@ -125,30 +186,37 @@ class ClipboardPopup(MacPopup):
         tokens: MacThemeTokens,
         history: list[str],
         on_clear: Callable[[], None],
+        enable_blur: bool = False,
         parent: QWidget | None = None,
     ) -> None:
-        super().__init__(tokens, width=310, parent=parent)
-        hdr = QHBoxLayout()
-        hdr.addWidget(_label("Clipboard", tokens.fg, 13, bold=True))
-        hdr.addStretch()
+        super().__init__(tokens, width=326, parent=parent, enable_blur=enable_blur)
+        hdr = self.add_header("Clipboard", str(len(history)))
         if history:
             clr = QPushButton("Clear")
-            clr.setStyleSheet(_action_row_style(tokens))
             clr.setCursor(Qt.CursorShape.PointingHandCursor)
+            clr.setStyleSheet(
+                f"QPushButton {{ background: {tokens.tile_bg}; color: {tokens.accent_red}; border: none;"
+                f" border-radius: 6px; padding: 2px 8px; font-size: 10px; font-weight: 600; }}"
+                f"QPushButton:hover {{ background: {tokens.tile_bg_hover}; }}"
+            )
             clr.clicked.connect(lambda: (on_clear(), self.close()))
             hdr.addWidget(clr)
-        self.body.addLayout(hdr)
 
         if not history:
-            self.body.addWidget(_label("No recent copied text yet", tokens.fg_muted, 11))
+            card = GlassCard(tokens, radius=12)
+            cl = QVBoxLayout(card)
+            cl.setContentsMargins(14, 16, 14, 16)
+            cl.addWidget(_label("No recent copied text yet", tokens.fg_muted, 11), alignment=Qt.AlignmentFlag.AlignCenter)
+            self.body.addWidget(card)
             return
 
-        for text in history[:8]:
+        for idx, text in enumerate(history[:8]):
             preview = text.replace("\n", " ").strip()
-            if len(preview) > 40:
-                preview = preview[:39] + "…"
-            btn = QPushButton(preview)
+            if len(preview) > 42:
+                preview = preview[:41] + "…"
+            btn = QPushButton(f"  {preview}")
             btn.setToolTip(text[:300])
+            btn.setIcon(render_svg_icon("clipboard", tokens.accent_blue if idx == 0 else tokens.fg, 13))
             btn.setStyleSheet(_action_row_style(tokens))
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
 
@@ -171,48 +239,69 @@ class TimerPopup(MacPopup):
         on_start: Callable[[int], None],
         on_toggle_pause: Callable[[], None],
         on_reset: Callable[[], None],
+        enable_blur: bool = False,
         parent: QWidget | None = None,
     ) -> None:
-        super().__init__(tokens, width=230, parent=parent)
+        super().__init__(tokens, width=254, parent=parent, enable_blur=enable_blur)
         m, s = divmod(max(0, remaining_sec), 60)
-        self.body.addWidget(_label("Timer / Pomodoro", tokens.fg, 13, bold=True))
-        self.body.addWidget(_label(f"{m:02d}:{s:02d}" if remaining_sec > 0 else "Ready", tokens.fg_muted, 15, bold=True))
+        self.add_header("Timer / Pomodoro", "Running" if running else ("Paused" if remaining_sec > 0 else "Ready"))
 
+        hero = GlassCard(tokens, radius=12)
+        hl = QVBoxLayout(hero)
+        hl.setContentsMargins(14, 12, 14, 12)
+        hl.setSpacing(6)
+        lbl = _label(f"{m:02d}:{s:02d}" if remaining_sec > 0 else "25:00", tokens.fg, 28, bold=True)
+        lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        hl.addWidget(lbl)
         if remaining_sec > 0:
             ctrl_row = QHBoxLayout()
+            ctrl_row.setSpacing(6)
             p_btn = QPushButton("Pause" if running else "Resume")
-            p_btn.setStyleSheet(_action_row_style(tokens))
+            p_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            p_btn.setStyleSheet(
+                f"QPushButton {{ background: {tokens.accent_blue}; color: #FFFFFF; border: none;"
+                f" border-radius: 8px; padding: 6px; font-size: 11px; font-weight: 600; }}"
+            )
             p_btn.clicked.connect(lambda: (on_toggle_pause(), self.close()))
             r_btn = QPushButton("Reset")
-            r_btn.setStyleSheet(_action_row_style(tokens))
+            r_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            r_btn.setStyleSheet(
+                f"QPushButton {{ background: {tokens.tile_bg}; color: {tokens.fg}; border: none;"
+                f" border-radius: 8px; padding: 6px; font-size: 11px; font-weight: 600; }}"
+            )
             r_btn.clicked.connect(lambda: (on_reset(), self.close()))
-            ctrl_row.addWidget(p_btn)
-            ctrl_row.addWidget(r_btn)
-            self.body.addLayout(ctrl_row)
+            ctrl_row.addWidget(p_btn, 1)
+            ctrl_row.addWidget(r_btn, 1)
+            hl.addLayout(ctrl_row)
+        self.body.addWidget(hero)
 
-        for label, secs in (
-            ("25m Pomodoro", 25 * 60),
-            ("15m Focus", 15 * 60),
-            ("5m Break", 5 * 60),
-            ("1m Quick", 60),
-        ):
-            btn = QPushButton(f"  {label}")
-            btn.setIcon(render_svg_icon("timer", tokens.fg, 14))
-            btn.setStyleSheet(_action_row_style(tokens))
+        grid = QGridLayout()
+        grid.setSpacing(6)
+        for i, (label, secs) in enumerate((("25m Pomodoro", 25 * 60), ("15m Focus", 15 * 60), ("5m Break", 5 * 60), ("1m Quick", 60))):
+            btn = QPushButton(label)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setStyleSheet(
+                f"QPushButton {{ background: {tokens.tile_bg}; color: {tokens.fg}; border: none;"
+                f" border-radius: 9px; padding: 8px 6px; font-size: 11px; font-weight: 600; }}"
+                f"QPushButton:hover {{ background: {tokens.tile_bg_hover}; }}"
+            )
             btn.clicked.connect(lambda _, sec=secs: (on_start(sec), self.close()))
-            self.body.addWidget(btn)
+            grid.addWidget(btn, i // 2, i % 2)
+        self.body.addLayout(grid)
 
 
 class NotesPopup(MacPopup):
-    def __init__(self, tokens: MacThemeTokens, parent: QWidget | None = None) -> None:
-        super().__init__(tokens, width=320, parent=parent)
-        self.body.addWidget(_label("Quick Notes", tokens.fg, 13, bold=True))
+    def __init__(self, tokens: MacThemeTokens, enable_blur: bool = False, parent: QWidget | None = None) -> None:
+        super().__init__(tokens, width=336, parent=parent, enable_blur=enable_blur)
+        self.add_header("Quick Notes", "Auto-saved")
+        card = GlassCard(tokens, radius=12)
+        cl = QVBoxLayout(card)
+        cl.setContentsMargins(8, 8, 8, 8)
         editor = QPlainTextEdit()
-        editor.setPlaceholderText("Write quick notes or a checklist… (auto-saved)")
-        editor.setMinimumHeight(180)
+        editor.setPlaceholderText("Write quick notes or a checklist…")
+        editor.setMinimumHeight(185)
         editor.setStyleSheet(
-            f"QPlainTextEdit {{ background: {tokens.tile_bg}; color: {tokens.fg}; border: none; border-radius: 8px; padding: 8px; font-size: 12px; }}"
+            f"QPlainTextEdit {{ background: transparent; color: {tokens.fg}; border: none; padding: 4px; font-size: 12px; }}"
         )
         try:
             if NOTES_FILE.exists():
@@ -228,38 +317,56 @@ class NotesPopup(MacPopup):
                 pass
 
         editor.textChanged.connect(_save)
-        self.body.addWidget(editor)
+        cl.addWidget(editor)
+        self.body.addWidget(card)
 
 
 class RecycleBinPopup(MacPopup):
-    def __init__(self, tokens: MacThemeTokens, on_emptied: Callable[[], None], parent: QWidget | None = None) -> None:
-        super().__init__(tokens, width=240, parent=parent)
+    def __init__(self, tokens: MacThemeTokens, on_emptied: Callable[[], None], enable_blur: bool = False, parent: QWidget | None = None) -> None:
+        super().__init__(tokens, width=250, parent=parent, enable_blur=enable_blur)
         count, size = get_recycle_bin_info()
-        self.body.addWidget(_label("Recycle Bin", tokens.fg, 13, bold=True))
-        if count == 0:
-            self.body.addWidget(_label("Empty", tokens.fg_muted, 12))
-        else:
-            self.body.addWidget(_label(f"{count} item{'s' if count != 1 else ''} · {format_bytes(size)}", tokens.fg_muted, 12))
+        self.add_header("Recycle Bin", f"{count} items" if count else "Clean")
+        hero = GlassCard(tokens, radius=12)
+        hl = QHBoxLayout(hero)
+        hl.setContentsMargins(10, 10, 10, 10)
+        hl.setSpacing(10)
+        hl.addWidget(IconBadge("trash", tokens, size=34, active=(count > 0), tint_hex=tokens.accent_red if count > 0 else None))
+        col = QVBoxLayout()
+        col.setSpacing(1)
+        col.addWidget(_label("Empty" if count == 0 else format_bytes(size), tokens.fg, 14, bold=True))
+        col.addWidget(_label("No deleted files" if count == 0 else f"{count} item{'s' if count != 1 else ''} ready to purge", tokens.fg_muted, 10))
+        hl.addLayout(col, 1)
+        self.body.addWidget(hero)
+        if count > 0:
             emp_btn = QPushButton("  Empty Recycle Bin")
-            emp_btn.setIcon(render_svg_icon("trash", tokens.accent_red, 14))
-            emp_btn.setStyleSheet(_action_row_style(tokens))
+            emp_btn.setIcon(render_svg_icon("trash", "#FFFFFF", 13))
             emp_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            emp_btn.setStyleSheet(
+                f"QPushButton {{ background: {tokens.accent_red}; color: #FFFFFF; border: none;"
+                f" border-radius: 9px; padding: 8px; font-size: 12px; font-weight: 600; }}"
+            )
             emp_btn.clicked.connect(lambda: (empty_recycle_bin(), on_emptied(), self.close()))
             self.body.addWidget(emp_btn)
 
 
 class PowerPlanPopup(MacPopup):
-    def __init__(self, tokens: MacThemeTokens, parent: QWidget | None = None) -> None:
-        super().__init__(tokens, width=250, parent=parent)
-        self.body.addWidget(_label("Power Plan", tokens.fg, 13, bold=True))
+    def __init__(self, tokens: MacThemeTokens, enable_blur: bool = False, parent: QWidget | None = None) -> None:
+        super().__init__(tokens, width=260, parent=parent, enable_blur=enable_blur)
+        self.add_header("Power Plan")
         plans = get_power_plans()
         if not plans:
             self.body.addWidget(_label("No power plans detected", tokens.fg_muted, 12))
         for guid, name, active in plans:
-            prefix = "✓  " if active else "    "
-            btn = QPushButton(f"{prefix}{name}")
-            btn.setStyleSheet(_action_row_style(tokens))
+            btn = QPushButton(f"  {name}")
+            btn.setIcon(render_svg_icon("bolt" if active else "minus", "#FFFFFF" if active else tokens.fg, 13))
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            if active:
+                btn.setStyleSheet(
+                    f"QPushButton {{ background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 {tokens.accent_blue}, stop:1 {tokens.accent_secondary});"
+                    f" color: #FFFFFF; border: none; border-radius: 9px; padding: 8px 10px; text-align: left; font-size: 12px; font-weight: 600; }}"
+                )
+            else:
+                btn.setStyleSheet(_action_row_style(tokens))
             btn.clicked.connect(lambda _, g=guid: (set_power_plan(g), self.close()))
             self.body.addWidget(btn)
 
@@ -271,18 +378,26 @@ class WeatherPopup(MacPopup):
         temp: str,
         detail: str,
         on_refresh: Callable[[], None],
+        enable_blur: bool = False,
         parent: QWidget | None = None,
     ) -> None:
-        super().__init__(tokens, width=265, parent=parent)
-        hdr = QHBoxLayout()
-        hdr.addWidget(_label("Weather", tokens.fg, 13, bold=True))
-        hdr.addStretch()
-        hdr.addWidget(_label(temp, tokens.fg, 15, bold=True))
-        self.body.addLayout(hdr)
-        lbl = _label(detail, tokens.fg_muted, 12)
-        lbl.setWordWrap(True)
-        self.body.addWidget(lbl)
-        ref = QPushButton("  Refresh Weather")
+        super().__init__(tokens, width=278, parent=parent, enable_blur=enable_blur)
+        self.add_header("Weather")
+        hero = GlassCard(tokens, radius=13, elevated=True)
+        hl = QHBoxLayout(hero)
+        hl.setContentsMargins(14, 12, 14, 12)
+        hl.setSpacing(12)
+        hl.addWidget(IconBadge("cloud", tokens, size=44, active=True))
+        col = QVBoxLayout()
+        col.setSpacing(2)
+        col.addWidget(_label(temp, tokens.fg, 26, bold=True))
+        d_lbl = _label(detail, tokens.fg_muted, 11)
+        d_lbl.setWordWrap(True)
+        col.addWidget(d_lbl)
+        hl.addLayout(col, 1)
+        self.body.addWidget(hero)
+
+        ref = QPushButton("  Refresh Forecast")
         ref.setIcon(render_svg_icon("cloud", tokens.fg, 14))
         ref.setStyleSheet(_action_row_style(tokens))
         ref.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -297,21 +412,22 @@ class ActiveAppPopup(MacPopup):
         app_name: str,
         hwnd: int,
         on_open_settings: Callable[[], None],
+        enable_blur: bool = False,
         parent: QWidget | None = None,
     ) -> None:
-        super().__init__(tokens, width=230, parent=parent)
-        self.body.addWidget(_label(app_name, tokens.fg, 13, bold=True))
+        super().__init__(tokens, width=246, parent=parent, enable_blur=enable_blur)
+        self.add_header(app_name, "Focused" if hwnd and app_name != "Desktop" else "Desktop")
         topmost = window_is_topmost(hwnd)
         actions = [
             ("Minimize", "window_min", lambda: window_action(hwnd, "minimize")),
             ("Maximize / Restore", "window_max", lambda: window_action(hwnd, "maximize")),
-            ("✓ Always on Top" if topmost else "Always on Top", "pin", lambda: window_action(hwnd, "topmost")),
+            ("Always on Top" if not topmost else "✓ Always on Top", "pin", lambda: window_action(hwnd, "topmost")),
             ("Close Window", "window_close", lambda: window_action(hwnd, "close")),
         ]
         if hwnd and app_name != "Desktop":
             for label, icon_name, fn in actions:
                 btn = QPushButton(f"  {label}")
-                btn.setIcon(render_svg_icon(icon_name, tokens.fg, 14))
+                btn.setIcon(render_svg_icon(icon_name, tokens.accent_red if "Close" in label else tokens.fg, 14))
                 btn.setStyleSheet(_action_row_style(tokens))
                 btn.setCursor(Qt.CursorShape.PointingHandCursor)
                 btn.clicked.connect(lambda _, f=fn: (self.close(), f()))
@@ -319,6 +435,7 @@ class ActiveAppPopup(MacPopup):
         else:
             self.body.addWidget(_label("No active window focused", tokens.fg_muted, 11))
 
+        self.add_divider()
         s_btn = QPushButton("  WinBar Settings…")
         s_btn.setIcon(render_svg_icon("settings", tokens.fg, 14))
         s_btn.setStyleSheet(_action_row_style(tokens))
@@ -328,21 +445,31 @@ class ActiveAppPopup(MacPopup):
 
 
 class SystemStatsPopup(MacPopup):
-    def __init__(self, tokens: MacThemeTokens, parent: QWidget | None = None) -> None:
-        super().__init__(tokens, width=270, parent=parent)
+    def __init__(self, tokens: MacThemeTokens, enable_blur: bool = False, parent: QWidget | None = None) -> None:
+        super().__init__(tokens, width=292, parent=parent, enable_blur=enable_blur)
         d = get_system_stats_detail()
-        self.body.addWidget(_label("System Monitor", tokens.fg, 13, bold=True))
-        for k, v in (
-            ("CPU Usage", d["cpu"]),
-            ("Memory", d["ram"]),
-            ("Disk", d["disk"]),
-            ("Processes", d["procs"]),
-        ):
+        self.add_header("System Monitor", f"{d['procs']} procs")
+
+        gauges = GlassCard(tokens, radius=13, elevated=True)
+        gl = QHBoxLayout(gauges)
+        gl.setContentsMargins(10, 10, 10, 8)
+        gl.setSpacing(6)
+        gl.addWidget(RingGauge("CPU", _parse_pct(d["cpu"]), tokens.accent_blue, tokens, size=68))
+        gl.addWidget(RingGauge("Memory", _parse_pct(d["ram"]), tokens.accent_purple, tokens, size=68))
+        gl.addWidget(RingGauge("Disk", _parse_pct(d["disk"]), tokens.accent_green, tokens, size=68))
+        self.body.addWidget(gauges)
+
+        detail_card = GlassCard(tokens, radius=12)
+        dl = QVBoxLayout(detail_card)
+        dl.setContentsMargins(12, 8, 12, 8)
+        dl.setSpacing(4)
+        for k, v in (("CPU", d["cpu"]), ("Memory", d["ram"]), ("Disk", d["disk"])):
             row = QHBoxLayout()
-            row.addWidget(_label(k, tokens.fg_muted, 12))
+            row.addWidget(_label(k, tokens.fg_muted, 11))
             row.addStretch()
-            row.addWidget(_label(v, tokens.fg, 12, bold=(k == "CPU Usage")))
-            self.body.addLayout(row)
+            row.addWidget(_label(v, tokens.fg, 11, bold=True))
+            dl.addLayout(row)
+        self.body.addWidget(detail_card)
 
         tm_btn = QPushButton("  Open Task Manager")
         tm_btn.setIcon(render_svg_icon("activity", tokens.fg, 14))
@@ -353,27 +480,39 @@ class SystemStatsPopup(MacPopup):
 
 
 class NetTrafficPopup(MacPopup):
-    def __init__(self, tokens: MacThemeTokens, parent: QWidget | None = None) -> None:
-        super().__init__(tokens, width=255, parent=parent)
+    def __init__(self, tokens: MacThemeTokens, enable_blur: bool = False, parent: QWidget | None = None) -> None:
+        super().__init__(tokens, width=282, parent=parent, enable_blur=enable_blur)
         _, d = get_network_traffic_detail()
-        self.body.addWidget(_label("Network Traffic", tokens.fg, 13, bold=True))
-        for k, v in (
-            ("Download", d["down"]),
-            ("Upload", d["up"]),
-            ("Session In", d["session_rx"]),
-            ("Session Out", d["session_tx"]),
-            ("Local IP", d["ip"]),
-        ):
+        _NET_HISTORY_DOWN.append(_parse_rate_kb(d["down"]))
+        _NET_HISTORY_UP.append(_parse_rate_kb(d["up"]))
+        del _NET_HISTORY_DOWN[:-24]
+        del _NET_HISTORY_UP[:-24]
+
+        self.add_header("Network Traffic", "Live")
+
+        chart_card = GlassCard(tokens, radius=12)
+        cl = QVBoxLayout(chart_card)
+        cl.setContentsMargins(12, 8, 12, 8)
+        cl.setSpacing(4)
+        hdr = QHBoxLayout()
+        hdr.addWidget(_label(f"↓ {d['down']}", tokens.accent_blue, 12, bold=True))
+        hdr.addStretch()
+        hdr.addWidget(_label(f"↑ {d['up']}", tokens.accent_green, 12, bold=True))
+        cl.addLayout(hdr)
+        cl.addWidget(SparklineChart(_NET_HISTORY_DOWN, tokens.accent_blue, tokens, height=44))
+        self.body.addWidget(chart_card)
+
+        for k, v in (("Session Download", d["session_rx"]), ("Session Upload", d["session_tx"]), ("Local IP", d["ip"])):
             row = QHBoxLayout()
-            row.addWidget(_label(k, tokens.fg_muted, 12))
+            row.addWidget(_label(k, tokens.fg_muted, 11))
             row.addStretch()
-            row.addWidget(_label(v, tokens.fg, 12))
+            row.addWidget(_label(v, tokens.fg, 11, bold=True))
             self.body.addLayout(row)
 
         ip_val = d["ip"]
         if ip_val and ip_val not in ("--", "Unavailable"):
-            copy_btn = QPushButton(f"  Copy IP ({ip_val})")
-            copy_btn.setIcon(render_svg_icon("clipboard", tokens.fg, 14))
+            copy_btn = QPushButton(f"  Copy IP  ·  {ip_val}")
+            copy_btn.setIcon(render_svg_icon("clipboard", tokens.fg, 13))
             copy_btn.setStyleSheet(_action_row_style(tokens))
             copy_btn.setCursor(Qt.CursorShape.PointingHandCursor)
 
@@ -388,14 +527,15 @@ class NetTrafficPopup(MacPopup):
 
 
 class CapsLockPopup(MacPopup):
-    def __init__(self, tokens: MacThemeTokens, parent: QWidget | None = None) -> None:
-        super().__init__(tokens, width=210, parent=parent)
+    def __init__(self, tokens: MacThemeTokens, enable_blur: bool = False, parent: QWidget | None = None) -> None:
+        super().__init__(tokens, width=224, parent=parent, enable_blur=enable_blur)
         caps, num = get_key_locks()
-        self.body.addWidget(_label("Key Locks", tokens.fg, 13, bold=True))
+        self.add_header("Key Locks")
         for name, on in (("Caps Lock", caps), ("Num Lock", num)):
             row = QHBoxLayout()
-            row.addWidget(_label(name, tokens.fg_muted, 12))
+            row.addWidget(_label(name, tokens.fg, 12, bold=on))
             row.addStretch()
-            row.addWidget(_label("ON" if on else "OFF", tokens.accent_blue if on else tokens.fg_muted, 12, bold=on))
+            chip = _label("ON" if on else "OFF", "#FFFFFF" if on else tokens.fg_muted, 10, bold=True)
+            chip.setStyleSheet(_chip_style(tokens, accent=on))
+            row.addWidget(chip)
             self.body.addLayout(row)
-
