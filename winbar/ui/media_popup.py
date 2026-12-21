@@ -813,7 +813,9 @@ class MediaPopup(MacPopup):
         dismiss_col = QVBoxLayout()
         dismiss_col.setContentsMargins(0, 0, 0, 0)
         dismiss_btn = QPushButton()
-        dismiss_btn.setIcon(render_svg_icon("close_x", self.tokens.fg_muted, 11))
+        dismiss_col_hex = "#AEAEB2" if self.tokens.is_dark else "#6E6E73"
+        dismiss_btn.setIcon(render_svg_icon("close_x", dismiss_col_hex, 12))
+        dismiss_btn.setIconSize(QSize(12, 12))
         dismiss_btn.setFixedSize(22, 22)
         dismiss_btn.setToolTip("Remove from menu bar (keeps Recently Played)")
         dismiss_btn.setCursor(Qt.CursorShape.PointingHandCursor)

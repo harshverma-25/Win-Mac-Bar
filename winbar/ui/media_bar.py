@@ -269,7 +269,7 @@ class NowPlayingBarWidget(QWidget):
         self._prev_btn = _MiniBarBtn("media_prev", tokens, icon_px=13, parent=self)
         self._play_btn = _MiniBarBtn("transport_play", tokens, icon_px=13, parent=self)
         self._next_btn = _MiniBarBtn("media_next", tokens, icon_px=13, parent=self)
-        self._dismiss_btn = _MiniBarBtn("close_x", tokens, icon_px=10, parent=self)
+        self._dismiss_btn = _MiniBarBtn("close_x", tokens, icon_px=11, parent=self)
         self._dismiss_btn.setFixedSize(18, 18)
         self._dismiss_btn.setToolTip("Hide current song from menu bar")
         self._prev_btn.clicked.connect(self.prev_clicked.emit)
