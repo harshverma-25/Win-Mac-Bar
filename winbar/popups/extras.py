@@ -10,6 +10,7 @@ from PyQt6.QtGui import QGuiApplication
 from PyQt6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
+    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QVBoxLayout,
@@ -345,7 +346,21 @@ class RecycleBinPopup(MacPopup):
                 f"QPushButton {{ background: {tokens.accent_red}; color: #FFFFFF; border: none;"
                 f" border-radius: 9px; padding: 8px; font-size: 12px; font-weight: 600; }}"
             )
-            emp_btn.clicked.connect(lambda: (empty_recycle_bin(), on_emptied(), self.close()))
+            def _confirm_empty() -> None:
+                self.close()
+                box = QMessageBox(
+                    QMessageBox.Icon.Warning,
+                    "Empty Recycle Bin",
+                    f"Permanently delete {count} item{'s' if count != 1 else ''} ({format_bytes(size)}) from the Recycle Bin?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                )
+                box.setDefaultButton(QMessageBox.StandardButton.No)
+                box.setWindowFlags(box.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
+                if box.exec() == QMessageBox.StandardButton.Yes:
+                    empty_recycle_bin()
+                    on_emptied()
+
+            emp_btn.clicked.connect(_confirm_empty)
             self.body.addWidget(emp_btn)
 
 

@@ -42,6 +42,7 @@ from PyQt6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMenu,
+    QMessageBox,
     QSystemTrayIcon,
     QWidget,
 )
@@ -1562,11 +1563,23 @@ class WinBarWindow(QWidget):
             target = "light" if self.tokens.is_dark else "dark"
             self.config.update(theme_mode=target)
 
+        def _confirm_and_run(title: str, msg: str, fn: Callable[[], None]) -> None:
+            box = QMessageBox(
+                QMessageBox.Icon.Warning,
+                title,
+                msg,
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            box.setDefaultButton(QMessageBox.StandardButton.No)
+            box.setWindowFlags(box.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
+            if box.exec() == QMessageBox.StandardButton.Yes:
+                fn()
+
         return [
             ("lock", "Lock Screen", "Lock Windows immediately", "lock", lock_workstation),
             ("sleep", "Sleep", "Put PC to sleep", "dnd", sleep_pc),
-            ("restart", "Restart PC", "Reboot Windows", "power", restart_pc),
-            ("shutdown", "Shut Down PC", "Power off Windows", "power", shutdown_pc),
+            ("restart", "Restart PC", "Reboot Windows", "power", lambda: _confirm_and_run("Restart PC", "Restart your PC now?", restart_pc)),
+            ("shutdown", "Shut Down PC", "Power off Windows", "power", lambda: _confirm_and_run("Shut Down PC", "Shut down your PC now?", shutdown_pc)),
             ("settings", "WinBar Settings", "Open WinBar Preferences", "settings", self.open_settings),
             ("reload", "Refresh WinBar", "Poll network, battery & audio now", "activity", lambda: (self._poll_fast(), self._poll_slow_async())),
             ("theme dark light mode", "Switch to Light Mode" if self.tokens.is_dark else "Switch to Dark Mode", "Toggle WinBar appearance", "display", _toggle_theme),
@@ -1577,7 +1590,7 @@ class WinBarWindow(QWidget):
             ("bluetooth devices", "Bluetooth Settings", "Manage paired devices", "bluetooth", lambda: open_windows_settings("ms-settings:bluetooth")),
             ("screenshot snip", "Take Screenshot", "Launch Windows Snipping Tool", "screenshot", lambda: open_windows_settings("ms-screenclip:")),
             ("task manager", "Task Manager", "Monitor CPU, RAM & processes", "activity", lambda: subprocess.Popen(["taskmgr.exe"], shell=False)),
-            ("empty recycle bin trash", "Empty Recycle Bin", "Delete all items in Recycle Bin", "trash", empty_recycle_bin),
+            ("empty recycle bin trash", "Empty Recycle Bin", "Delete all items in Recycle Bin", "trash", lambda: _confirm_and_run("Empty Recycle Bin", "Permanently delete all items in the Recycle Bin?", empty_recycle_bin)),
         ]
 
     def _toggle_dnd(self) -> None:

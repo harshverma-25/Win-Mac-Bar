@@ -19,6 +19,7 @@ from PyQt6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPushButton,
     QSlider,
     QVBoxLayout,
@@ -1532,18 +1533,29 @@ class UserPopup(MacPopup):
         self.body.addWidget(hero)
 
         items = [
-            ("WinBar Settings…", "settings", on_open_settings),
-            ("Lock Screen", "lock", lock_workstation),
-            ("Sleep", "dnd", sleep_pc),
-            ("Restart…", "power", restart_pc),
-            ("Shut Down…", "power", shutdown_pc),
+            ("WinBar Settings…", "settings", on_open_settings, None),
+            ("Lock Screen", "lock", lock_workstation, None),
+            ("Sleep", "dnd", sleep_pc, None),
+            ("Restart…", "power", restart_pc, "Restart your PC now?"),
+            ("Shut Down…", "power", shutdown_pc, "Shut down your PC now?"),
         ]
-        for text, icon_name, fn in items:
+        for text, icon_name, fn, confirm_msg in items:
             btn = QPushButton(f"  {text}")
             btn.setIcon(render_svg_icon(icon_name, tokens.accent_red if "Shut" in text else tokens.fg, 14))
             btn.setStyleSheet(_action_row_style(tokens))
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.clicked.connect(lambda _, f=fn: (self.close(), f()))
+
+            def _run(_c=False, f=fn, msg=confirm_msg, title=text.rstrip("…")) -> None:
+                self.close()
+                if msg:
+                    box = QMessageBox(QMessageBox.Icon.Question, title, msg, QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+                    box.setDefaultButton(QMessageBox.StandardButton.No)
+                    box.setWindowFlags(box.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
+                    if box.exec() != QMessageBox.StandardButton.Yes:
+                        return
+                f()
+
+            btn.clicked.connect(_run)
             self.body.addWidget(btn)
 
 

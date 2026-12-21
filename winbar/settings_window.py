@@ -20,6 +20,7 @@ from PyQt6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMessageBox,
     QPushButton,
     QScrollArea,
     QStackedWidget,
@@ -748,9 +749,14 @@ class SettingsWindow(QWidget):
         c2.add_row(r_tv)
         r_wg, self.sw_tb_wg = self._toggle_row(
             "Widgets button",
-            "Show or hide the Windows Widgets / Weather button.",
+            "Show or hide the Windows Widgets / Weather button (may be blocked by Windows UCPD).",
             state.show_widgets,
-            lambda ch: self._apply_tb(lambda: tb.set_widgets_visible(ch), "Widgets button updated"),
+            lambda ch: self._apply_tb(
+                lambda: tb.set_widgets_visible(ch),
+                "Widgets button updated",
+                revert_sw=self.sw_tb_wg,
+                revert_val=not ch,
+            ),
         )
         c2.add_row(r_wg)
         r_ch, self.sw_tb_ch = self._toggle_row(
@@ -784,7 +790,21 @@ class SettingsWindow(QWidget):
         ex_btn = QPushButton("Restart Explorer")
         ex_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         ex_btn.setStyleSheet(self._btn_style())
-        ex_btn.clicked.connect(lambda: (tb.restart_explorer(), self._apply_tb(lambda: None, "Restarting Explorer…")))
+
+        def _confirm_explorer() -> None:
+            box = QMessageBox(
+                QMessageBox.Icon.Question,
+                "Restart Windows Explorer",
+                "Restart explorer.exe now? Open folder windows will briefly close.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            box.setDefaultButton(QMessageBox.StandardButton.No)
+            box.setWindowFlags(box.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
+            if box.exec() == QMessageBox.StandardButton.Yes:
+                tb.restart_explorer()
+                self._apply_tb(lambda: True, "Restarting Explorer…")
+
+        ex_btn.clicked.connect(_confirm_explorer)
         rs_btn = QPushButton("Restore Windows Defaults")
         rs_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         rs_btn.setStyleSheet(self._btn_style())
@@ -796,13 +816,22 @@ class SettingsWindow(QWidget):
         v.addStretch()
         return scroll
 
-    def _apply_tb(self, fn, msg: str) -> None:
+    def _apply_tb(self, fn, msg: str, revert_sw: ToggleSwitch | None = None, revert_val: bool | None = None) -> None:
         try:
-            fn()
+            res = fn()
+            if res is False:
+                if revert_sw is not None and revert_val is not None and not sip.isdeleted(revert_sw):
+                    revert_sw.setChecked(revert_val, animate=True)
+                if hasattr(self, "_tb_status_lbl") and not sip.isdeleted(self._tb_status_lbl):
+                    self._tb_status_lbl.setText("▲  Blocked by Windows (Access denied / UCPD). Use Windows Taskbar Settings.")
+                    self._tb_status_lbl.setStyleSheet("color: #FF9F0A; background: transparent; font-size: 12px;")
+                return
             if hasattr(self, "_tb_status_lbl") and not sip.isdeleted(self._tb_status_lbl):
                 self._tb_status_lbl.setText(f"●  {msg}")
                 self._tb_status_lbl.setStyleSheet("color: #30D158; background: transparent; font-size: 12px;")
         except Exception:
+            if revert_sw is not None and revert_val is not None and not sip.isdeleted(revert_sw):
+                revert_sw.setChecked(revert_val, animate=True)
             if hasattr(self, "_tb_status_lbl") and not sip.isdeleted(self._tb_status_lbl):
                 self._tb_status_lbl.setText("Could not apply taskbar change.")
                 self._tb_status_lbl.setStyleSheet("color: #FF453A; background: transparent; font-size: 12px;")
