@@ -152,12 +152,19 @@ SVG_ICONS: dict[str, str] = {
   <rect x="12.9" y="8.2" width="2.3" height="7.6" rx="0.8" fill="CURRENT"/>
 </svg>""",
     "media_prev": """<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
-  <path d="M19.5 6.8L12.0 12L19.5 17.2V6.8Z" fill="CURRENT"/>
-  <path d="M11.6 6.8L4.1 12L11.6 17.2V6.8Z" fill="CURRENT"/>
+  <rect x="4.0" y="5.0" width="2.6" height="14.0" rx="1.3" fill="CURRENT"/>
+  <path d="M19.2 5.4C19.2 4.6 18.3 4.1 17.6 4.6L7.6 11.1C7.0 11.5 7.0 12.5 7.6 12.9L17.6 19.4C18.3 19.9 19.2 19.4 19.2 18.6V5.4Z" fill="CURRENT"/>
 </svg>""",
     "media_next": """<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
-  <path d="M4.5 6.8L12.0 12L4.5 17.2V6.8Z" fill="CURRENT"/>
-  <path d="M12.4 6.8L19.9 12L12.4 17.2V6.8Z" fill="CURRENT"/>
+  <rect x="17.4" y="5.0" width="2.6" height="14.0" rx="1.3" fill="CURRENT"/>
+  <path d="M4.8 5.4C4.8 4.6 5.7 4.1 6.4 4.6L16.4 11.1C17.0 11.5 17.0 12.5 16.4 12.9L6.4 19.4C5.7 19.9 4.8 19.4 4.8 18.6V5.4Z" fill="CURRENT"/>
+</svg>""",
+    "transport_play": """<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <path d="M7.0 4.8C7.0 3.9 8.0 3.4 8.8 3.9L19.6 11.1C20.3 11.5 20.3 12.5 19.6 12.9L8.8 20.1C8.0 20.6 7.0 20.1 7.0 19.2V4.8Z" fill="CURRENT"/>
+</svg>""",
+    "transport_pause": """<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <rect x="6.2" y="4.2" width="4.4" height="15.6" rx="1.8" fill="CURRENT"/>
+  <rect x="13.4" y="4.2" width="4.4" height="15.6" rx="1.8" fill="CURRENT"/>
 </svg>""",
     # Cupertino User Profile (rounded 2px stroke on 24x24)
     "user": """<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
@@ -329,6 +336,35 @@ SVG_ICONS: dict[str, str] = {
   <path d="M12 7.5V10.0M7.2 9.5L8.9 11.2M16.8 9.5L15.1 11.2M4.8 13.2H7.0M17.0 13.2H19.2" stroke="CURRENT" stroke-width="1.9" stroke-linecap="round"/>
   <path d="M9.6 13.2C9.6 11.9 10.7 10.8 12 10.8C13.3 10.8 14.4 11.9 14.4 13.2" stroke="CURRENT" stroke-width="1.9" stroke-linecap="round"/>
 </svg>""",
+    "shuffle": """<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <path d="M16.5 4.5H20.0V8.0M16.5 19.5H20.0V16.0" stroke="CURRENT" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M4.0 7.0H7.2C8.4 7.0 9.4 7.6 10.1 8.5L13.9 15.5C14.6 16.4 15.6 17.0 16.8 17.0H20.0" stroke="CURRENT" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M4.0 17.0H7.2C8.4 17.0 9.4 16.4 10.1 15.5L10.8 14.2M13.2 9.8L13.9 8.5C14.6 7.6 15.6 7.0 16.8 7.0H20.0" stroke="CURRENT" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>""",
+    "repeat": """<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <path d="M17.0 3.5L20.0 6.5L17.0 9.5" stroke="CURRENT" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M4.0 11.5V9.5C4.0 7.8 5.4 6.5 7.0 6.5H19.5" stroke="CURRENT" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M7.0 20.5L4.0 17.5L7.0 14.5" stroke="CURRENT" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M20.0 12.5V14.5C20.0 16.2 18.6 17.5 17.0 17.5H4.5" stroke="CURRENT" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>""",
+    "repeat_one": """<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <path d="M17.0 3.5L20.0 6.5L17.0 9.5" stroke="CURRENT" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M4.0 11.5V9.5C4.0 7.8 5.4 6.5 7.0 6.5H19.5" stroke="CURRENT" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M7.0 20.5L4.0 17.5L7.0 14.5" stroke="CURRENT" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M20.0 12.5V14.5C20.0 16.2 18.6 17.5 17.0 17.5H4.5" stroke="CURRENT" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M11.1 10.6L12.3 9.7V14.5" stroke="CURRENT" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>""",
+    "open_external": """<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <path d="M14.0 4.5H19.5V10.0M19.5 4.5L11.0 13.0" stroke="CURRENT" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M18.0 13.5V17.8C18.0 18.9 17.1 19.8 16.0 19.8H6.2C5.1 19.8 4.2 18.9 4.2 17.8V8.0C4.2 6.9 5.1 6.0 6.2 6.0H10.5" stroke="CURRENT" stroke-width="2.0" stroke-linecap="round"/>
+</svg>""",
+    "queue_list": """<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <path d="M4.5 7.0H19.5M4.5 12.0H15.0M4.5 17.0H12.0" stroke="CURRENT" stroke-width="2.0" stroke-linecap="round"/>
+  <path d="M17.0 13.5L20.8 16.0L17.0 18.5V13.5Z" fill="CURRENT"/>
+</svg>""",
+    "close_x": """<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <path d="M6.5 6.5L17.5 17.5M17.5 6.5L6.5 17.5" stroke="CURRENT" stroke-width="2.1" stroke-linecap="round"/>
+</svg>""",
 }
 
 
@@ -403,36 +439,42 @@ def render_battery_pixmap(
     p.scale(dpr, dpr)
 
     base = QColor(color)
+    green = QColor("#30D158")
     # Center the 22x11 shell vertically inside the 20px-tall canvas
     shell_x = 1.0
     shell_y = (canvas_h - 11.0) / 2.0
     shell_w = 21.0
     shell_h = 11.0
 
-    outline = QColor(base)
-    outline.setAlphaF(0.45)
+    outline = QColor(green) if charging else QColor(base)
+    outline.setAlphaF(0.65 if charging else 0.45)
     p.setPen(QPen(outline, 1.3))
     p.setBrush(Qt.BrushStyle.NoBrush)
     p.drawRoundedRect(QRectF(shell_x, shell_y, shell_w, shell_h), 2.5, 2.5)
 
     # Positive terminal cap
-    cap = QColor(base)
-    cap.setAlphaF(0.45)
+    cap = QColor(green) if charging else QColor(base)
+    cap.setAlphaF(0.65 if charging else 0.45)
     p.setPen(Qt.PenStyle.NoPen)
     p.setBrush(cap)
     p.drawRoundedRect(QRectF(shell_x + shell_w + 1.2, shell_y + 3.5, 1.8, 4.0), 0.9, 0.9)
 
-    # Inner monochrome fill (turns red ONLY when critically low <= 15% and not charging)
+    # Green fill when charging, red when critically low (<= 15%), monochrome otherwise
     clamped = max(0, min(100, percent))
     pad = 2.0
     max_fill_w = shell_w - pad * 2.0
     fill_w = max(1.8, max_fill_w * (clamped / 100.0)) if clamped > 0 else 0.0
     if fill_w > 0:
-        fill_c = QColor(low_color) if (clamped <= 15 and not charging) else QColor(base)
+        if charging:
+            fill_c = green
+        elif clamped <= 15:
+            fill_c = QColor(low_color)
+        else:
+            fill_c = QColor(base)
         p.setBrush(fill_c)
         p.drawRoundedRect(QRectF(shell_x + pad, shell_y + pad, fill_w, shell_h - pad * 2.0), 1.3, 1.3)
 
-    # Crisp dark bolt cutout when charging (no clashing neon green!)
+    # Crisp bolt cutout when charging
     if charging:
         cx = shell_x + shell_w / 2.0
         cy = shell_y + shell_h / 2.0
@@ -445,9 +487,8 @@ def render_battery_pixmap(
         bolt.lineTo(cx - 0.1, cy - 0.5)
         bolt.closeSubpath()
 
-        cut_color = QColor("#1C1C22") if base.lightness() > 140 else QColor("#F5F5F7")
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(cut_color)
+        p.setBrush(QColor("#FFFFFF"))
         p.drawPath(bolt)
 
     p.end()

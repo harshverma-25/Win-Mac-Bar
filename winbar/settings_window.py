@@ -40,6 +40,7 @@ from winbar.theme import (
     read_windows_accent_color,
 )
 from winbar.ui.controls import PrecisionSlider, ToggleSwitch
+from winbar.ui.media_bar import NowPlayingBarWidget
 from winbar.ui.motion import fade_widget_in, scaled_ms
 
 
@@ -781,7 +782,83 @@ class SettingsWindow(QWidget):
     # Page 4: Widgets
     # ------------------------------------------------------------------
     def _build_widgets_page(self) -> QWidget:
+        from winbar.services.media_service import MediaState
+
         scroll, v = self._page_shell("Widgets")
+
+        v.addWidget(self._section_title("NOW PLAYING"))
+        cm = self._new_card()
+
+        prev_row = QWidget()
+        prev_row.setStyleSheet("background: transparent;")
+        prl = QHBoxLayout(prev_row)
+        prl.setContentsMargins(16, 10, 16, 10)
+        prl.addWidget(_lbl("Menu bar preview", 13), 1)
+        prev_frame = QFrame()
+        prev_frame.setObjectName("pillPreview")
+        pfl = QHBoxLayout(prev_frame)
+        pfl.setContentsMargins(6, 2, 6, 2)
+        self._media_preview = NowPlayingBarWidget(self.tokens)
+        self._media_preview.setFixedHeight(24)
+        self._media_preview_state = MediaState(
+            has_session=True,
+            app_id="winbar_yt",
+            app_name="YouTube",
+            title="Tose Naina",
+            artist="Arijit Singh",
+            is_playing=True,
+        )
+        self._refresh_media_preview()
+        pfl.addWidget(self._media_preview)
+        prl.addWidget(prev_frame)
+        cm.add_row(prev_row)
+
+        r_ms, self.cb_media_style = self._combo_row(
+            "Menu bar style",
+            [
+                ("full", "Full Mini-Player (Art + Song + Controls)"),
+                ("compact", "Song + Visualizer"),
+                ("controls", "Controls Only (Prev / Play / Next)"),
+                ("dynamic_icon", "Dynamic Spinning Icon"),
+            ],
+            str(self.config.get("media_bar_style", "full")),
+            lambda k: (self.config.update(media_bar_style=k), self._refresh_media_preview()),
+        )
+        cm.add_row(r_ms)
+
+        r_ma, self.sw_media_art = self._toggle_row(
+            "Show album art in menu bar",
+            "Display a small circular cover art / vinyl disc next to the song title.",
+            bool(self.config.get("media_show_art", True)),
+            lambda ch: (self.config.update(media_show_art=ch), self._refresh_media_preview()),
+        )
+        cm.add_row(r_ma)
+
+        r_vz, self.sw_viz = self._toggle_row(
+            "Animate equalizer & spinning icon",
+            "Smoothly animate while music plays (pauses at 0% CPU when paused).",
+            bool(self.config.get("show_visualizer", True)),
+            lambda ch: (self.config.update(show_visualizer=ch), self._refresh_media_preview()),
+        )
+        cm.add_row(r_vz)
+
+        r_sc, self.sw_media_scroll = self._toggle_row(
+            "Scroll long song titles on hover",
+            "Gently pan long song names when you hover over the menu bar widget.",
+            bool(self.config.get("media_scroll_title", True)),
+            lambda ch: (self.config.update(media_scroll_title=ch), self._refresh_media_preview()),
+        )
+        cm.add_row(r_sc)
+
+        r_mw, self.cb_media_wheel = self._combo_row(
+            "Scroll wheel action",
+            [("volume", "Adjust Player Volume"), ("skip", "Skip Next / Previous")],
+            str(self.config.get("media_wheel_action", "volume")),
+            lambda k: self.config.update(media_wheel_action=k),
+        )
+        cm.add_row(r_mw)
+        v.addWidget(cm)
+
         v.addWidget(self._section_title("STATUS MODULES"))
         c = self._new_card()
 
@@ -792,14 +869,6 @@ class SettingsWindow(QWidget):
             lambda ch: self.config.update(show_battery_percent=ch),
         )
         c.add_row(r_bp)
-
-        r_vz, self.sw_viz = self._toggle_row(
-            "Animated Now Playing equalizer",
-            "Show subtle animated bars while audio is actively playing.",
-            bool(self.config.get("show_visualizer", True)),
-            lambda ch: self.config.update(show_visualizer=ch),
-        )
-        c.add_row(r_vz)
 
         r_wu, self.cb_wunit = self._combo_row(
             "Weather temperature unit",
@@ -823,6 +892,17 @@ class SettingsWindow(QWidget):
         v.addWidget(c2)
         v.addStretch()
         return scroll
+
+    def _refresh_media_preview(self) -> None:
+        if not hasattr(self, "_media_preview") or sip.isdeleted(self._media_preview):
+            return
+        self._media_preview.configure(
+            str(self.config.get("media_bar_style", "full")),
+            bool(self.config.get("media_show_art", True)),
+            bool(self.config.get("show_visualizer", True)),
+            bool(self.config.get("media_scroll_title", True)),
+        )
+        self._media_preview.update_state(self._media_preview_state)
 
     # ------------------------------------------------------------------
     # Page 5: General
@@ -1071,6 +1151,11 @@ class SettingsWindow(QWidget):
         self.sw_sec.setChecked(bool(self.config.get("clock_show_seconds", False)))
         self.sw_bat_pct.setChecked(bool(self.config.get("show_battery_percent", True)))
         self.sw_viz.setChecked(bool(self.config.get("show_visualizer", True)))
+        self.sw_media_art.setChecked(bool(self.config.get("media_show_art", True)))
+        self.sw_media_scroll.setChecked(bool(self.config.get("media_scroll_title", True)))
+        self._set_combo_key(self.cb_media_style, str(self.config.get("media_bar_style", "full")))
+        self._set_combo_key(self.cb_media_wheel, str(self.config.get("media_wheel_action", "volume")))
+        self._refresh_media_preview()
         self.sw_appbar.setChecked(bool(self.config.get("reserve_screen_space", True)))
         self.sw_autohide.setChecked(bool(self.config.get("auto_hide_fullscreen", True)))
         self.sw_startup.setChecked(ConfigManager.is_startup_enabled())
@@ -1107,6 +1192,8 @@ class SettingsWindow(QWidget):
         self.setWindowIcon(render_svg_icon("control_center", t.fg, 24))
         self._nav.set_tokens(t)
         self._preview.set_tokens(t)
+        if hasattr(self, "_media_preview") and not sip.isdeleted(self._media_preview):
+            self._media_preview.set_tokens(t)
         for sw in self._switches:
             if not sip.isdeleted(sw):
                 sw.set_tokens(t)

@@ -63,6 +63,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "adaptive_contrast": False,
     "reactive_media_tint": False,
     "show_visualizer": True,
+    "media_bar_style": "full",  # "dynamic_icon" | "controls" | "compact" | "full"
+    "media_show_art": True,
+    "media_scroll_title": True,
+    "media_wheel_action": "volume",  # "volume" | "skip"
     "popup_blur": False,
     "motion_mode": "expressive",  # "expressive" | "crisp" | "reduced"
     "preview_wallpaper": "aurora",  # "aurora" | "midnight" | "sunset" | "ocean" | "daylight"
@@ -177,6 +181,10 @@ class ConfigManager(QObject):
             merged["motion_mode"] = "expressive"
         if merged["preview_wallpaper"] not in ("aurora", "midnight", "sunset", "ocean", "daylight"):
             merged["preview_wallpaper"] = "aurora"
+        if merged["media_bar_style"] not in ("dynamic_icon", "controls", "compact", "full"):
+            merged["media_bar_style"] = "full"
+        if merged["media_wheel_action"] not in ("volume", "skip"):
+            merged["media_wheel_action"] = "volume"
         if merged["weather_unit"] not in ("C", "F"):
             merged["weather_unit"] = "C"
 

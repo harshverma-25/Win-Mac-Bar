@@ -577,7 +577,7 @@ class ControlCenterPopup(MacPopup):
                 self.close()
                 open_spotify()
 
-        pb = _flat_btn("media_pause" if m_playing else "media_play", _play_action)
+        pb = _flat_btn("transport_pause" if m_playing else "transport_play", _play_action)
         nb = _flat_btn("media_next", lambda: active_src.next_track() if has_media else send_media_key(VK_MEDIA_NEXT_TRACK))
         ml.addWidget(pb)
         ml.addWidget(nb)

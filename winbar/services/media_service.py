@@ -199,6 +199,12 @@ class MediaService(QObject):
         else:
             send_media_key(VK_MEDIA_PLAY_PAUSE)
 
+    def pause(self) -> None:
+        if self._winrt_available and self._active_session is not None:
+            self._dispatch(self._cmd_async("pause"))
+        elif self._state.is_playing:
+            send_media_key(VK_MEDIA_PLAY_PAUSE)
+
     def next_track(self) -> None:
         if self._winrt_available and self._active_session is not None:
             self._dispatch(self._cmd_async("next"))
@@ -426,6 +432,8 @@ class MediaService(QObject):
         try:
             if action == "toggle":
                 await s.try_toggle_play_pause_async()
+            elif action == "pause":
+                await s.try_pause_async()
             elif action == "next":
                 await s.try_skip_next_async()
             elif action == "prev":

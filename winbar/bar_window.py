@@ -65,13 +65,13 @@ from winbar.popups.items import (
     BatteryPopup,
     CalendarPopup,
     ControlCenterPopup,
-    MediaPopup,
     OverflowPopup,
     SearchPopup,
     UserPopup,
     VolumePopup,
     WifiPopup,
 )
+from winbar.ui.media_popup import MediaPopup
 from winbar.services.local_player import BuiltInMusicPlayer
 from winbar.services.media_service import MediaService, MediaState
 from winbar.services.system_info import (
@@ -110,6 +110,7 @@ from winbar.theme import (
     tokens_with_media_tint,
 )
 from winbar.ui.controls import EqualizerBars
+from winbar.ui.media_bar import NowPlayingBarWidget
 from winbar.ui.motion import scaled_ms, set_motion_mode
 
 _user32 = ctypes.windll.user32
@@ -868,6 +869,24 @@ class WinBarWindow(QWidget):
             for wid in layout_cfg.get(zone, []):
                 if wid not in WIDGET_CATALOG:
                     continue
+                if wid == "media":
+                    mp_w = NowPlayingBarWidget(self.tokens, self.left_island if zone == "left" else self.right_island)
+                    mp_w.setFixedHeight(height)
+                    mp_w.set_font(self._bar_font)
+                    mp_w.configure(
+                        str(self.config.get("media_bar_style", "full")),
+                        bool(self.config.get("media_show_art", True)),
+                        bool(self.config.get("show_visualizer", True)),
+                        bool(self.config.get("media_scroll_title", True)),
+                    )
+                    mp_w.popup_requested.connect(self._on_item_clicked)
+                    mp_w.play_pause_clicked.connect(lambda: self._media_action("toggle"))
+                    mp_w.next_clicked.connect(lambda: self._media_action("next"))
+                    mp_w.prev_clicked.connect(lambda: self._media_action("prev"))
+                    mp_w.wheel_scrolled.connect(self._on_media_wheel)
+                    box.addWidget(mp_w)
+                    self._items[wid] = mp_w  # type: ignore[assignment]
+                    continue
                 item = BarItem(wid, self.left_island if zone == "left" else self.right_island)
                 item.setFixedHeight(height)
                 item.setToolTip(WIDGET_CATALOG[wid].get("label", wid))
@@ -902,6 +921,9 @@ class WinBarWindow(QWidget):
             if sip.isdeleted(item):
                 continue
             item.setFixedHeight(height)
+            if wid == "media" and isinstance(item, NowPlayingBarWidget):
+                item.set_font(self._bar_font)
+                continue
             if wid == "active_app":
                 item.text_label.setFont(self._bar_font_bold)
             elif wid in ("sys_stats", "net_traffic"):
@@ -1070,40 +1092,15 @@ class WinBarWindow(QWidget):
                     item.setToolTip("Windows Account & Power")
 
             elif wid == "media":
-                ms = self._media_state
-                use_viz = bool(self.config.get("show_visualizer", True))
-                if ms.has_session and ms.title:
-                    icon_name = "media_pause" if ms.is_playing else "media_play"
-                    raw_label = f"{ms.title} — {ms.artist}" if ms.artist else ms.title
-                    from PyQt6.QtGui import QFontMetrics
-                    label_txt = QFontMetrics(self._bar_font).elidedText(raw_label, Qt.TextElideMode.ElideRight, 165)
-                    key = ("media", icon_name, label_txt, ms.is_playing, use_viz, self._media_tint_hex, fg, dpr)
-                    if self._render_cache.get(wid) != key:
-                        self._render_cache[wid] = key
-                        if use_viz and item.eq_bars is not None:
-                            item.hide_icon()
-                            item.eq_bars.set_color(self._media_tint_hex if bool(self.config.get("reactive_media_tint", True)) else None)
-                            item.eq_bars.set_playing(ms.is_playing)
-                            item.eq_bars.show()
-                        else:
-                            if item.eq_bars is not None:
-                                item.eq_bars.set_playing(False)
-                                item.eq_bars.hide()
-                            item.set_pixmap(render_bar_icon_pixmap(icon_name, fg, dpr))
-                        item.set_text(label_txt)
-                    item.set_feature_on(ms.is_playing)
-                    item.setToolTip(f"{ms.app_name}: {raw_label}")
-                else:
-                    key = ("media_idle", fg, dpr)
-                    if self._render_cache.get(wid) != key:
-                        self._render_cache[wid] = key
-                        if item.eq_bars is not None:
-                            item.eq_bars.set_playing(False)
-                            item.eq_bars.hide()
-                        item.set_pixmap(render_bar_icon_pixmap("media_play", fg, dpr))
-                        item.set_text("")
-                    item.set_feature_on(False)
-                    item.setToolTip("Now Playing — click to open media controls")
+                if isinstance(item, NowPlayingBarWidget):
+                    item.configure(
+                        str(self.config.get("media_bar_style", "full")),
+                        bool(self.config.get("media_show_art", True)),
+                        bool(self.config.get("show_visualizer", True)),
+                        bool(self.config.get("media_scroll_title", True)),
+                    )
+                    item.update_state(self._media_state)
+                continue
 
             elif wid in ("bluetooth", "search", "control_center", "overflow"):
                 icon_map = {
@@ -1364,6 +1361,29 @@ class WinBarWindow(QWidget):
         self._muted = False
         self._refresh_all_visuals()
 
+    def _active_media_source(self):
+        return self._local_player if self._local_player.is_active else self._media_service
+
+    def _media_action(self, action: str) -> None:
+        src = self._active_media_source()
+        if action == "toggle":
+            src.toggle_play_pause()
+        elif action == "next":
+            src.next_track()
+        elif action == "prev":
+            src.prev_track()
+
+    def _on_media_wheel(self, delta_y: int) -> None:
+        mode = str(self.config.get("media_wheel_action", "volume"))
+        if mode == "skip":
+            self._media_action("next" if delta_y < 0 else "prev")
+        else:
+            step = 5 if delta_y > 0 else -5
+            if self._local_player.is_active:
+                self._local_player.set_volume(self._local_player.get_volume() + step)
+            else:
+                self._on_volume_wheel(delta_y)
+
     def _on_media_state_changed(self, state: MediaState) -> None:
         if state.is_playing and self._local_player.is_active:
             self._local_player.pause()
@@ -1412,7 +1432,7 @@ class WinBarWindow(QWidget):
             self._apply_live_sizing()
         if dirty & {"bar_style", "corner_style", "corner_radius", "blur_strength", "bar_opacity", "reserve_screen_space", "preset", "reactive_media_tint"}:
             self._reposition_and_blur()
-        if dirty & {"show_battery_percent", "clock_24h", "clock_show_weekday", "clock_show_date", "clock_show_seconds", "show_visualizer", "reactive_media_tint"}:
+        if dirty & {"show_battery_percent", "clock_24h", "clock_show_weekday", "clock_show_date", "clock_show_seconds", "show_visualizer", "reactive_media_tint", "media_bar_style", "media_show_art", "media_scroll_title"}:
             self._refresh_all_visuals()
         if "weather_unit" in dirty:
             self._weather_temp, self._weather_detail = load_cached_weather(str(self.config.get("weather_unit", "C")))
