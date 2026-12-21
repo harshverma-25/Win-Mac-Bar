@@ -1474,6 +1474,41 @@ class WinBarWindow(QWidget):
             return "hide_tray"
         return "none"
 
+    def _set_clip_flag(self, active: bool) -> None:
+        flag = CONFIG_DIR / "clip_active.flag"
+        try:
+            if active:
+                CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+                flag.write_text(str(os.getpid()), encoding="utf-8")
+                self._ensure_clip_watchdog()
+            else:
+                flag.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    def _ensure_clip_watchdog(self) -> None:
+        proc = getattr(self, "_tb_watchdog_proc", None)
+        if proc is not None and proc.poll() is None:
+            return
+        try:
+            pid_str = str(os.getpid())
+            if getattr(sys, "frozen", False):
+                cmd = [sys.executable, "--restore-watchdog", pid_str]
+            else:
+                py_exe = sys.executable
+                pythonw = os.path.join(os.path.dirname(py_exe), "pythonw.exe")
+                if os.path.exists(pythonw):
+                    py_exe = pythonw
+                cmd = [py_exe, os.path.abspath(sys.argv[0]), "--restore-watchdog", pid_str]
+            self._tb_watchdog_proc = subprocess.Popen(
+                cmd,
+                creationflags=0x08000000,
+                close_fds=True,
+                shell=False,
+            )
+        except Exception:
+            pass
+
     def _apply_taskbar_overrides(self) -> None:
         mode = self._taskbar_clip_mode()
         if not hasattr(self, "_tb_clip_event"):
@@ -1491,9 +1526,11 @@ class WinBarWindow(QWidget):
                 self._tb_clip_timer.stop()
                 self._tb_clip_stop = True
                 self._tb_clip_event.set()
+                self._set_clip_flag(False)
                 tb.restore_clip_region()
             else:
                 self._tb_clip_stop = False
+                self._set_clip_flag(True)
                 if self._tb_clip_thread is None or not self._tb_clip_thread.is_alive():
                     self._tb_clip_thread = threading.Thread(
                         target=self._taskbar_clip_loop, name="WinBar-TaskbarClip", daemon=True
@@ -1877,6 +1914,7 @@ class WinBarWindow(QWidget):
         if hasattr(self, "_tb_clip_timer"):
             self._tb_clip_timer.stop()
         # Always restore native Windows taskbar region on exit so user is never stuck without a tray
+        self._set_clip_flag(False)
         if self._taskbar_clip_mode() != "none":
             try:
                 from winbar.services import taskbar_service as tb

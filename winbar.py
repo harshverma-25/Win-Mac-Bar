@@ -11,6 +11,40 @@ import sys
 import threading
 from pathlib import Path
 
+
+def _run_restore_watchdog(parent_pid: int) -> int:
+    """Zero-CPU detached watchdog: restores Shell_TrayWnd region if WinBar is force-killed."""
+    SYNCHRONIZE = 0x00100000
+    INFINITE = 0xFFFFFFFF
+    kernel32 = ctypes.windll.kernel32
+    user32 = ctypes.windll.user32
+    h_proc = kernel32.OpenProcess(SYNCHRONIZE, False, int(parent_pid))
+    if h_proc:
+        try:
+            kernel32.WaitForSingleObject(h_proc, INFINITE)
+        finally:
+            kernel32.CloseHandle(h_proc)
+    flag = Path.home() / ".winbar" / "clip_active.flag"
+    if flag.exists():
+        try:
+            hwnd = user32.FindWindowW("Shell_TrayWnd", None)
+            if hwnd:
+                user32.SetWindowRgn(hwnd, None, True)
+        except Exception:
+            pass
+        try:
+            flag.unlink(missing_ok=True)
+        except Exception:
+            pass
+    return 0
+
+
+if __name__ == "__main__" and len(sys.argv) >= 3 and sys.argv[1] == "--restore-watchdog":
+    try:
+        raise SystemExit(_run_restore_watchdog(int(sys.argv[2])))
+    except ValueError:
+        raise SystemExit(1)
+
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QFontDatabase, QGuiApplication
 from PyQt6.QtWidgets import QApplication
