@@ -15,7 +15,7 @@ A clean, smooth **macOS-style top menu bar for Windows 11** built with Python an
 
 ## Download & Install (Recommended)
 1. Go to the [**Releases**](https://github.com/harshverma-25/Win-Mac-Bar/releases) page.
-2. Download **`WinBar-Setup-v1.0.4.exe`** (Windows installer with Start Menu shortcut, optional auto-start, and uninstaller) — or **`WinBar-Portable.exe`** (no install needed).
+2. Download **`WinBar-Setup-v2.0.0.exe`** (Windows installer with Start Menu shortcut, optional auto-start, and uninstaller) — or **`WinBar-Portable.exe`** (no install needed).
 3. Run it and enjoy! *(No Python required.)*
 
 ## Run from Source (Developers)
