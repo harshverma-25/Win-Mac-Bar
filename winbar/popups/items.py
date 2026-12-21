@@ -375,7 +375,7 @@ class ControlCenterPopup(MacPopup):
 
         sq_row = QHBoxLayout()
         sq_row.setSpacing(10)
-        sq_night = _CCSquareButton("kbd_brightness", "Night\nLight", tokens)
+        sq_night = _CCSquareButton("sun", "Night\nLight", tokens)
         sq_night.clicked.connect(lambda: (self.close(), open_windows_settings("ms-settings:nightlight")))
         sq_mirror = _CCSquareButton("screen_mirror", "Screen\nMirroring", tokens)
         sq_mirror.clicked.connect(lambda: (self.close(), launch_snip("projection")))

@@ -14,6 +14,12 @@ ABM_REMOVE = 0x00000001
 ABM_QUERYPOS = 0x00000002
 ABM_SETPOS = 0x00000003
 ABE_TOP = 1
+ABN_FULLSCREENAPP = 0x00000002
+WM_APPBAR_CALLBACK = 0x0400 + 211  # WM_USER + 211
+
+GA_ROOT = 2
+QUNS_RUNNING_D3D_FULL_SCREEN = 3
+QUNS_PRESENTATION_MODE = 4
 
 # DWM & Acrylic constants
 WCA_ACCENT_POLICY = 19
@@ -113,8 +119,18 @@ user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
 user32.GetForegroundWindow.argtypes = []
 user32.GetForegroundWindow.restype = wintypes.HWND
 
+user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+user32.GetAncestor.restype = wintypes.HWND
+
 user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
 user32.GetClassNameW.restype = ctypes.c_int
+
+try:
+    _sh_quns = shell32.SHQueryUserNotificationState
+    _sh_quns.argtypes = [ctypes.POINTER(ctypes.c_int)]
+    _sh_quns.restype = ctypes.c_long
+except AttributeError:
+    _sh_quns = None
 
 user32.IsIconic.argtypes = [wintypes.HWND]
 user32.IsIconic.restype = wintypes.BOOL
@@ -319,6 +335,7 @@ class AppBarController:
             abd = APPBARDATA()
             abd.cbSize = ctypes.sizeof(APPBARDATA)
             abd.hWnd = wintypes.HWND(self._hwnd)
+            abd.uCallbackMessage = WM_APPBAR_CALLBACK
             abd.uEdge = ABE_TOP
             if not self._registered:
                 shell32.SHAppBarMessage(ABM_NEW, ctypes.byref(abd))
@@ -348,41 +365,69 @@ class AppBarController:
             self._registered = False
 
 
-def is_foreground_fullscreen(ignore_hwnds: set[int] | None = None) -> bool:
-    """Return True if the active foreground window covers its entire monitor."""
+def is_foreground_fullscreen(
+    ignore_hwnds: set[int] | None = None,
+    bar_hwnd: int | None = None,
+) -> bool:
+    """Return True if the active foreground window covers WinBar's monitor (or exclusive D3D fullscreen)."""
     try:
         hwnd = user32.GetForegroundWindow()
         if not hwnd:
             return False
+        root = user32.GetAncestor(hwnd, GA_ROOT)
+        if root:
+            hwnd = root
         if ignore_hwnds and int(hwnd) in ignore_hwnds:
             return False
 
         buf = ctypes.create_unicode_buffer(64)
         user32.GetClassNameW(hwnd, buf, 64)
-        if buf.value in ("Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"):
+        if buf.value in (
+            "Progman",
+            "WorkerW",
+            "Shell_TrayWnd",
+            "Shell_SecondaryTrayWnd",
+            "NotifyIconOverflowWindow",
+            "MultitaskingViewFrame",
+        ):
             return False
 
         if user32.IsIconic(hwnd):
             return False
 
+        monitor = user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+        if not monitor:
+            return False
+        if bar_hwnd:
+            bar_mon = user32.MonitorFromWindow(wintypes.HWND(bar_hwnd), MONITOR_DEFAULTTONEAREST)
+            if bar_mon and bar_mon != monitor:
+                return False
+
+        # Exclusive D3D game or presentation fullscreen
+        if _sh_quns is not None:
+            qstate = ctypes.c_int(0)
+            if _sh_quns(ctypes.byref(qstate)) == 0 and qstate.value in (
+                QUNS_RUNNING_D3D_FULL_SCREEN,
+                QUNS_PRESENTATION_MODE,
+            ):
+                return True
+
         rect = RECT()
         if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
             return False
 
-        monitor = user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
-        if not monitor:
-            return False
         mi = MONITORINFO()
         mi.cbSize = ctypes.sizeof(MONITORINFO)
         if not user32.GetMonitorInfoW(monitor, ctypes.byref(mi)):
             return False
 
         m = mi.rcMonitor
+        tol = 2  # handle 1-2px rounding under fractional DPI scaling (e.g. 125%, 150%)
         return (
-            rect.left <= m.left
-            and rect.top <= m.top
-            and rect.right >= m.right
-            and rect.bottom >= m.bottom
+            rect.left <= m.left + tol
+            and rect.top <= m.top + tol
+            and rect.right >= m.right - tol
+            and rect.bottom >= m.bottom - tol
         )
     except Exception:
         return False

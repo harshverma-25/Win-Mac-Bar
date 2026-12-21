@@ -48,7 +48,9 @@ from PyQt6.QtWidgets import (
 )
 
 from winbar.appbar import (
+    ABN_FULLSCREENAPP,
     AppBarController,
+    WM_APPBAR_CALLBACK,
     apply_acrylic_blur,
     is_foreground_fullscreen,
     keep_behind,
@@ -445,6 +447,8 @@ class WinBarWindow(QWidget):
         self._timer_sec = 0
         self._timer_running = False
         self._hidden_by_fullscreen = False
+        self._adaptive_pending_dark: bool | None = None
+        self._adaptive_pending_count = 0
         self._poll_in_flight = False
         self._tick_count = 0
         self._hotkey_registered = False
@@ -533,9 +537,9 @@ class WinBarWindow(QWidget):
         t = self._tick_count
 
         self._update_active_app()
+        self._check_fullscreen()
         if t % 2 == 0:
             self._update_clock()
-            self._check_fullscreen()
             self._tick_timers()
         if t % 4 == 0:
             self._poll_fast()
@@ -657,6 +661,9 @@ class WinBarWindow(QWidget):
                         QTimer.singleShot(900, self._apply_taskbar_overrides)
                     elif msg.message == WM_HOTKEY and msg.wParam == HOTKEY_SPOTLIGHT_ID:
                         QTimer.singleShot(0, self._toggle_spotlight)
+                    elif msg.message == WM_APPBAR_CALLBACK and msg.wParam == ABN_FULLSCREENAPP:
+                        entering = bool(msg.lParam)
+                        QTimer.singleShot(0, lambda e=entering: self._on_shell_fullscreen(e))
         except Exception:
             pass
         return False, 0
@@ -803,7 +810,13 @@ class WinBarWindow(QWidget):
 
         if self._appbar is not None:
             if bool(self.config.get("reserve_screen_space", True)) and not self._hidden_by_fullscreen:
-                self._appbar.register(geo.x(), geo.y(), geo.width(), height + top_margin * 2)
+                # SHAppBarMessage expects physical screen pixels (Qt geometry is logical)
+                self._appbar.register(
+                    int(round(geo.x() * dpr)),
+                    int(round(geo.y() * dpr)),
+                    int(round(geo.width() * dpr)),
+                    int(round((height + top_margin * 2) * dpr)),
+                )
             else:
                 self._appbar.unregister()
 
@@ -1351,28 +1364,56 @@ class WinBarWindow(QWidget):
         set_brightness(self._brightness)
 
     def _check_adaptive_contrast(self) -> None:
-        if not bool(self.config.get("adaptive_contrast", False)) or self._hidden_by_fullscreen:
+        if not bool(self.config.get("adaptive_contrast", False)) or self._hidden_by_fullscreen or not self.isVisible():
+            self._adaptive_pending_dark = None
+            self._adaptive_pending_count = 0
             return
         if str(self.config.get("theme_mode", "auto")) != "auto":
+            return
+        # Never sample video frames or transition flashes during fullscreen
+        if is_foreground_fullscreen(self._fullscreen_ignore_hwnds(), bar_hwnd=int(self.winId())):
             return
         try:
             screen = QGuiApplication.primaryScreen()
             if not screen:
                 return
-            sample_y = self.geometry().bottom() + 4
-            pm = screen.grabWindow(0, 0, sample_y, min(640, screen.geometry().width()), 4)
+            sgeo = screen.geometry()
+            sample_y = min(sgeo.bottom() - 4, self.geometry().bottom() + 4)
+            sample_w = max(1, sgeo.width())
+            pm = screen.grabWindow(0, sgeo.x(), sample_y, sample_w, 4)
             img = pm.toImage()
             if img.isNull():
                 return
             w, h = img.width(), img.height()
-            step = max(1, w // 24)
+            step = max(1, w // 32)
             total = 0.0
             count = 0
             for x in range(0, w, step):
                 c = img.pixelColor(x, h // 2)
                 total += 0.2126 * c.red() + 0.7152 * c.green() + 0.0722 * c.blue()
                 count += 1
-            want_dark = (total / max(1, count)) < 138.0
+            lum = total / max(1, count)
+            # Hysteresis deadband prevents dark -> light -> dark flicker on video/mid-tone pages
+            cur_dark = self.tokens.is_dark
+            if cur_dark and lum > 175.0:
+                want_dark = False
+            elif not cur_dark and lum < 115.0:
+                want_dark = True
+            else:
+                self._adaptive_pending_dark = None
+                self._adaptive_pending_count = 0
+                return
+
+            if self._adaptive_pending_dark == want_dark:
+                self._adaptive_pending_count += 1
+            else:
+                self._adaptive_pending_dark = want_dark
+                self._adaptive_pending_count = 1
+            if self._adaptive_pending_count < 2:
+                return
+
+            self._adaptive_pending_dark = None
+            self._adaptive_pending_count = 0
             preset_id = str(self.config.get("preset", "adaptive_glass"))
             accent_pref = str(self.config.get("accent_color", "system"))
             target = build_tokens(preset_id, "dark" if want_dark else "light", accent_pref)
@@ -1381,46 +1422,14 @@ class WinBarWindow(QWidget):
         except Exception:
             pass
 
-    def _animate_bar_visibility(self, show: bool) -> None:
-        if self._fs_anim is not None:
-            self._fs_anim.stop()
-            self._fs_anim.deleteLater()
-        dur = scaled_ms(190)
-        if dur <= 0:
-            if show:
-                self.setWindowOpacity(1.0)
-                self.show()
-                self._reposition_and_blur()
-            else:
-                self._left_backdrop.hide()
-                self._right_backdrop.hide()
-                self.hide()
-            return
-        self._fs_anim = QPropertyAnimation(self, b"windowOpacity", self)
-        self._fs_anim.setDuration(dur)
-        self._fs_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
-        if show:
-            self.setWindowOpacity(0.0)
-            self.show()
-            self._reposition_and_blur()
-            self._fs_anim.setStartValue(0.0)
-            self._fs_anim.setEndValue(1.0)
-        else:
-            self._left_backdrop.hide()
-            self._right_backdrop.hide()
-            self._fs_anim.setStartValue(self.windowOpacity())
-            self._fs_anim.setEndValue(0.0)
-            self._fs_anim.finished.connect(self.hide)
-        self._fs_anim.start()
-
-    def _check_fullscreen(self) -> None:
-        if not bool(self.config.get("auto_hide_fullscreen", True)):
-            if self._hidden_by_fullscreen:
-                self._hidden_by_fullscreen = False
-                self._animate_bar_visibility(True)
-            return
-
+    def _fullscreen_ignore_hwnds(self) -> set[int]:
         ignore = {int(self.winId())}
+        for bd in (self._left_backdrop, self._right_backdrop):
+            try:
+                if bd.isVisible():
+                    ignore.add(int(bd.winId()))
+            except RuntimeError:
+                pass
         if self._popup_is_alive() and self._active_popup is not None:
             try:
                 if self._active_popup.isVisible():
@@ -1433,12 +1442,83 @@ class WinBarWindow(QWidget):
                     ignore.add(int(self._settings_win.winId()))
             except RuntimeError:
                 pass
+        return ignore
 
-        fs = is_foreground_fullscreen(ignore)
+    def _on_shell_fullscreen(self, entering: bool) -> None:
+        if not bool(self.config.get("auto_hide_fullscreen", True)):
+            return
+        if entering and not self._hidden_by_fullscreen:
+            self._close_active_popup()
+            self._hidden_by_fullscreen = True
+            self._animate_bar_visibility(False)
+        elif not entering and self._hidden_by_fullscreen:
+            self._check_fullscreen()
+
+    def _animate_bar_visibility(self, show: bool) -> None:
+        if self._fs_anim is not None:
+            try:
+                self._fs_anim.finished.disconnect()
+            except (TypeError, RuntimeError):
+                pass
+            self._fs_anim.stop()
+            self._fs_anim.deleteLater()
+            self._fs_anim = None
+        dur = scaled_ms(140)
+        if dur <= 0:
+            if show:
+                self.setWindowOpacity(1.0)
+                self.show()
+                self._reposition_and_blur()
+            else:
+                self._left_backdrop.hide()
+                self._right_backdrop.hide()
+                self.hide()
+            return
+        anim = QPropertyAnimation(self, b"windowOpacity", self)
+        anim.setDuration(dur)
+        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._fs_anim = anim
+        if show:
+            self.setWindowOpacity(0.0)
+            self.show()
+            self._reposition_and_blur()
+            anim.setStartValue(0.0)
+            anim.setEndValue(1.0)
+            anim.finished.connect(lambda: setattr(self, "_fs_anim", None) if self._fs_anim is anim else None)
+        else:
+            self._left_backdrop.hide()
+            self._right_backdrop.hide()
+            anim.setStartValue(self.windowOpacity())
+            anim.setEndValue(0.0)
+
+            def _finish_hide() -> None:
+                if self._fs_anim is anim:
+                    self._fs_anim = None
+                if self._hidden_by_fullscreen:
+                    self.hide()
+
+            anim.finished.connect(_finish_hide)
+            # Fail-safe in case Windows DWM skips the opacity animation finished signal
+            QTimer.singleShot(dur + 60, lambda: self.hide() if self._hidden_by_fullscreen and self.isVisible() else None)
+        anim.start()
+
+    def _check_fullscreen(self) -> None:
+        if not bool(self.config.get("auto_hide_fullscreen", True)):
+            if self._hidden_by_fullscreen:
+                self._hidden_by_fullscreen = False
+                self._animate_bar_visibility(True)
+            return
+
+        fs = is_foreground_fullscreen(self._fullscreen_ignore_hwnds(), bar_hwnd=int(self.winId()))
         if fs and not self._hidden_by_fullscreen:
             self._close_active_popup()
             self._hidden_by_fullscreen = True
             self._animate_bar_visibility(False)
+        elif fs and self._hidden_by_fullscreen and self.isVisible() and self._fs_anim is None:
+            # Ensure bar is actually hidden even if an earlier transition was interrupted
+            self._left_backdrop.hide()
+            self._right_backdrop.hide()
+            self.hide()
         elif not fs and self._hidden_by_fullscreen:
             self._hidden_by_fullscreen = False
             self._animate_bar_visibility(True)
@@ -1495,7 +1575,7 @@ class WinBarWindow(QWidget):
     def _on_theme_changed(self, tokens: MacThemeTokens) -> None:
         self.tokens = tokens
         self._render_cache.clear()
-        self._reposition_and_blur()
+        self._update_blur_only()
         self._refresh_all_visuals()
         if self._tray is not None:
             self._tray.setIcon(app_logo_icon("#FFFFFF" if tokens.is_dark else "#1D1D1F", 24))
@@ -1540,6 +1620,8 @@ class WinBarWindow(QWidget):
 
     def _update_blur_only(self) -> None:
         """Update DWM Acrylic blur & paint without re-registering desktop AppBar geometry."""
+        if self._hidden_by_fullscreen or not self.isVisible():
+            return
         style = str(self.config.get("bar_style", "floating"))
         opacity = float(self.config.get("bar_opacity", 0.48))
         blur = int(self.config.get("blur_strength", 78))
@@ -2039,6 +2121,9 @@ class WinBarWindow(QWidget):
             self._hotkey_registered = False
         if hasattr(self, "_scheduler"):
             self._scheduler.stop()
+        if self._fs_anim is not None:
+            self._fs_anim.stop()
+            self._fs_anim = None
         if hasattr(self, "theme_watcher") and hasattr(self.theme_watcher, "_timer"):
             self.theme_watcher._timer.stop()
         if self._tray is not None:
