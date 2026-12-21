@@ -1,3 +1,8 @@
 @echo off
-start "" "h:\Project\WinBar\.venv\Scripts\pythonw.exe" "h:\Project\WinBar\winbar.py"
-
+setlocal
+set "ROOT=%~dp0"
+if exist "%ROOT%.venv\Scripts\pythonw.exe" (
+  start "" "%ROOT%.venv\Scripts\pythonw.exe" "%ROOT%winbar.py"
+) else (
+  start "" pythonw.exe "%ROOT%winbar.py"
+)

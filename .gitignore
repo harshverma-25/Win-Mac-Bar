@@ -12,6 +12,7 @@ venv/
 dist/
 build/
 *.spec
+!WinBar.spec
 
 # Logs & temp
 *.log
