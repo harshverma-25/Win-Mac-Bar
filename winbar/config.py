@@ -67,6 +67,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "media_show_art": True,
     "media_scroll_title": True,
     "media_wheel_action": "volume",  # "volume" | "skip"
+    "spotlight_hotkey": "alt_space",  # "alt_space" | "ctrl_space"
+    "spotlight_files": True,
+    "spotlight_conversions": True,
+    "spotlight_clipboard": True,
+    "spotlight_recents": True,
     "popup_blur": False,
     "motion_mode": "expressive",  # "expressive" | "crisp" | "reduced"
     "preview_wallpaper": "aurora",  # "aurora" | "midnight" | "sunset" | "ocean" | "daylight"

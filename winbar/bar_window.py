@@ -8,6 +8,7 @@ import logging
 import os
 import subprocess
 import sys
+import threading
 import time
 from ctypes import wintypes
 from typing import Any, Callable
@@ -66,7 +67,6 @@ from winbar.popups.items import (
     CalendarPopup,
     ControlCenterPopup,
     OverflowPopup,
-    SearchPopup,
     UserPopup,
     VolumePopup,
     WifiPopup,
@@ -125,6 +125,7 @@ WM_TASKBAR_CREATED = int(_user32.RegisterWindowMessageW("TaskbarCreated"))
 WM_HOTKEY = 0x0312
 HOTKEY_SPOTLIGHT_ID = 1001
 MOD_ALT = 0x0001
+MOD_CONTROL = 0x0002
 MOD_NOREPEAT = 0x4000
 VK_SPACE = 0x20
 
@@ -592,7 +593,7 @@ class WinBarWindow(QWidget):
                     if msg.message == WM_TASKBAR_CREATED:
                         QTimer.singleShot(600, self._reposition_and_blur)
                     elif msg.message == WM_HOTKEY and msg.wParam == HOTKEY_SPOTLIGHT_ID:
-                        QTimer.singleShot(0, lambda: self._open_popup_for("search", self._items.get("search")))
+                        QTimer.singleShot(0, self._toggle_spotlight)
         except Exception:
             pass
         return False, 0
@@ -633,15 +634,19 @@ class WinBarWindow(QWidget):
         if self._appbar is None:
             self._appbar = AppBarController(hwnd)
         if not self._hotkey_registered:
-            try:
-                self._hotkey_registered = bool(
-                    _user32.RegisterHotKey(wintypes.HWND(hwnd), HOTKEY_SPOTLIGHT_ID, MOD_ALT | MOD_NOREPEAT, VK_SPACE)
-                )
-            except Exception:
-                self._hotkey_registered = False
+            self._register_spotlight_hotkey(hwnd)
         self._reposition_and_blur()
         # Lazy-start SMTC worker after the bar window is shown so startup stays instant
         QTimer.singleShot(250, self._media_service.start)
+        # Pre-build Spotlight app index on a background daemon thread ~1.1s after startup
+        QTimer.singleShot(
+            1100,
+            lambda: threading.Thread(
+                target=lambda: __import__("winbar.services.spotlight_service", fromlist=["ensure_app_index"]).ensure_app_index(),
+                name="WinBar-AppIndex",
+                daemon=True,
+            ).start(),
+        )
 
     def _current_radius(self) -> int:
         style = str(self.config.get("bar_style", "floating"))
@@ -1438,7 +1443,85 @@ class WinBarWindow(QWidget):
             self._weather_temp, self._weather_detail = load_cached_weather(str(self.config.get("weather_unit", "C")))
             self._refresh_all_visuals()
             self._poll_weather_async()
+        if "spotlight_hotkey" in dirty:
+            self._register_spotlight_hotkey(int(self.winId()))
+            if self._settings_is_alive() and self._settings_win is not None and hasattr(self._settings_win, "refresh_hotkey_status"):
+                self._settings_win.refresh_hotkey_status()
         self.update()
+
+    def _register_spotlight_hotkey(self, hwnd: int) -> None:
+        if self._hotkey_registered:
+            try:
+                _user32.UnregisterHotKey(wintypes.HWND(hwnd), HOTKEY_SPOTLIGHT_ID)
+            except Exception:
+                pass
+            self._hotkey_registered = False
+        hk = str(self.config.get("spotlight_hotkey", "alt_space"))
+        mod = MOD_CONTROL if hk == "ctrl_space" else MOD_ALT
+        try:
+            self._hotkey_registered = bool(
+                _user32.RegisterHotKey(wintypes.HWND(hwnd), HOTKEY_SPOTLIGHT_ID, mod | MOD_NOREPEAT, VK_SPACE)
+            )
+        except Exception:
+            self._hotkey_registered = False
+
+    def _toggle_spotlight(self) -> None:
+        if self._popup_is_alive() and self._active_popup_wid == "search":
+            self._close_active_popup()
+            return
+        self._open_popup_for("search", self._items.get("search"))
+
+    def _spotlight_play_music(self, query: str) -> None:
+        if self._media_service.state.is_playing:
+            self._media_service.pause()
+
+        def _search_and_play() -> None:
+            from winbar.services.local_player import search_local_music, search_youtube
+
+            hits = search_local_music(query, limit=1) or search_youtube(query, limit=1)
+            if hits:
+                track = hits[0]
+                QTimer.singleShot(0, lambda t=track: self._local_player.play_track(t, queue=[t]))
+
+        threading.Thread(target=_search_and_play, name="WinBar-SpotlightPlay", daemon=True).start()
+
+    def _build_spotlight_commands(self) -> list[tuple[str, str, str, str, Callable[[], None]]]:
+        from winbar.services.system_info import (
+            empty_recycle_bin,
+            lock_workstation,
+            open_windows_settings,
+            restart_pc,
+            shutdown_pc,
+            sleep_pc,
+        )
+
+        def _toggle_awake() -> None:
+            self._keep_awake = not self._keep_awake
+            self._keep_awake_sec = 0
+            set_keep_awake(self._keep_awake)
+            self._refresh_all_visuals()
+
+        def _toggle_theme() -> None:
+            target = "light" if self.tokens.is_dark else "dark"
+            self.config.update(theme_mode=target)
+
+        return [
+            ("lock", "Lock Screen", "Lock Windows immediately", "lock", lock_workstation),
+            ("sleep", "Sleep", "Put PC to sleep", "dnd", sleep_pc),
+            ("restart", "Restart PC", "Reboot Windows", "power", restart_pc),
+            ("shutdown", "Shut Down PC", "Power off Windows", "power", shutdown_pc),
+            ("settings", "WinBar Settings", "Open WinBar Preferences", "settings", self.open_settings),
+            ("reload", "Refresh WinBar", "Poll network, battery & audio now", "activity", lambda: (self._poll_fast(), self._poll_slow_async())),
+            ("theme dark light mode", "Switch to Light Mode" if self.tokens.is_dark else "Switch to Dark Mode", "Toggle WinBar appearance", "display", _toggle_theme),
+            ("dnd focus do not disturb", "Disable Do Not Disturb" if self._dnd_on else "Enable Do Not Disturb", "Toggle Windows Focus Assist", "dnd", self._toggle_dnd),
+            ("keep awake caffeine", "Disable Keep Awake" if self._keep_awake else "Enable Keep Awake", "Prevent screen sleep", "coffee", _toggle_awake),
+            ("mute unmute volume audio", "Unmute Audio" if self._muted else "Mute Audio", "Toggle system master mute", "volume_mute" if not self._muted else "volume_high", lambda: (self.volume_ctrl.toggle_mute(), self._poll_fast())),
+            ("wifi network", "Wi-Fi Settings", "Open Windows Wi-Fi settings", "wifi", lambda: open_windows_settings("ms-settings:network-wifi")),
+            ("bluetooth devices", "Bluetooth Settings", "Manage paired devices", "bluetooth", lambda: open_windows_settings("ms-settings:bluetooth")),
+            ("screenshot snip", "Take Screenshot", "Launch Windows Snipping Tool", "screenshot", lambda: open_windows_settings("ms-screenclip:")),
+            ("task manager", "Task Manager", "Monitor CPU, RAM & processes", "activity", lambda: subprocess.Popen(["taskmgr.exe"], shell=False)),
+            ("empty recycle bin trash", "Empty Recycle Bin", "Delete all items in Recycle Bin", "trash", empty_recycle_bin),
+        ]
 
     def _toggle_dnd(self) -> None:
         target = not self._dnd_on
@@ -1540,10 +1623,19 @@ class WinBarWindow(QWidget):
         elif wid == "user":
             popup = UserPopup(tok, on_open_settings=self.open_settings, enable_blur=p_blur)
         elif wid == "search":
-            popup = SearchPopup(
+            from winbar.ui.spotlight_popup import SpotlightPopup
+
+            hk_label = "Ctrl+Space" if str(self.config.get("spotlight_hotkey", "alt_space")) == "ctrl_space" else "Alt+Space"
+            popup = SpotlightPopup(
                 tok,
-                on_open_settings=self.open_settings,
-                on_reload=lambda: (self._poll_fast(), self._poll_slow_async()),
+                commands=self._build_spotlight_commands(),
+                clipboard_history=self._clipboard_history,
+                on_play_music=self._spotlight_play_music,
+                enable_files=bool(self.config.get("spotlight_files", True)),
+                enable_conversions=bool(self.config.get("spotlight_conversions", True)),
+                enable_clipboard=bool(self.config.get("spotlight_clipboard", True)),
+                enable_recents=bool(self.config.get("spotlight_recents", True)),
+                hotkey_hint=hk_label,
                 enable_blur=p_blur,
             )
         elif wid == "overflow":
@@ -1632,7 +1724,7 @@ class WinBarWindow(QWidget):
                 popup.closed.connect(_cleanup)  # type: ignore[attr-defined]
 
             if wid == "search":
-                popup.show_below(anchor_widget, center=True)  # type: ignore[attr-defined]
+                popup.show_spotlight_centered()  # type: ignore[attr-defined]
             else:
                 popup.show_below(anchor_widget)  # type: ignore[attr-defined]
 
@@ -1643,7 +1735,11 @@ class WinBarWindow(QWidget):
             return
         from winbar.settings_window import SettingsWindow
 
-        self._settings_win = SettingsWindow(self.config, self.theme_watcher)
+        self._settings_win = SettingsWindow(
+            self.config,
+            self.theme_watcher,
+            hotkey_status_fn=lambda: self._hotkey_registered,
+        )
         self._settings_win.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self._settings_win.destroyed.connect(lambda: setattr(self, "_settings_win", None))
         self._settings_win.show()

@@ -356,16 +356,21 @@ class _ZoneList(QListWidget):
 class SettingsWindow(QWidget):
     """Authentic macOS System Settings window for WinBar."""
 
+    _index_rebuilt = pyqtSignal(int)
+
     def __init__(
         self,
         config: ConfigManager,
         theme_watcher: ThemeWatcher,
+        hotkey_status_fn=None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.config = config
         self.theme_watcher = theme_watcher
+        self._hotkey_status_fn = hotkey_status_fn
         self.tokens = theme_watcher.tokens
+        self._index_rebuilt.connect(self._on_index_rebuilt)
         self._syncing_lists = False
         self._zone_lists: dict[str, _ZoneList] = {}
         self._switches: list[ToggleSwitch] = []
@@ -881,17 +886,112 @@ class SettingsWindow(QWidget):
 
         v.addWidget(self._section_title("SPOTLIGHT SEARCH"))
         c2 = self._new_card()
-        sp_w = QWidget()
-        sp_w.setStyleSheet("background: transparent;")
-        sl = QVBoxLayout(sp_w)
-        sl.setContentsMargins(16, 12, 16, 12)
-        sl.setSpacing(3)
-        sl.addWidget(_lbl("Global shortcut:  Alt + Space", 13, bold=True))
-        sl.addWidget(_lbl("Search installed apps, evaluate math (e.g. 480 * 1.18), or run lock, sleep, settings, and reload.", 11, muted=True))
-        c2.add_row(sp_w)
+        r_hk = self._combo_row(
+            "Global shortcut",
+            "Opens macOS-style Spotlight in the upper center of the screen.",
+            [("alt_space", "Alt + Space"), ("ctrl_space", "Ctrl + Space")],
+            str(self.config.get("spotlight_hotkey", "alt_space")),
+            lambda k: self.config.update(spotlight_hotkey=k),
+        )
+        c2.add_row(r_hk)
+        self._hk_status_lbl = _lbl("", 11, muted=True)
+        self._hk_status_lbl.setContentsMargins(16, 4, 16, 8)
+        c2.add_row(self._hk_status_lbl)
+        self.refresh_hotkey_status()
+        r_sf, _ = self._toggle_row(
+            "File & folder search",
+            "Search Desktop, Downloads, Documents, Music & Pictures.",
+            bool(self.config.get("spotlight_files", True)),
+            lambda ch: self.config.update(spotlight_files=ch),
+        )
+        c2.add_row(r_sf)
+        r_sc, _ = self._toggle_row(
+            "Unit & currency conversions",
+            "Try '10 km to mi', '100 f to c', or '100 usd to inr'.",
+            bool(self.config.get("spotlight_conversions", True)),
+            lambda ch: self.config.update(spotlight_conversions=ch),
+        )
+        c2.add_row(r_sc)
+        r_scb, _ = self._toggle_row(
+            "Clipboard history search",
+            "Type 'cb' or 'clip <text>' to search copied items.",
+            bool(self.config.get("spotlight_clipboard", True)),
+            lambda ch: self.config.update(spotlight_clipboard=ch),
+        )
+        c2.add_row(r_scb)
+        r_sr, _ = self._toggle_row(
+            "Show recent launches",
+            "Display your last 4 launched items when Spotlight is empty.",
+            bool(self.config.get("spotlight_recents", True)),
+            lambda ch: self.config.update(spotlight_recents=ch),
+        )
+        c2.add_row(r_sr)
+
+        act_w = QWidget()
+        act_w.setStyleSheet("background: transparent;")
+        al = QHBoxLayout(act_w)
+        al.setContentsMargins(16, 10, 16, 10)
+        al.setSpacing(8)
+        self._sp_status_lbl = _lbl("Search index & history", 12, muted=True)
+        al.addWidget(self._sp_status_lbl, 1)
+        rb_btn = QPushButton("Rebuild Index")
+        rb_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        rb_btn.setStyleSheet(self._btn_style())
+        rb_btn.clicked.connect(self._rebuild_spotlight_index)
+        cl_btn = QPushButton("Clear Recents")
+        cl_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        cl_btn.setStyleSheet(self._btn_style())
+        cl_btn.clicked.connect(self._clear_spotlight_history)
+        al.addWidget(rb_btn)
+        al.addWidget(cl_btn)
+        c2.add_row(act_w)
         v.addWidget(c2)
         v.addStretch()
         return scroll
+
+    def refresh_hotkey_status(self) -> None:
+        if not hasattr(self, "_hk_status_lbl") or sip.isdeleted(self._hk_status_lbl):
+            return
+        if self._hotkey_status_fn is None:
+            self._hk_status_lbl.hide()
+            return
+        ok = bool(self._hotkey_status_fn())
+        hk = "Ctrl + Space" if str(self.config.get("spotlight_hotkey", "alt_space")) == "ctrl_space" else "Alt + Space"
+        if ok:
+            self._hk_status_lbl.setText(f"●  {hk} is active and ready.")
+            self._hk_status_lbl.setStyleSheet("color: #30D158; background: transparent; font-size: 11px;")
+        else:
+            other = "Alt + Space" if hk == "Ctrl + Space" else "Ctrl + Space"
+            self._hk_status_lbl.setText(f"▲  {hk} is already grabbed by another app. Try {other}.")
+            self._hk_status_lbl.setStyleSheet("color: #FF9F0A; background: transparent; font-size: 11px;")
+        self._hk_status_lbl.show()
+
+    def _btn_style(self) -> str:
+        return (
+            "QPushButton { background: rgba(255,255,255,0.09); color: #FFFFFF; border: 1px solid rgba(255,255,255,0.12);"
+            " border-radius: 7px; padding: 5px 11px; font-size: 11px; font-weight: 500; }"
+            "QPushButton:hover { background: rgba(255,255,255,0.15); }"
+        )
+
+    def _rebuild_spotlight_index(self) -> None:
+        from winbar.services.spotlight_service import rebuild_app_index_async
+
+        if hasattr(self, "_sp_status_lbl") and not sip.isdeleted(self._sp_status_lbl):
+            self._sp_status_lbl.setText("Rebuilding app index…")
+        rebuild_app_index_async(on_done=lambda n: self._index_rebuilt.emit(n))
+
+    def _on_index_rebuilt(self, count: int) -> None:
+        if hasattr(self, "_sp_status_lbl") and not sip.isdeleted(self._sp_status_lbl):
+            self._sp_status_lbl.setText(f"Indexed {count} apps.")
+            QTimer.singleShot(2500, lambda: None if sip.isdeleted(self._sp_status_lbl) else self._sp_status_lbl.setText("Search index & history"))
+
+    def _clear_spotlight_history(self) -> None:
+        from winbar.services.spotlight_service import clear_history
+
+        clear_history()
+        if hasattr(self, "_sp_status_lbl") and not sip.isdeleted(self._sp_status_lbl):
+            self._sp_status_lbl.setText("Recent history cleared.")
+            QTimer.singleShot(2500, lambda: None if sip.isdeleted(self._sp_status_lbl) else self._sp_status_lbl.setText("Search index & history"))
 
     def _refresh_media_preview(self) -> None:
         if not hasattr(self, "_media_preview") or sip.isdeleted(self._media_preview):
