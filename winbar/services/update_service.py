@@ -189,3 +189,4 @@ def launch_in_place_update(downloaded_path: Path, mode: str) -> bool:
     except Exception as exc:
         logging.warning("Failed launching updater: %s", exc)
         return False
+
