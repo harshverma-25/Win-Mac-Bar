@@ -19,7 +19,7 @@
 
 | Full Desktop (Top Menu Bar + Floating Taskbar) |
 | :---: |
-| ![WinBar Desktop](assets/ss/Screenshot(315).png) |
+| ![WinBar Desktop](assets/ss/mainn.png) |
 
 | Menu Bar Close-Up | Settings Window |
 | :---: | :---: |
