@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import ctypes
 
-from PyQt6.QtCore import QEasingCurve, QEvent, QPoint, QPointF, QPropertyAnimation, QRect, QRectF, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QEasingCurve, QEvent, QParallelAnimationGroup, QPoint, QPointF, QPropertyAnimation, QRect, QRectF, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (
     QBrush,
     QColor,
@@ -49,8 +49,7 @@ class MacPopup(QWidget):
         self._enable_blur = enable_blur
         self._shadow_pad = 0 if enable_blur else 12
         self._ambient_hex: str | None = None
-        self._anim_opacity: QPropertyAnimation | None = None
-        self._anim_pos: QPropertyAnimation | None = None
+        self._anim_group: QParallelAnimationGroup | None = None
         self._closing = False
         self._animating_out = False
         self._allow_immediate_close = False
@@ -172,15 +171,50 @@ class MacPopup(QWidget):
         p.end()
 
     def _stop_anims(self) -> None:
-        for anim in (self._anim_opacity, self._anim_pos):
-            if anim is not None:
-                try:
-                    anim.stop()
-                    anim.deleteLater()
-                except RuntimeError:
-                    pass
-        self._anim_opacity = None
-        self._anim_pos = None
+        if self._anim_group is not None:
+            try:
+                self._anim_group.finished.disconnect()
+            except (TypeError, RuntimeError):
+                pass
+            try:
+                self._anim_group.stop()
+                self._anim_group.deleteLater()
+            except RuntimeError:
+                pass
+            self._anim_group = None
+
+    def _animate_open(self, start_pos: QPoint, end_pos: QPoint, open_ms: int = 220) -> None:
+        """Silky macOS-style synced glide + fade open animation (OutQuint momentum, zero bounce)."""
+        self._stop_anims()
+        dur_p = scaled_ms(open_ms)
+        dur_o = scaled_ms(int(open_ms * 0.78))
+        if dur_p <= 0 or dur_o <= 0:
+            self.move(end_pos)
+            self.setWindowOpacity(1.0)
+            return
+        group = QParallelAnimationGroup(self)
+        anim_o = QPropertyAnimation(self, b"windowOpacity", group)
+        anim_o.setDuration(dur_o)
+        anim_o.setStartValue(0.0)
+        anim_o.setEndValue(1.0)
+        anim_o.setEasingCurve(QEasingCurve.Type.OutCubic)
+
+        anim_p = QPropertyAnimation(self, b"pos", group)
+        anim_p.setDuration(dur_p)
+        anim_p.setStartValue(start_pos)
+        anim_p.setEndValue(end_pos)
+        anim_p.setEasingCurve(QEasingCurve.Type.OutQuint)
+
+        group.addAnimation(anim_o)
+        group.addAnimation(anim_p)
+        self._anim_group = group
+
+        def _done() -> None:
+            if self._anim_group is group:
+                self._anim_group = None
+
+        group.finished.connect(_done)
+        group.start()
 
     def _check_outside_click(self) -> None:
         if self._closing or not self.isVisible():
@@ -214,7 +248,7 @@ class MacPopup(QWidget):
         target_x = max(geo.left() + 6, min(geo.right() - self.width() - 6, target_x))
         target_y = bottom_pos.y() + 8 - sp
         end_pos = QPoint(target_x, target_y)
-        start_pos = QPoint(target_x, target_y - 10)
+        start_pos = QPoint(target_x, target_y - 12)
         self._end_pos = end_pos
 
         self._stop_anims()
@@ -222,10 +256,9 @@ class MacPopup(QWidget):
         self._animating_out = False
         self._allow_immediate_close = False
 
-        dur_o = scaled_ms(150)
-        dur_p = scaled_ms(185)
-        self.move(start_pos if dur_p > 0 else end_pos)
-        self.setWindowOpacity(0.0 if dur_o > 0 else 1.0)
+        dur_open = scaled_ms(220)
+        self.move(start_pos if dur_open > 0 else end_pos)
+        self.setWindowOpacity(0.0 if dur_open > 0 else 1.0)
         self.show()
         if self._enable_blur:
             hwnd = int(self.winId())
@@ -239,21 +272,7 @@ class MacPopup(QWidget):
             (_user32.GetAsyncKeyState(VK_LBUTTON) & 0x8000) or (_user32.GetAsyncKeyState(VK_RBUTTON) & 0x8000)
         )
         self._outside_timer.start()
-
-        if dur_o > 0:
-            self._anim_opacity = QPropertyAnimation(self, b"windowOpacity", self)
-            self._anim_opacity.setDuration(dur_o)
-            self._anim_opacity.setStartValue(0.0)
-            self._anim_opacity.setEndValue(1.0)
-            self._anim_opacity.setEasingCurve(QEasingCurve.Type.OutCubic)
-            self._anim_opacity.start()
-        if dur_p > 0:
-            self._anim_pos = QPropertyAnimation(self, b"pos", self)
-            self._anim_pos.setDuration(dur_p)
-            self._anim_pos.setStartValue(start_pos)
-            self._anim_pos.setEndValue(end_pos)
-            self._anim_pos.setEasingCurve(QEasingCurve.Type.OutCubic)
-            self._anim_pos.start()
+        self._animate_open(start_pos, end_pos, open_ms=220)
 
     def keyPressEvent(self, event) -> None:  # type: ignore[override]
         if event.key() == Qt.Key.Key_Escape:
@@ -300,31 +319,39 @@ class MacPopup(QWidget):
             event.ignore()
             return
 
-        # Smooth fast exit animation (105ms fade + slight slide up)
+        # Smooth responsive macOS exit (instant start on frame 1, gentle glide up + dissolve)
         self._closing = True
         self._animating_out = True
         self.closed.emit()
         self._stop_anims()
         event.ignore()
 
-        dur = scaled_ms(105)
-        self._anim_opacity = QPropertyAnimation(self, b"windowOpacity", self)
-        self._anim_opacity.setDuration(dur)
-        self._anim_opacity.setStartValue(self.windowOpacity())
-        self._anim_opacity.setEndValue(0.0)
-        self._anim_opacity.setEasingCurve(QEasingCurve.Type.InCubic)
+        dur = scaled_ms(135)
+        group = QParallelAnimationGroup(self)
 
-        self._anim_pos = QPropertyAnimation(self, b"pos", self)
-        self._anim_pos.setDuration(dur)
-        self._anim_pos.setStartValue(self.pos())
-        self._anim_pos.setEndValue(QPoint(self.pos().x(), self.pos().y() - 6))
-        self._anim_pos.setEasingCurve(QEasingCurve.Type.InCubic)
+        anim_o = QPropertyAnimation(self, b"windowOpacity", group)
+        anim_o.setDuration(dur)
+        anim_o.setStartValue(self.windowOpacity())
+        anim_o.setEndValue(0.0)
+        anim_o.setEasingCurve(QEasingCurve.Type.OutCubic)
+
+        anim_p = QPropertyAnimation(self, b"pos", group)
+        anim_p.setDuration(dur)
+        anim_p.setStartValue(self.pos())
+        anim_p.setEndValue(QPoint(self.pos().x(), self.pos().y() - 8))
+        anim_p.setEasingCurve(QEasingCurve.Type.OutCubic)
+
+        group.addAnimation(anim_o)
+        group.addAnimation(anim_p)
+        self._anim_group = group
 
         def _finish() -> None:
+            if self._anim_group is group:
+                self._anim_group = None
+            self.hide()
             self._allow_immediate_close = True
             self._animating_out = False
             self.close()
 
-        self._anim_opacity.finished.connect(_finish)
-        self._anim_opacity.start()
-        self._anim_pos.start()
+        group.finished.connect(_finish)
+        group.start()

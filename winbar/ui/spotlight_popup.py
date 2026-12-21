@@ -26,6 +26,7 @@ from PyQt6.QtWidgets import (
 from winbar.appbar import apply_acrylic_blur, set_window_rounded_region
 from winbar.icons import render_svg_icon, render_svg_pixmap
 from winbar.popups.base import MacPopup
+from winbar.ui.motion import scaled_ms
 from winbar.services.spotlight_service import (
     SpotlightResult,
     eval_currency_conversion,
@@ -284,11 +285,22 @@ class SpotlightPopup(MacPopup):
 
         self.adjustSize()
         screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
+        end_pos = self.pos()
         if screen is not None:
             geo = screen.availableGeometry()
             x = geo.left() + (geo.width() - self.width()) // 2
             y = geo.top() + int(geo.height() * 0.20)
-            self.move(QPoint(x, y))
+            end_pos = QPoint(x, y)
+        start_pos = QPoint(end_pos.x(), end_pos.y() - 14)
+
+        self._stop_anims()
+        self._closing = False
+        self._animating_out = False
+        self._allow_immediate_close = False
+
+        dur_open = scaled_ms(220)
+        self.move(start_pos if dur_open > 0 else end_pos)
+        self.setWindowOpacity(0.0 if dur_open > 0 else 1.0)
         self.show()
         if self._enable_blur:
             hwnd = int(self.winId())
@@ -298,6 +310,7 @@ class SpotlightPopup(MacPopup):
         self.raise_()
         self.activateWindow()
         self._outside_timer.start()
+        self._animate_open(start_pos, end_pos, open_ms=220)
         QTimer.singleShot(30, lambda: None if sip.isdeleted(self._inp) else self._inp.setFocus())
 
     # ------------------------------------------------------------------
