@@ -14,7 +14,7 @@ A clean, smooth **macOS-style top menu bar for Windows 11** built with Python an
 - **macOS System Settings–Style Preferences:** Sidebar pages (`Menu Bar`, `Taskbar`, `Appearance`, `Date & Time`, `Widgets`, `General`) with live mini-bar, Now Playing, and clock previews, drag-and-drop widget layout, and Import/Export config.
 
 ## Download & Install (Recommended)
-1. Go to the [**Releases**](https://github.com/harshverma-25/WinBar/releases) page.
+1. Go to the [**Releases**](https://github.com/harshverma-25/Win-Mac-Bar/releases) page.
 2. Download **`WinBar-Setup-v1.0.4.exe`** (Windows installer with Start Menu shortcut, optional auto-start, and uninstaller) — or **`WinBar-Portable.exe`** (no install needed).
 3. Run it and enjoy! *(No Python required.)*
 

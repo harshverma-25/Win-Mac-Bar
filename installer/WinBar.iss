@@ -2,7 +2,7 @@
 #define MyAppName "WinBar"
 #define MyAppVersion "1.0.4"
 #define MyAppPublisher "Harsh Verma"
-#define MyAppURL "https://github.com/harshverma-25/WinBar"
+#define MyAppURL "https://github.com/harshverma-25/Win-Mac-Bar"
 #define MyAppExeName "WinBar.exe"
 
 [Setup]

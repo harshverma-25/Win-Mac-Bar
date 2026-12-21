@@ -18,7 +18,7 @@ from typing import Callable
 from winbar import __version__
 from winbar.config import CONFIG_DIR
 
-GITHUB_RELEASES_API = "https://api.github.com/repos/harshverma-25/WinBar/releases/latest"
+GITHUB_RELEASES_API = "https://api.github.com/repos/harshverma-25/Win-Mac-Bar/releases/latest"
 UPDATE_STATE_FILE = CONFIG_DIR / "update_check.json"
 AUTO_CHECK_INTERVAL_SEC = 12 * 3600.0
 
@@ -117,7 +117,7 @@ def check_for_updates(timeout: float = 6.0) -> tuple[UpdateInfo | None, str]:
         info = UpdateInfo(
             version=tag.lstrip("vV"),
             tag=tag,
-            html_url=str(data.get("html_url") or "https://github.com/harshverma-25/WinBar/releases"),
+            html_url=str(data.get("html_url") or "https://github.com/harshverma-25/Win-Mac-Bar/releases"),
             notes=notes[:600],
             installer_url=installer_url,
             installer_name=installer_name,
