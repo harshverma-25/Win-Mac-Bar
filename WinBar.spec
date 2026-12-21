@@ -12,6 +12,7 @@ HIDDEN_IMPORTS = [
     "winbar.services.spotlight_service",
     "winbar.services.taskbar_service",
     "winbar.services.update_service",
+    "winbar.ui.update_dialog",
     "winbar.ui.spotlight_popup",
     "winbar.ui.media_popup",
     "winbar.ui.media_bar",

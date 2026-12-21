@@ -103,6 +103,7 @@ class _SidebarNav(QWidget):
         self._idx = 0
         self._pill_y = 0.0
         self._hover_idx = -1
+        self._badge_indices: set[int] = set()
         self._row_h = 30.0
         self._gap = 2.0
         self.setFixedHeight(int(len(items) * (self._row_h + self._gap)))
@@ -122,6 +123,13 @@ class _SidebarNav(QWidget):
 
     def set_tokens(self, tokens: MacThemeTokens) -> None:
         self._tokens = tokens
+        self.update()
+
+    def set_badge(self, idx: int, visible: bool) -> None:
+        if visible:
+            self._badge_indices.add(idx)
+        else:
+            self._badge_indices.discard(idx)
         self.update()
 
     def set_current(self, idx: int) -> None:
@@ -192,6 +200,10 @@ class _SidebarNav(QWidget):
             p.setFont(f)
             p.setPen(QColor("#FFFFFF") if t.is_dark else QColor("#1D1D1F"))
             p.drawText(QRectF(33, ry, self.width() - 38, self._row_h), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, label)
+            if i in self._badge_indices:
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QColor(t.accent_blue))
+                p.drawEllipse(QRectF(self.width() - 18, ry + (self._row_h - 8) / 2, 8, 8))
         p.end()
 
 
@@ -420,6 +432,7 @@ class SettingsWindow(QWidget):
             ("General", "settings"),
         ]
         self._nav = _SidebarNav(nav_items, self.tokens)
+        self._nav.set_badge(5, available_update is not None)
         self._nav.pageChanged.connect(self._switch_page)
         sb.addWidget(self._nav)
         sb.addStretch()
@@ -1598,6 +1611,8 @@ class SettingsWindow(QWidget):
         if not hasattr(self, "_upd_sub") or sip.isdeleted(self._upd_sub):
             return
         self._available_update = info
+        if hasattr(self, "_nav") and not sip.isdeleted(self._nav):
+            self._nav.set_badge(5, info is not None)
         if info is not None:
             from winbar.services.update_service import detect_install_mode
 

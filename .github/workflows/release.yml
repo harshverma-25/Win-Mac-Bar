@@ -43,6 +43,7 @@ jobs:
             --hidden-import winbar.services.spotlight_service `
             --hidden-import winbar.services.taskbar_service `
             --hidden-import winbar.services.update_service `
+            --hidden-import winbar.ui.update_dialog `
             --hidden-import winbar.ui.spotlight_popup `
             --hidden-import winbar.ui.media_popup `
             --hidden-import winbar.ui.media_bar `

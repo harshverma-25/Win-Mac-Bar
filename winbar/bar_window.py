@@ -464,6 +464,8 @@ class WinBarWindow(QWidget):
         self._last_closed_wid: str | None = None
         self._last_closed_at: float = 0.0
         self._settings_win: QWidget | None = None
+        self._update_dialog: QWidget | None = None
+        self._pending_update_popup = False
         self._appbar: AppBarController | None = None
         self._items: dict[str, BarItem] = {}
         self._render_cache: dict[str, Any] = {}
@@ -586,10 +588,8 @@ class WinBarWindow(QWidget):
             return
 
         def _worker() -> None:
-            from winbar.services.update_service import check_for_updates, should_auto_check
+            from winbar.services.update_service import check_for_updates
 
-            if not manual and not should_auto_check():
-                return
             info, msg = check_for_updates()
             if not sip.isdeleted(self):
                 try:
@@ -599,16 +599,42 @@ class WinBarWindow(QWidget):
 
         threading.Thread(target=_worker, name="WinBar-UpdateCheck", daemon=True).start()
 
+    def _show_update_dialog(self, info) -> None:
+        if info is None:
+            return
+        if self._update_dialog is not None and not sip.isdeleted(self._update_dialog):
+            try:
+                self._update_dialog.show()
+                self._update_dialog.raise_()
+                self._update_dialog.activateWindow()
+                return
+            except RuntimeError:
+                self._update_dialog = None
+        from winbar.ui.update_dialog import UpdateDialog
+
+        dlg = UpdateDialog(info, self.tokens, on_apply_update=self._apply_downloaded_update)
+        self._update_dialog = dlg
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+
     def _on_update_checked(self, info, msg: str, manual: bool) -> None:
+        from winbar.services.update_service import should_show_popup
+
         if info is not None:
             self._available_update = info
-            if self._tray is not None:
-                self._tray.showMessage(
-                    f"WinBar {info.tag} Available",
-                    "Click here or open Settings → General to update in-place.",
-                    QSystemTrayIcon.MessageIcon.Information,
-                    6000,
-                )
+            if manual or should_show_popup(info):
+                if self._tray is not None:
+                    self._tray.showMessage(
+                        f"WinBar {info.tag} Available",
+                        "Click here or update from the popup window.",
+                        QSystemTrayIcon.MessageIcon.Information,
+                        6000,
+                    )
+                if self._hidden_by_fullscreen:
+                    self._pending_update_popup = True
+                else:
+                    self._show_update_dialog(info)
         elif manual and self._tray is not None:
             self._tray.showMessage("WinBar Updates", msg, QSystemTrayIcon.MessageIcon.Information, 3500)
         if self._settings_is_alive() and self._settings_win is not None and hasattr(self._settings_win, "on_update_result"):
@@ -1545,6 +1571,10 @@ class WinBarWindow(QWidget):
             logging.info("Fullscreen EXIT (poll): %s", describe_foreground_window())
             self._hidden_by_fullscreen = False
             self._animate_bar_visibility(True)
+            if self._pending_update_popup and self._available_update is not None:
+                self._pending_update_popup = False
+                info = self._available_update
+                QTimer.singleShot(600, lambda i=info: self._show_update_dialog(i))
 
     def _on_volume_wheel(self, delta_y: int) -> None:
         step = 4 if delta_y > 0 else -4
@@ -2188,6 +2218,11 @@ class WinBarWindow(QWidget):
             self._fs_anim = None
         if hasattr(self, "theme_watcher") and hasattr(self.theme_watcher, "_timer"):
             self.theme_watcher._timer.stop()
+        if self._update_dialog is not None and not sip.isdeleted(self._update_dialog):
+            try:
+                self._update_dialog.close()
+            except RuntimeError:
+                pass
         if self._tray is not None:
             self._tray.hide()
         if self._appbar is not None:

@@ -59,24 +59,48 @@ def detect_install_mode() -> str:
     return "portable"
 
 
-def should_auto_check() -> bool:
+def _read_state() -> dict:
     try:
         if UPDATE_STATE_FILE.exists():
             raw = json.loads(UPDATE_STATE_FILE.read_text(encoding="utf-8-sig"))
-            last = float(raw.get("last_check", 0.0))
-            if (time.time() - last) < AUTO_CHECK_INTERVAL_SEC:
-                return False
+            if isinstance(raw, dict):
+                return raw
     except Exception:
         pass
-    return True
+    return {}
+
+
+def _write_state(data: dict) -> None:
+    try:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        UPDATE_STATE_FILE.write_text(json.dumps(data), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def get_skipped_version() -> str:
+    return str(_read_state().get("skipped_version") or "").strip()
+
+
+def set_skipped_version(tag: str) -> None:
+    state = _read_state()
+    state["skipped_version"] = str(tag or "").strip()
+    _write_state(state)
+
+
+def should_show_popup(info: UpdateInfo) -> bool:
+    return bool(info.tag) and info.tag != get_skipped_version()
+
+
+def should_auto_check() -> bool:
+    last = float(_read_state().get("last_check", 0.0) or 0.0)
+    return (time.time() - last) >= AUTO_CHECK_INTERVAL_SEC
 
 
 def _record_check_time() -> None:
-    try:
-        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-        UPDATE_STATE_FILE.write_text(json.dumps({"last_check": time.time()}), encoding="utf-8")
-    except Exception:
-        pass
+    state = _read_state()
+    state["last_check"] = time.time()
+    _write_state(state)
 
 
 def check_for_updates(timeout: float = 6.0) -> tuple[UpdateInfo | None, str]:
