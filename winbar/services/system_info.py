@@ -793,23 +793,51 @@ def get_system_stats_text() -> str:
         return "CPU --%  RAM --%"
 
 
-def get_system_stats_detail() -> dict[str, str]:
-    """Return detailed CPU, RAM, and primary disk stats for the popover."""
+def get_system_stats_detail() -> dict:
+    """Return detailed CPU, RAM, and multi-drive storage stats for the popover."""
     try:
         import psutil
 
         cpu = _sample_cpu_percent()
         vm = psutil.virtual_memory()
-        drive = os.environ.get("SystemDrive", "C:") + "\\"
-        du = psutil.disk_usage(drive)
+        drives: list[tuple[str, str, float]] = []
+        tot_bytes = 0
+        used_bytes = 0
+        seen_devs: set[str] = set()
+        for part in psutil.disk_partitions(all=False):
+            if "cdrom" in (part.opts or "").lower() or not part.fstype:
+                continue
+            dev_key = part.mountpoint.rstrip("\\").upper()
+            if dev_key in seen_devs:
+                continue
+            seen_devs.add(dev_key)
+            try:
+                du = psutil.disk_usage(part.mountpoint)
+                if du.total <= 0:
+                    continue
+                tot_bytes += du.total
+                used_bytes += du.used
+                drives.append((dev_key, f"{du.free / (1024**3):.1f} GB free of {du.total / (1024**3):.0f} GB", float(du.percent)))
+            except Exception:
+                continue
+        if not drives:
+            drive = os.environ.get("SystemDrive", "C:") + "\\"
+            du = psutil.disk_usage(drive)
+            tot_bytes = du.total
+            used_bytes = du.used
+            drives.append((drive.rstrip("\\"), f"{du.free / (1024**3):.1f} GB free of {du.total / (1024**3):.0f} GB", float(du.percent)))
+        total_pct = (used_bytes / tot_bytes * 100.0) if tot_bytes > 0 else 0.0
+        primary_txt = f"{drives[0][1]} ({drives[0][0]})"
         return {
             "cpu": f"{cpu}%",
             "ram": f"{int(round(vm.percent))}%  ({vm.used / (1024**3):.1f} / {vm.total / (1024**3):.1f} GB)",
-            "disk": f"{du.free / (1024**3):.1f} GB free of {du.total / (1024**3):.0f} GB ({drive.rstrip(chr(92))})",
+            "disk": primary_txt,
+            "disk_pct": round(total_pct, 1),
+            "drives": drives,
             "procs": str(len(psutil.pids())),
         }
     except Exception:
-        return {"cpu": "--", "ram": "--", "disk": "--", "procs": "--"}
+        return {"cpu": "--", "ram": "--", "disk": "--", "disk_pct": 0.0, "drives": [], "procs": "--"}
 
 
 def get_network_traffic_detail() -> tuple[str, dict[str, str]]:

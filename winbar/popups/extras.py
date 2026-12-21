@@ -483,14 +483,22 @@ class SystemStatsPopup(MacPopup):
         gl.setSpacing(6)
         gl.addWidget(RingGauge("CPU", _parse_pct(d["cpu"]), tokens.accent_blue, tokens, size=68))
         gl.addWidget(RingGauge("Memory", _parse_pct(d["ram"]), tokens.accent_purple, tokens, size=68))
-        gl.addWidget(RingGauge("Disk", _parse_pct(d["disk"]), tokens.accent_green, tokens, size=68))
+        disk_pct = float(d.get("disk_pct", _parse_pct(d["disk"])))
+        gl.addWidget(RingGauge("Storage", disk_pct, tokens.accent_green, tokens, size=68))
         self.body.addWidget(gauges)
 
         detail_card = GlassCard(tokens, radius=12)
         dl = QVBoxLayout(detail_card)
         dl.setContentsMargins(12, 8, 12, 8)
         dl.setSpacing(4)
-        for k, v in (("CPU", d["cpu"]), ("Memory", d["ram"]), ("Disk", d["disk"])):
+        rows: list[tuple[str, str]] = [("CPU", d["cpu"]), ("Memory", d["ram"])]
+        drives = d.get("drives") or []
+        if drives:
+            for drv, desc, pct in drives[:4]:
+                rows.append((f"Disk {drv}", f"{int(round(pct))}% · {desc}"))
+        else:
+            rows.append(("Disk", d["disk"]))
+        for k, v in rows:
             row = QHBoxLayout()
             row.addWidget(_label(k, tokens.fg_muted, 11))
             row.addStretch()
