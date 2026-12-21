@@ -276,7 +276,10 @@ class MediaService(QObject):
 
             def _on_mgr_change(_sender, _args) -> None:
                 if self._loop and self._loop.is_running() and not self._stopping:
-                    self._loop.call_soon_threadsafe(lambda: asyncio.create_task(self._refresh_async()))
+                    try:
+                        self._loop.call_soon_threadsafe(lambda: asyncio.create_task(self._refresh_async()))
+                    except RuntimeError:
+                        pass
 
             tok_cur = self._manager.add_current_session_changed(_on_mgr_change)
             tok_ses = self._manager.add_sessions_changed(_on_mgr_change)
@@ -305,7 +308,10 @@ class MediaService(QObject):
     def _bind_session_handlers(self, session: Any) -> None:
         def _on_session_event(_sender, _args) -> None:
             if self._loop and self._loop.is_running() and not self._stopping:
-                self._loop.call_soon_threadsafe(lambda: asyncio.create_task(self._refresh_async()))
+                try:
+                    self._loop.call_soon_threadsafe(lambda: asyncio.create_task(self._refresh_async()))
+                except RuntimeError:
+                    pass
 
         try:
             self._session_tokens = [
@@ -400,9 +406,10 @@ class MediaService(QObject):
             album = (props.album_title or "").strip() if props is not None else ""
 
             track_key = (chosen_id, title, artist)
-            if track_key != self._last_thumb_key:
+            thumb_ref = props.thumbnail if props is not None else None
+            if track_key != self._last_thumb_key or (self._last_thumb_bytes is None and thumb_ref is not None):
                 self._last_thumb_key = track_key
-                self._last_thumb_bytes = await self._read_thumbnail_bytes(props.thumbnail if props is not None else None)
+                self._last_thumb_bytes = await self._read_thumbnail_bytes(thumb_ref)
 
             new_state = MediaState(
                 has_session=bool(title or artist or is_playing),

@@ -285,6 +285,10 @@ class MediaPopup(MacPopup):
 
         self._search_results_ready.connect(self._populate_search_results)
         self._thumb_loaded.connect(self._apply_result_thumb)
+        self._local_search_timer = QTimer(self)
+        self._local_search_timer.setSingleShot(True)
+        self._local_search_timer.setInterval(120)
+        self._local_search_timer.timeout.connect(self._run_local_preview_search)
 
         if self._svc is not None:
             self._svc.state_changed.connect(self._refresh_from_sources)
@@ -476,12 +480,19 @@ class MediaPopup(MacPopup):
     def _on_search_text_changed(self, text: str) -> None:
         q = text.strip()
         if not q:
+            self._local_search_timer.stop()
             self._search_seq += 1
             _clear_box(self._results_box)
             self._result_thumb_labels.clear()
             self.adjustSize()
             return
-        # Instant local match preview while typing (YouTube runs on Enter)
+        # Debounced local match preview while typing (YouTube runs on Enter)
+        self._local_search_timer.start()
+
+    def _run_local_preview_search(self) -> None:
+        q = self._search_inp.text().strip()
+        if not q or sip.isdeleted(self):
+            return
         from winbar.services.local_player import search_local_music
 
         hits = search_local_music(q, limit=4)
@@ -853,7 +864,7 @@ class MediaPopup(MacPopup):
             sb = _SeekBar(self.tokens)
             sb.set_duration(state.duration)
             sb.set_ratio(state.position / state.duration)
-            sb.seek_requested.connect(lambda frac, dur=state.duration: ctrl_src.seek(frac * dur) if ctrl_src else None)
+            sb.seek_requested.connect(lambda frac: ctrl_src.seek(frac * self._cur_duration) if (ctrl_src and self._cur_duration > 0) else None)
             self._seek_bar = sb
             self._player_box.addWidget(sb)
 
@@ -950,14 +961,14 @@ class MediaPopup(MacPopup):
         if self._local is None:
             return
         on = self._local.toggle_shuffle()
-        btn.setIcon(render_svg_icon("shuffle", self.tokens.accent_blue if on else self.tokens.fg, 15))
+        btn.setIcon(render_svg_icon("shuffle", self.tokens.accent_blue if on else self.tokens.fg, 16))
 
     def _cycle_repeat(self, btn: QPushButton) -> None:
         if self._local is None:
             return
         mode = self._local.cycle_repeat()
         ic = "repeat_one" if mode == "one" else "repeat"
-        btn.setIcon(render_svg_icon(ic, self.tokens.accent_blue if mode != "off" else self.tokens.fg, 15))
+        btn.setIcon(render_svg_icon(ic, self.tokens.accent_blue if mode != "off" else self.tokens.fg, 16))
         btn.setToolTip(f"Repeat: {mode.title()}")
 
     # ------------------------------------------------------------------
@@ -984,12 +995,15 @@ class MediaPopup(MacPopup):
         lay.addLayout(hdr)
 
         cur_idx = self._local.queue_index
+        cur_playing = bool(self._local.is_active and self._local.state.is_playing)
         for i, tr in enumerate(self._local.queue):
             is_cur = i == cur_idx
             row = QHBoxLayout()
             row.setSpacing(4)
-            btn = QPushButton(f"  {_elide(tr.title, 225, 11)}")
-            btn.setIcon(render_svg_icon("media_pause" if is_cur else "music_note", self.tokens.accent_blue if is_cur else self.tokens.fg, 12))
+            cur_ic = ("transport_pause" if cur_playing else "transport_play") if is_cur else "music_note"
+            dur_sfx = f"   {format_duration(tr.duration)}" if tr.duration > 0 else ""
+            btn = QPushButton(f"  {_elide(tr.title, 200, 11)}{dur_sfx}")
+            btn.setIcon(render_svg_icon(cur_ic, self.tokens.accent_blue if is_cur else self.tokens.fg, 12))
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             bg = "rgba(10, 132, 255, 0.16)" if is_cur else "transparent"
             btn.setStyleSheet(
@@ -1042,14 +1056,18 @@ class MediaPopup(MacPopup):
         hdr.addWidget(shuf)
         lay.addLayout(hdr)
 
+        cur_ref = self._local.current_track.ref if (self._local is not None and self._local.current_track) else ""
         for tr in tracks:
+            is_cur = tr.ref == cur_ref
             b = QPushButton(f"  {_elide(tr.title, 250, 11)}")
-            b.setIcon(render_svg_icon("music_note", self.tokens.fg, 12))
+            b.setIcon(render_svg_icon("music_note", self.tokens.accent_blue if is_cur else self.tokens.fg, 12))
             b.setToolTip(f"{tr.title} — {tr.artist}")
             b.setCursor(Qt.CursorShape.PointingHandCursor)
+            bg = "rgba(10, 132, 255, 0.16)" if is_cur else "transparent"
             b.setStyleSheet(
-                f"QPushButton {{ background: transparent; color: {self.tokens.fg}; border: none;"
-                f" border-radius: 7px; padding: 5px 8px; text-align: left; font-size: 11px; }}"
+                f"QPushButton {{ background: {bg}; color: {self.tokens.accent_blue if is_cur else self.tokens.fg};"
+                f" border: none; border-radius: 7px; padding: 5px 8px; text-align: left; font-size: 11px;"
+                f" font-weight: {'600' if is_cur else '400'}; }}"
                 f"QPushButton:hover {{ background: {self.tokens.pill_hover}; }}"
             )
             b.clicked.connect(lambda _c=False, track=tr: self._play_music_track(track, queue=tracks))
