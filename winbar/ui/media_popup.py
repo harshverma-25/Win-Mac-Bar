@@ -187,11 +187,13 @@ class MediaPopup(MacPopup):
         media_service=None,
         local_player=None,
         enable_blur: bool = False,
+        on_dismiss=None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(tokens, width=360, parent=parent, enable_blur=enable_blur)
         self._svc = media_service
         self._local = local_player
+        self._on_dismiss = on_dismiss
         self._thumb_cache_key: tuple[str, str, str] | None = None
         self._thumb_cache_pm: QPixmap | None = None
         self._search_results: list = []
@@ -795,6 +797,34 @@ class MediaPopup(MacPopup):
         meta.addLayout(status_row)
         meta.addStretch()
         hdr.addLayout(meta, 1)
+
+        # Dismiss (×) button: clears current song from bar without touching Recently Played
+        dismiss_col = QVBoxLayout()
+        dismiss_col.setContentsMargins(0, 0, 0, 0)
+        dismiss_btn = QPushButton()
+        dismiss_btn.setIcon(render_svg_icon("close_x", self.tokens.fg_muted, 11))
+        dismiss_btn.setFixedSize(22, 22)
+        dismiss_btn.setToolTip("Remove from menu bar (keeps Recently Played)")
+        dismiss_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        dismiss_btn.setStyleSheet(
+            f"QPushButton {{ background: transparent; border: none; border-radius: 6px; }}"
+            f"QPushButton:hover {{ background: {self.tokens.pill_hover}; }}"
+        )
+
+        def _do_dismiss() -> None:
+            if callable(self._on_dismiss):
+                self._on_dismiss()
+            elif self._local is not None and self._local.is_active:
+                self._local.stop()
+            self._reset_player_refs()
+            self._rendered_mode = ""
+            self._render_empty()
+            self.adjustSize()
+
+        dismiss_btn.clicked.connect(_do_dismiss)
+        dismiss_col.addWidget(dismiss_btn)
+        dismiss_col.addStretch()
+        hdr.addLayout(dismiss_col)
         self._player_box.addWidget(hero)
 
         # Inline actionable error bar (Retry / Skip)

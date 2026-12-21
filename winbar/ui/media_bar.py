@@ -239,6 +239,7 @@ class NowPlayingBarWidget(QWidget):
     play_pause_clicked = pyqtSignal()
     next_clicked = pyqtSignal()
     prev_clicked = pyqtSignal()
+    dismiss_clicked = pyqtSignal()
     wheel_scrolled = pyqtSignal(int)
 
     def __init__(self, tokens: MacThemeTokens, parent: QWidget | None = None) -> None:
@@ -268,15 +269,19 @@ class NowPlayingBarWidget(QWidget):
         self._prev_btn = _MiniBarBtn("media_prev", tokens, icon_px=13, parent=self)
         self._play_btn = _MiniBarBtn("transport_play", tokens, icon_px=13, parent=self)
         self._next_btn = _MiniBarBtn("media_next", tokens, icon_px=13, parent=self)
+        self._dismiss_btn = _MiniBarBtn("close_x", tokens, icon_px=10, parent=self)
+        self._dismiss_btn.setFixedSize(18, 18)
+        self._dismiss_btn.setToolTip("Hide current song from menu bar")
         self._prev_btn.clicked.connect(self.prev_clicked.emit)
         self._play_btn.clicked.connect(self.play_pause_clicked.emit)
         self._next_btn.clicked.connect(self.next_clicked.emit)
+        self._dismiss_btn.clicked.connect(self.dismiss_clicked.emit)
 
         self._idle_btn = _MiniBarBtn("music_note", tokens, icon_px=14, parent=self)
         self._idle_btn.setFixedSize(20, 20)
         self._idle_btn.clicked.connect(lambda: self.popup_requested.emit(self))
 
-        for w in (self._idle_btn, self._disc, self._eq, self._title, self._prev_btn, self._play_btn, self._next_btn):
+        for w in (self._idle_btn, self._disc, self._eq, self._title, self._prev_btn, self._play_btn, self._next_btn, self._dismiss_btn):
             self._lay.addWidget(w)
 
         self._apply_visibility()
@@ -287,7 +292,7 @@ class NowPlayingBarWidget(QWidget):
         self._eq.set_tokens(tokens)
         self._eq.set_color(tokens.fg)
         self._title.set_tokens(tokens)
-        for b in (self._idle_btn, self._prev_btn, self._play_btn, self._next_btn):
+        for b in (self._idle_btn, self._prev_btn, self._play_btn, self._next_btn, self._dismiss_btn):
             b.set_tokens(tokens)
         self.update()
 
@@ -336,6 +341,7 @@ class NowPlayingBarWidget(QWidget):
             self._prev_btn.setVisible(show_ctrls)
             self._play_btn.setVisible(show_ctrls)
             self._next_btn.setVisible(show_ctrls)
+            self._dismiss_btn.hide()
             self.update()
             return
 
@@ -348,6 +354,7 @@ class NowPlayingBarWidget(QWidget):
             self._prev_btn.hide()
             self._play_btn.hide()
             self._next_btn.hide()
+            self._dismiss_btn.hide()
         elif m == "controls":
             self._disc.hide()
             self._eq.hide()
@@ -355,6 +362,7 @@ class NowPlayingBarWidget(QWidget):
             self._prev_btn.show()
             self._play_btn.show()
             self._next_btn.show()
+            self._dismiss_btn.hide()
         elif m == "compact":
             self._disc.setVisible(self._show_art)
             self._eq.setVisible(self._show_viz)
@@ -362,6 +370,7 @@ class NowPlayingBarWidget(QWidget):
             self._prev_btn.hide()
             self._play_btn.hide()
             self._next_btn.hide()
+            self._dismiss_btn.show()
         else:  # "full"
             self._disc.setVisible(self._show_art)
             self._eq.setVisible(self._show_viz)
@@ -369,6 +378,7 @@ class NowPlayingBarWidget(QWidget):
             self._prev_btn.show()
             self._play_btn.show()
             self._next_btn.show()
+            self._dismiss_btn.show()
         self.update()
 
     def enterEvent(self, event) -> None:  # type: ignore[override]

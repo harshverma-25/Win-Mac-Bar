@@ -450,6 +450,8 @@ class WinBarWindow(QWidget):
         self._timer_running = False
         self._hidden_by_fullscreen = False
         self._shell_fs_hwnd = 0
+        self._dismissed_track_key: tuple[str, str, str] | None = None
+        self._dismissed_was_playing = False
         self._adaptive_pending_dark: bool | None = None
         self._adaptive_pending_count = 0
         self._poll_in_flight = False
@@ -972,6 +974,7 @@ class WinBarWindow(QWidget):
                     mp_w.play_pause_clicked.connect(lambda: self._media_action("toggle"))
                     mp_w.next_clicked.connect(lambda: self._media_action("next"))
                     mp_w.prev_clicked.connect(lambda: self._media_action("prev"))
+                    mp_w.dismiss_clicked.connect(self._dismiss_current_media)
                     mp_w.wheel_scrolled.connect(self._on_media_wheel)
                     box.addWidget(mp_w)
                     self._items[wid] = mp_w  # type: ignore[assignment]
@@ -1574,9 +1577,35 @@ class WinBarWindow(QWidget):
             else:
                 self._on_volume_wheel(delta_y)
 
+    def _dismiss_current_media(self) -> None:
+        """Clear the current song from the menu bar without deleting Recently Played or Queue."""
+        if self._local_player.is_active:
+            self._local_player.stop()
+            smtc = self._media_service.state
+            if smtc.has_session and not smtc.is_playing:
+                self._dismissed_track_key = smtc.track_key
+                self._dismissed_was_playing = False
+        elif self._media_service.state.has_session:
+            self._dismissed_track_key = self._media_service.state.track_key
+            self._dismissed_was_playing = self._media_service.state.is_playing
+        self._media_state = MediaState(has_session=False)
+        self._media_tint_key = None
+        self._media_tint_hex = None
+        self._refresh_all_visuals()
+        self._sync_island_backdrops()
+
     def _on_media_state_changed(self, state: MediaState) -> None:
         if state.is_playing and self._local_player.is_active:
             self._local_player.pause()
+        if self._dismissed_track_key is not None:
+            if not state.has_session or state.track_key != self._dismissed_track_key:
+                self._dismissed_track_key = None
+                self._dismissed_was_playing = False
+            elif state.is_playing and not self._dismissed_was_playing:
+                self._dismissed_track_key = None
+                self._dismissed_was_playing = False
+            else:
+                return
         if not self._local_player.is_active:
             self._media_state = state
             self._update_media_tint(state)
@@ -1585,9 +1614,16 @@ class WinBarWindow(QWidget):
 
     def _on_local_media_state_changed(self, state: MediaState) -> None:
         if self._local_player.is_active:
+            if state.is_playing:
+                self._dismissed_track_key = None
+                self._dismissed_was_playing = False
             self._media_state = state
         else:
-            self._media_state = self._media_service.state
+            smtc = self._media_service.state
+            if self._dismissed_track_key is not None and smtc.track_key == self._dismissed_track_key:
+                self._media_state = MediaState(has_session=False)
+            else:
+                self._media_state = smtc
         self._update_media_tint(self._media_state)
         self._refresh_all_visuals()
         self._sync_island_backdrops()
@@ -1964,7 +2000,13 @@ class WinBarWindow(QWidget):
         elif wid == "clock":
             popup = CalendarPopup(tok, enable_blur=p_blur)
         elif wid == "media":
-            popup = MediaPopup(tok, media_service=self._media_service, local_player=self._local_player, enable_blur=p_blur)
+            popup = MediaPopup(
+                tok,
+                media_service=self._media_service,
+                local_player=self._local_player,
+                enable_blur=p_blur,
+                on_dismiss=self._dismiss_current_media,
+            )
         elif wid == "user":
             popup = UserPopup(tok, on_open_settings=self.open_settings, enable_blur=p_blur)
         elif wid == "search":
