@@ -93,6 +93,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "clock_show_seconds": False,
     "auto_hide_fullscreen": True,
     "reserve_screen_space": True,
+    "auto_check_updates": True,
     "layout": {
         "left": [
             "user",
@@ -249,6 +250,7 @@ class ConfigManager(QObject):
             "clock_show_seconds",
             "auto_hide_fullscreen",
             "reserve_screen_space",
+            "auto_check_updates",
         ):
             merged[bkey] = bool(merged.get(bkey, DEFAULT_CONFIG[bkey]))
         try:

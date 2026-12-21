@@ -358,20 +358,30 @@ class SettingsWindow(QWidget):
     """Authentic macOS System Settings window for WinBar."""
 
     _index_rebuilt = pyqtSignal(int)
+    _dl_progress = pyqtSignal(int, int)
+    _dl_finished = pyqtSignal(object, str)
 
     def __init__(
         self,
         config: ConfigManager,
         theme_watcher: ThemeWatcher,
         hotkey_status_fn=None,
+        available_update=None,
+        on_check_update=None,
+        on_apply_update=None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.config = config
         self.theme_watcher = theme_watcher
         self._hotkey_status_fn = hotkey_status_fn
+        self._available_update = available_update
+        self._on_check_update = on_check_update
+        self._on_apply_update = on_apply_update
         self.tokens = theme_watcher.tokens
         self._index_rebuilt.connect(self._on_index_rebuilt)
+        self._dl_progress.connect(self._on_dl_progress)
+        self._dl_finished.connect(self._on_dl_finished)
         self._syncing_lists = False
         self._zone_lists: dict[str, _ZoneList] = {}
         self._switches: list[ToggleSwitch] = []
@@ -452,6 +462,10 @@ class SettingsWindow(QWidget):
         super().showEvent(event)
         apply_window_chrome(int(self.winId()), self.tokens.is_dark, _hex_to_rgb(self.tokens.window_bg), backdrop="none")
         self._refresh_ram()
+
+    def select_page(self, idx: int) -> None:
+        self._nav.set_current(idx)
+        self._switch_page(idx)
 
     def _switch_page(self, idx: int) -> None:
         self._stack.setCurrentIndex(idx)
@@ -1243,6 +1257,54 @@ class SettingsWindow(QWidget):
     # ------------------------------------------------------------------
     def _build_general_page(self) -> QWidget:
         scroll, v = self._page_shell("General")
+
+        v.addWidget(self._section_title("SOFTWARE UPDATE"))
+        cu = self._new_card()
+        uw = QWidget()
+        uw.setStyleSheet("background: transparent;")
+        ul = QVBoxLayout(uw)
+        ul.setContentsMargins(16, 12, 16, 12)
+        ul.setSpacing(8)
+        u_top = QHBoxLayout()
+        u_col = QVBoxLayout()
+        u_col.setSpacing(2)
+        self._upd_title = _lbl(f"WinBar  v{__version__}", 13, bold=True)
+        self._upd_sub = _lbl("Check GitHub Releases for in-place updates.", 11, muted=True)
+        self._upd_sub.setWordWrap(True)
+        u_col.addWidget(self._upd_title)
+        u_col.addWidget(self._upd_sub)
+        u_top.addLayout(u_col, 1)
+
+        self._upd_check_btn = QPushButton("Check for Updates")
+        self._upd_check_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._upd_check_btn.setStyleSheet(self._btn_style())
+        self._upd_check_btn.clicked.connect(self._trigger_update_check)
+        u_top.addWidget(self._upd_check_btn)
+
+        self._upd_install_btn = QPushButton("Update Now")
+        self._upd_install_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._upd_install_btn.setStyleSheet(
+            "QPushButton { background: #0A84FF; color: #FFFFFF; border: none;"
+            " border-radius: 7px; padding: 6px 13px; font-size: 11px; font-weight: 600; }"
+            "QPushButton:hover { background: #2693FF; }"
+        )
+        self._upd_install_btn.clicked.connect(self._start_update_install)
+        self._upd_install_btn.hide()
+        u_top.addWidget(self._upd_install_btn)
+        ul.addLayout(u_top)
+        cu.add_row(uw)
+
+        r_au, self.sw_auto_upd = self._toggle_row(
+            "Automatically check for updates",
+            "Notify when a new WinBar release is published on GitHub.",
+            bool(self.config.get("auto_check_updates", True)),
+            lambda ch: self.config.update(auto_check_updates=ch),
+        )
+        cu.add_row(r_au)
+        v.addWidget(cu)
+        if self._available_update is not None:
+            self.on_update_result(self._available_update, f"Update available: {self._available_update.tag}")
+
         v.addWidget(self._section_title("SYSTEM"))
         c = self._new_card()
 
@@ -1524,6 +1586,80 @@ class SettingsWindow(QWidget):
             self.font_slider._winbar_right_lbl.setText(f"{self.font_slider.value()} px")
         self._preview.update()
         self._update_clock_preview()
+
+    def _trigger_update_check(self) -> None:
+        if hasattr(self, "_upd_sub") and not sip.isdeleted(self._upd_sub):
+            self._upd_sub.setText("Checking GitHub Releases…")
+            self._upd_sub.setStyleSheet("color: #98989D; background: transparent;")
+        if self._on_check_update is not None:
+            self._on_check_update()
+
+    def on_update_result(self, info, msg: str) -> None:
+        if not hasattr(self, "_upd_sub") or sip.isdeleted(self._upd_sub):
+            return
+        self._available_update = info
+        if info is not None:
+            from winbar.services.update_service import detect_install_mode
+
+            mode = detect_install_mode()
+            self._upd_title.setText(f"WinBar  {info.tag} Available  (current v{__version__})")
+            self._upd_sub.setText(msg if not info.notes else info.notes.splitlines()[0][:95])
+            self._upd_sub.setStyleSheet("color: #30D158; background: transparent;")
+            self._upd_install_btn.setText("View Release" if mode == "source" else "Update & Restart")
+            self._upd_install_btn.show()
+        else:
+            self._upd_title.setText(f"WinBar  v{__version__}")
+            self._upd_sub.setText(msg)
+            self._upd_sub.setStyleSheet("color: #98989D; background: transparent;")
+            self._upd_install_btn.hide()
+
+    def _start_update_install(self) -> None:
+        if self._available_update is None:
+            return
+        import threading
+        import webbrowser
+        from winbar.services.update_service import detect_install_mode, download_update_asset
+
+        mode = detect_install_mode()
+        if mode == "source":
+            webbrowser.open(self._available_update.html_url)
+            return
+
+        self._upd_install_btn.setEnabled(False)
+        self._upd_check_btn.setEnabled(False)
+        self._upd_sub.setText("Downloading update…")
+        info = self._available_update
+
+        def _worker() -> None:
+            path = download_update_asset(info, mode, on_progress=lambda d, t: self._dl_progress.emit(d, t))
+            if not sip.isdeleted(self):
+                try:
+                    self._dl_finished.emit(path, mode)
+                except RuntimeError:
+                    pass
+
+        threading.Thread(target=_worker, name="WinBar-UpdateDownload", daemon=True).start()
+
+    def _on_dl_progress(self, done: int, total: int) -> None:
+        if hasattr(self, "_upd_sub") and not sip.isdeleted(self._upd_sub):
+            if total > 0:
+                pct = int(round(done * 100 / total))
+                self._upd_sub.setText(f"Downloading update…  {pct}%  ({done // (1024*1024)} / {max(1, total // (1024*1024))} MB)")
+            else:
+                self._upd_sub.setText(f"Downloading update…  {done // 1024} KB")
+
+    def _on_dl_finished(self, path, mode: str) -> None:
+        if sip.isdeleted(self):
+            return
+        if path is None:
+            self._upd_install_btn.setEnabled(True)
+            self._upd_check_btn.setEnabled(True)
+            self._upd_sub.setText("Download failed. Check your connection or download from GitHub.")
+            self._upd_sub.setStyleSheet("color: #FF453A; background: transparent;")
+            return
+        self._upd_sub.setText("Installing update & restarting…")
+        if self._on_apply_update is not None:
+            self._on_apply_update(path, mode)
 
     def _on_reset(self) -> None:
         self.config.reset_defaults()

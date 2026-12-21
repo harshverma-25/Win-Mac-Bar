@@ -394,6 +394,7 @@ class WinBarWindow(QWidget):
     _async_brightness_ready = pyqtSignal(object)
     _async_weather_ready = pyqtSignal(str, str)
     _spotlight_track_ready = pyqtSignal(object)
+    _update_checked = pyqtSignal(object, str, bool)  # (UpdateInfo | None, msg, manual)
 
     def __init__(self, config: ConfigManager) -> None:
         super().__init__()
@@ -457,6 +458,7 @@ class WinBarWindow(QWidget):
         self._items: dict[str, BarItem] = {}
         self._render_cache: dict[str, Any] = {}
         self._tray: QSystemTrayIcon | None = None
+        self._available_update: Any = None
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -493,6 +495,7 @@ class WinBarWindow(QWidget):
         self._async_brightness_ready.connect(self._apply_brightness)
         self._async_weather_ready.connect(self._apply_weather)
         self._spotlight_track_ready.connect(lambda t: self._local_player.play_track(t, queue=[t]))
+        self._update_checked.connect(self._on_update_checked)
 
         cb = QGuiApplication.clipboard()
         if cb is not None:
@@ -551,6 +554,7 @@ class WinBarWindow(QWidget):
 
         menu = QMenu()
         menu.addAction("WinBar Settings…", self.open_settings)
+        menu.addAction("Check for Updates…", lambda: self.check_for_updates_async(manual=True))
         menu.addAction("Refresh Status", lambda: (self._poll_fast(), self._poll_slow_async()))
         menu.addAction("Open Config Folder", self._open_config_dir)
         menu.addAction("Open Crash Log", self._open_log)
@@ -562,8 +566,50 @@ class WinBarWindow(QWidget):
         tray.activated.connect(
             lambda reason: self.open_settings() if reason == QSystemTrayIcon.ActivationReason.DoubleClick else None
         )
+        tray.messageClicked.connect(lambda: self.open_settings(page_idx=5) if self._available_update is not None else None)
         tray.show()
         self._tray = tray
+        QTimer.singleShot(8000, lambda: self.check_for_updates_async(manual=False))
+
+    def check_for_updates_async(self, manual: bool = False) -> None:
+        if not manual and not bool(self.config.get("auto_check_updates", True)):
+            return
+
+        def _worker() -> None:
+            from winbar.services.update_service import check_for_updates, should_auto_check
+
+            if not manual and not should_auto_check():
+                return
+            info, msg = check_for_updates()
+            if not sip.isdeleted(self):
+                try:
+                    self._update_checked.emit(info, msg, manual)
+                except RuntimeError:
+                    pass
+
+        threading.Thread(target=_worker, name="WinBar-UpdateCheck", daemon=True).start()
+
+    def _on_update_checked(self, info, msg: str, manual: bool) -> None:
+        if info is not None:
+            self._available_update = info
+            if self._tray is not None:
+                self._tray.showMessage(
+                    f"WinBar {info.tag} Available",
+                    "Click here or open Settings → General to update in-place.",
+                    QSystemTrayIcon.MessageIcon.Information,
+                    6000,
+                )
+        elif manual and self._tray is not None:
+            self._tray.showMessage("WinBar Updates", msg, QSystemTrayIcon.MessageIcon.Information, 3500)
+        if self._settings_is_alive() and self._settings_win is not None and hasattr(self._settings_win, "on_update_result"):
+            self._settings_win.on_update_result(info, msg)
+
+    def _apply_downloaded_update(self, downloaded_path, mode: str) -> None:
+        from winbar.services.update_service import launch_in_place_update
+
+        self.cleanup()
+        if launch_in_place_update(downloaded_path, mode):
+            QApplication.quit()
 
     def _open_config_dir(self) -> None:
         try:
@@ -1928,8 +1974,10 @@ class WinBarWindow(QWidget):
             else:
                 popup.show_below(anchor_widget)  # type: ignore[attr-defined]
 
-    def open_settings(self) -> None:
+    def open_settings(self, page_idx: int | None = None) -> None:
         if self._settings_is_alive() and self._settings_win is not None and self._settings_win.isVisible():
+            if page_idx is not None and hasattr(self._settings_win, "select_page"):
+                self._settings_win.select_page(page_idx)
             self._settings_win.raise_()
             self._settings_win.activateWindow()
             return
@@ -1939,9 +1987,14 @@ class WinBarWindow(QWidget):
             self.config,
             self.theme_watcher,
             hotkey_status_fn=lambda: self._hotkey_registered,
+            available_update=self._available_update,
+            on_check_update=lambda: self.check_for_updates_async(manual=True),
+            on_apply_update=self._apply_downloaded_update,
         )
         self._settings_win.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self._settings_win.destroyed.connect(lambda: setattr(self, "_settings_win", None))
+        if page_idx is not None:
+            self._settings_win.select_page(page_idx)
         self._settings_win.show()
         self._settings_win.raise_()
         self._settings_win.activateWindow()
