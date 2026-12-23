@@ -23,7 +23,7 @@ from PyQt6.QtGui import (
     QPainterPath,
     QPen,
 )
-from PyQt6.QtWidgets import QFrame, QHBoxLayout, QSizePolicy, QWidget
+from PyQt6.QtWidgets import QCheckBox, QFrame, QHBoxLayout, QSizePolicy, QSlider, QTabBar, QWidget
 
 from winbar.icons import render_svg_pixmap
 from winbar.theme import MacThemeTokens, RADIUS_CARD, blend_colors, qcolor
@@ -78,6 +78,10 @@ class GlassCard(QFrame):
         p.fillPath(path, fill)
         p.setPen(QPen(border, 1.0))
         p.drawPath(path)
+        if self.hasFocus():
+            p.setPen(QPen(QColor("#0A84FF"), 2.0))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 4, 4)
         p.end()
 
 
@@ -142,17 +146,20 @@ class IconBadge(QWidget):
         isz = int(round(self._size * 0.52))
         pm = render_svg_pixmap(self._icon, icon_col, isz, 2.0)
         p.drawPixmap(int((self.width() - isz) / 2), int((self.height() - isz) / 2), isz, isz, pm)
+        if self.hasFocus():
+            p.setPen(QPen(QColor("#0A84FF"), 2.0))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 4, 4)
         p.end()
 
 
-class ToggleSwitch(QWidget):
+class ToggleSwitch(QCheckBox):
     """Animated macOS pill switch with spring knob glide and gradient active track."""
 
-    toggled = pyqtSignal(bool)
 
     def __init__(self, checked: bool = False, tokens: MacThemeTokens | None = None, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self._checked = bool(checked)
+        QCheckBox.setChecked(self, bool(checked))
         self._tokens = tokens
         self._pos = 1.0 if self._checked else 0.0
         self._pressed = False
@@ -160,6 +167,8 @@ class ToggleSwitch(QWidget):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self._anim = QPropertyAnimation(self, b"knobPos", self)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.toggled.connect(lambda checked: self._animate_to(1.0 if checked else 0.0))
 
     def get_knob_pos(self) -> float:
         return self._pos
@@ -170,14 +179,20 @@ class ToggleSwitch(QWidget):
 
     knobPos = pyqtProperty(float, get_knob_pos, set_knob_pos)
 
-    def isChecked(self) -> bool:
-        return self._checked
+    @property
+    def _checked(self) -> bool:
+        return QCheckBox.isChecked(self)
+
+    def hitButton(self, pos) -> bool:
+        return self.rect().contains(pos)
 
     def setChecked(self, checked: bool, animate: bool = False) -> None:
         checked = bool(checked)
         if checked == self._checked:
             return
-        self._checked = checked
+        blocked = self.blockSignals(True)
+        QCheckBox.setChecked(self, checked)
+        self.blockSignals(blocked)
         if animate:
             self._animate_to(1.0 if checked else 0.0)
         else:
@@ -202,23 +217,15 @@ class ToggleSwitch(QWidget):
         self._anim.setEasingCurve(QEasingCurve.Type.OutBack)
         self._anim.start()
 
-    def mousePressEvent(self, event) -> None:  # type: ignore[override]
-        if event.button() == Qt.MouseButton.LeftButton:
-            self._pressed = True
-            self.update()
+    def mousePressEvent(self, event) -> None:
+        self._pressed = event.button() == Qt.MouseButton.LeftButton
+        super().mousePressEvent(event)
+        self.update()
 
-    def mouseReleaseEvent(self, event) -> None:  # type: ignore[override]
-        if self._pressed and event.button() == Qt.MouseButton.LeftButton:
-            self._pressed = False
-            self._checked = not self._checked
-            self._animate_to(1.0 if self._checked else 0.0)
-            self.toggled.emit(self._checked)
-
-    def leaveEvent(self, event) -> None:  # type: ignore[override]
-        if self._pressed:
-            self._pressed = False
-            self.update()
-        super().leaveEvent(event)
+    def mouseReleaseEvent(self, event) -> None:
+        self._pressed = False
+        super().mouseReleaseEvent(event)
+        self.update()
 
     def paintEvent(self, event) -> None:  # type: ignore[override]
         p = QPainter(self)
@@ -248,13 +255,16 @@ class ToggleSwitch(QWidget):
 
         p.setBrush(QColor("#FFFFFF"))
         p.drawRoundedRect(QRectF(kx, ky, knob_w, base_d), base_d / 2.0, base_d / 2.0)
+        if self.hasFocus():
+            p.setPen(QPen(QColor("#0A84FF"), 2.0))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 4, 4)
         p.end()
 
 
-class CapsuleSlider(QWidget):
+class CapsuleSlider(QSlider):
     """Authentic macOS Control Center pill slider with embedded icon & zero CSS clipping."""
 
-    valueChanged = pyqtSignal(int)
 
     def __init__(
         self,
@@ -266,10 +276,13 @@ class CapsuleSlider(QWidget):
         height: int = 28,
         parent: QWidget | None = None,
     ) -> None:
-        super().__init__(parent)
+        super().__init__(Qt.Orientation.Horizontal, parent)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self._min = min_v
         self._max = max(min_v + 1, max_v)
-        self._val = max(min_v, min(max_v, value))
+        self.setRange(self._min, self._max)
+        QSlider.setValue(self, value)
+        self.setAccessibleName("Brightness" if icon_name == "brightness" else "Volume")
         self._tokens = tokens
         self._icon = icon_name
         self._dragging = False
@@ -280,14 +293,19 @@ class CapsuleSlider(QWidget):
         self.setMouseTracking(True)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
 
-    def value(self) -> int:
-        return self._val
+    @property
+    def _val(self) -> int:
+        return QSlider.value(self)
 
-    def setValue(self, v: int) -> None:
-        clamped = max(self._min, min(self._max, int(v)))
-        if clamped != self._val:
-            self._val = clamped
-            self.update()
+    @_val.setter
+    def _val(self, value: int) -> None:
+        QSlider.setValue(self, value)
+
+    def setValue(self, value: int) -> None:
+        blocked = self.blockSignals(True)
+        QSlider.setValue(self, value)
+        self.blockSignals(blocked)
+        self.update()
 
     def set_icon(self, icon_name: str | None) -> None:
         if self._icon != icon_name:
@@ -316,11 +334,11 @@ class CapsuleSlider(QWidget):
 
     def mousePressEvent(self, event) -> None:  # type: ignore[override]
         if event.button() == Qt.MouseButton.LeftButton:
+            self.setFocus(Qt.FocusReason.MouseFocusReason)
             self._dragging = True
             nv = self._val_from_x(event.position().x())
             if nv != self._val:
                 self._val = nv
-                self.valueChanged.emit(nv)
             self.update()
 
     def mouseMoveEvent(self, event) -> None:  # type: ignore[override]
@@ -328,7 +346,6 @@ class CapsuleSlider(QWidget):
             nv = self._val_from_x(event.position().x())
             if nv != self._val:
                 self._val = nv
-                self.valueChanged.emit(nv)
             self.update()
 
     def mouseReleaseEvent(self, event) -> None:  # type: ignore[override]
@@ -385,13 +402,16 @@ class CapsuleSlider(QWidget):
             pm = render_svg_pixmap(self._icon, ic_color, isz, 2.0)
             p.drawPixmap(int(rect.left() + 7), int((self.height() - isz) / 2), isz, isz, pm)
 
+        if self.hasFocus():
+            p.setPen(QPen(QColor("#0A84FF"), 2.0))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 4, 4)
         p.end()
 
 
-class PrecisionSlider(QWidget):
+class PrecisionSlider(QSlider):
     """Sleek thin macOS Settings slider with accent gradient track & glowing hover halo."""
 
-    valueChanged = pyqtSignal(int)
 
     def __init__(
         self,
@@ -401,10 +421,13 @@ class PrecisionSlider(QWidget):
         tokens: MacThemeTokens,
         parent: QWidget | None = None,
     ) -> None:
-        super().__init__(parent)
+        super().__init__(Qt.Orientation.Horizontal, parent)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self._min = min_v
         self._max = max(min_v + 1, max_v)
-        self._val = max(min_v, min(max_v, value))
+        self.setRange(self._min, self._max)
+        QSlider.setValue(self, value)
+        self.setAccessibleName("Value")
         self._tokens = tokens
         self._dragging = False
         self._hovered = False
@@ -414,14 +437,19 @@ class PrecisionSlider(QWidget):
         self.setMouseTracking(True)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
 
-    def value(self) -> int:
-        return self._val
+    @property
+    def _val(self) -> int:
+        return QSlider.value(self)
 
-    def setValue(self, v: int) -> None:
-        clamped = max(self._min, min(self._max, int(v)))
-        if clamped != self._val:
-            self._val = clamped
-            self.update()
+    @_val.setter
+    def _val(self, value: int) -> None:
+        QSlider.setValue(self, value)
+
+    def setValue(self, value: int) -> None:
+        blocked = self.blockSignals(True)
+        QSlider.setValue(self, value)
+        self.blockSignals(blocked)
+        self.update()
 
     def set_tokens(self, tokens: MacThemeTokens) -> None:
         self._tokens = tokens
@@ -444,11 +472,11 @@ class PrecisionSlider(QWidget):
 
     def mousePressEvent(self, event) -> None:  # type: ignore[override]
         if event.button() == Qt.MouseButton.LeftButton:
+            self.setFocus(Qt.FocusReason.MouseFocusReason)
             self._dragging = True
             nv = self._val_from_x(event.position().x())
             if nv != self._val:
                 self._val = nv
-                self.valueChanged.emit(nv)
             self.update()
 
     def mouseMoveEvent(self, event) -> None:  # type: ignore[override]
@@ -456,7 +484,6 @@ class PrecisionSlider(QWidget):
             nv = self._val_from_x(event.position().x())
             if nv != self._val:
                 self._val = nv
-                self.valueChanged.emit(nv)
             self.update()
 
     def mouseReleaseEvent(self, event) -> None:  # type: ignore[override]
@@ -491,145 +518,55 @@ class PrecisionSlider(QWidget):
         p.drawEllipse(QPointF(kx, cy + 0.8), kr, kr)
         p.setBrush(QColor(t.accent_blue))
         p.drawEllipse(QPointF(kx, cy), kr, kr)
+        if self.hasFocus():
+            p.setPen(QPen(QColor("#0A84FF"), 2.0))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 4, 4)
         p.end()
 
 
-class SegmentedControl(QWidget):
-    """Animated sliding pill segmented selector (zero harsh button jumps)."""
+class SegmentedControl(QTabBar):
+    """Native accessible tabs styled as a compact segmented selector."""
 
     selectionChanged = pyqtSignal(str)
 
-    def __init__(
-        self,
-        options: list[tuple[str, str]],
-        selected_key: str,
-        tokens: MacThemeTokens,
-        height: int = 28,
-        parent: QWidget | None = None,
-    ) -> None:
+    def __init__(self, options: list[tuple[str, str]], selected_key: str,
+                 tokens: MacThemeTokens, height: int = 28, parent=None) -> None:
         super().__init__(parent)
         self._options = list(options)
-        self._tokens = tokens
-        self._idx = 0
-        for i, (k, _) in enumerate(self._options):
-            if k == selected_key:
-                self._idx = i
-                break
-        self._pill_x = float(self._idx)
-        self._hover_idx = -1
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setAccessibleName("View")
+        self.setExpanding(True)
+        self.setDrawBase(False)
         self.setFixedHeight(height)
-        self.setMinimumWidth(max(120, len(self._options) * 58))
-        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
-        self.setMouseTracking(True)
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self._anim = QPropertyAnimation(self, b"pillPos", self)
-
-    def get_pill_pos(self) -> float:
-        return self._pill_x
-
-    def set_pill_pos(self, v: float) -> None:
-        self._pill_x = v
-        self.update()
-
-    pillPos = pyqtProperty(float, get_pill_pos, set_pill_pos)
+        for key, label in options:
+            self.addTab(label)
+        self.set_selected(selected_key)
+        self.currentChanged.connect(lambda index: self.selectionChanged.emit(self.current_key()))
+        self.set_tokens(tokens)
 
     def current_key(self) -> str:
-        return self._options[self._idx][0] if self._options else ""
+        index = self.currentIndex()
+        return self._options[index][0] if 0 <= index < len(self._options) else ""
 
     def set_selected(self, key: str, animate: bool = False) -> None:
-        for i, (k, _) in enumerate(self._options):
-            if k == key:
-                if i == self._idx:
-                    return
-                self._idx = i
-                if animate:
-                    self._go_to(float(i))
-                else:
-                    self._anim.stop()
-                    self._pill_x = float(i)
-                    self.update()
+        for index, (candidate, _) in enumerate(self._options):
+            if candidate == key:
+                blocked = self.blockSignals(True)
+                self.setCurrentIndex(index)
+                self.blockSignals(blocked)
                 return
 
     def set_tokens(self, tokens: MacThemeTokens) -> None:
         self._tokens = tokens
-        self.update()
+        selected = "#525255" if tokens.is_dark else "#FFFFFF"
+        self.setStyleSheet(
+            f"QTabBar {{ background: {tokens.tile_bg}; border-radius: 7px; }}"
+            f"QTabBar::tab {{ color: {tokens.fg_muted}; background: transparent; padding: 4px 10px; border-radius: 6px; }}"
+            f"QTabBar::tab:selected {{ background: {selected}; color: {tokens.fg}; }}"
+            f"QTabBar::tab:focus {{ border: 2px solid {tokens.accent_blue}; }}"
+        )
 
-    def _go_to(self, target: float) -> None:
-        dur = scaled_ms(170)
-        self._anim.stop()
-        if dur <= 0:
-            self._pill_x = target
-            self.update()
-            return
-        self._anim.setDuration(dur)
-        self._anim.setStartValue(self._pill_x)
-        self._anim.setEndValue(target)
-        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
-        self._anim.start()
-
-    def _idx_from_x(self, x: float) -> int:
-        if not self._options or self.width() <= 0:
-            return 0
-        seg_w = self.width() / float(len(self._options))
-        return max(0, min(len(self._options) - 1, int(x / seg_w)))
-
-    def mouseMoveEvent(self, event) -> None:  # type: ignore[override]
-        ni = self._idx_from_x(event.position().x())
-        if ni != self._hover_idx:
-            self._hover_idx = ni
-            self.update()
-
-    def leaveEvent(self, event) -> None:  # type: ignore[override]
-        self._hover_idx = -1
-        self.update()
-        super().leaveEvent(event)
-
-    def mousePressEvent(self, event) -> None:  # type: ignore[override]
-        if event.button() == Qt.MouseButton.LeftButton and self._options:
-            ni = self._idx_from_x(event.position().x())
-            if ni != self._idx:
-                self._idx = ni
-                self._go_to(float(ni))
-                self.selectionChanged.emit(self._options[ni][0])
-
-    def paintEvent(self, event) -> None:  # type: ignore[override]
-        t = self._tokens
-        n = len(self._options)
-        if n == 0:
-            return
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
-        bg = QColor(255, 255, 255, 18) if t.is_dark else QColor(0, 0, 0, 14)
-        border = QColor(255, 255, 255, 22) if t.is_dark else QColor(0, 0, 0, 16)
-        p.setBrush(bg)
-        p.setPen(QPen(border, 1.0))
-        p.drawRoundedRect(rect, 8.0, 8.0)
-
-        pad = 2.5
-        seg_w = (rect.width() - pad * 2.0) / float(n)
-        pill_r = QRectF(rect.left() + pad + seg_w * self._pill_x, rect.top() + pad, seg_w, rect.height() - pad * 2.0)
-
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor("#525255") if t.is_dark else QColor("#FFFFFF"))
-        p.drawRoundedRect(pill_r, 6.0, 6.0)
-
-        f = QFont()
-        f.setPixelSize(11)
-        for i, (_, label) in enumerate(self._options):
-            sr = QRectF(rect.left() + pad + seg_w * i, rect.top(), seg_w, rect.height())
-            active = i == self._idx
-            f.setWeight(QFont.Weight.DemiBold if active else QFont.Weight.Medium)
-            p.setFont(f)
-            if active:
-                p.setPen(QColor("#FFFFFF") if t.is_dark else QColor("#1D1D1F"))
-            elif i == self._hover_idx:
-                p.setPen(QColor(t.fg))
-            else:
-                p.setPen(qcolor(t.fg_muted))
-            p.drawText(sr, Qt.AlignmentFlag.AlignCenter, label)
-        p.end()
 
 
 class EqualizerBars(QWidget):
@@ -701,6 +638,10 @@ class EqualizerBars(QWidget):
             x = i * (bw + gap)
             y = (self.height() - bh) / 2.0 if not self._playing else (self.height() - 1.0 - bh)
             p.drawRoundedRect(QRectF(x, y, bw, bh), bw / 2.0, bw / 2.0)
+        if self.hasFocus():
+            p.setPen(QPen(QColor("#0A84FF"), 2.0))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 4, 4)
         p.end()
 
 
@@ -780,6 +721,10 @@ class RingGauge(QWidget):
         p.setFont(f2)
         p.setPen(qcolor(t.fg_muted))
         p.drawText(QRectF(0, self.height() - 18, self.width(), 16), Qt.AlignmentFlag.AlignCenter, self._label)
+        if self.hasFocus():
+            p.setPen(QPen(QColor("#0A84FF"), 2.0))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 4, 4)
         p.end()
 
 
@@ -837,6 +782,10 @@ class SparklineChart(QWidget):
         p.setPen(QPen(self._color, 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawPath(line_path)
+        if self.hasFocus():
+            p.setPen(QPen(QColor("#0A84FF"), 2.0))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 4, 4)
         p.end()
 
 
@@ -890,4 +839,8 @@ class ShimmerBar(QWidget):
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(g)
         p.drawRoundedRect(rect, r, r)
+        if self.hasFocus():
+            p.setPen(QPen(QColor("#0A84FF"), 2.0))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 4, 4)
         p.end()

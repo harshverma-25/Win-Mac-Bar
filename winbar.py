@@ -13,30 +13,14 @@ from pathlib import Path
 
 
 def _run_restore_watchdog(parent_pid: int) -> int:
-    """Zero-CPU detached watchdog: restores Shell_TrayWnd region if WinBar is force-killed."""
-    SYNCHRONIZE = 0x00100000
-    INFINITE = 0xFFFFFFFF
-    kernel32 = ctypes.windll.kernel32
-    user32 = ctypes.windll.user32
-    h_proc = kernel32.OpenProcess(SYNCHRONIZE, False, int(parent_pid))
-    if h_proc:
-        try:
-            kernel32.WaitForSingleObject(h_proc, INFINITE)
-        finally:
-            kernel32.CloseHandle(h_proc)
-    flag = Path.home() / ".winbar" / "clip_active.flag"
-    if flag.exists():
-        try:
-            hwnd = user32.FindWindowW("Shell_TrayWnd", None)
-            if hwnd:
-                user32.SetWindowRgn(hwnd, None, True)
-        except Exception:
-            pass
-        try:
-            flag.unlink(missing_ok=True)
-        except Exception:
-            pass
-    return 0
+    from winbar.services.native_lifecycle import restore_watchdog
+    log_dir = Path.home() / ".winbar"
+    try:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        logging.basicConfig(filename=str(log_dir / "watchdog.log"), level=logging.WARNING)
+    except OSError:
+        pass
+    return restore_watchdog(parent_pid)
 
 
 if __name__ == "__main__" and len(sys.argv) >= 3 and sys.argv[1] == "--restore-watchdog":
@@ -72,9 +56,17 @@ def _suppress_child_console_windows() -> None:
 
 def _setup_logging() -> None:
     try:
+        from logging.handlers import RotatingFileHandler
+
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        handler = RotatingFileHandler(
+            str(CONFIG_DIR / "winbar.log"),
+            maxBytes=2 * 1024 * 1024,
+            backupCount=2,
+            encoding="utf-8",
+        )
         logging.basicConfig(
-            filename=str(CONFIG_DIR / "winbar.log"),
+            handlers=[handler],
             level=logging.INFO,
             format="%(asctime)s [%(levelname)s] %(message)s",
         )
@@ -101,17 +93,19 @@ def _load_bundled_fonts() -> None:
 
 
 def _acquire_single_instance() -> int | None:
-    mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "WinBar_SingleInstance_Mutex_v1")
-    if ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
-        return None
-    return mutex
+    from winbar.services.native_lifecycle import acquire_single_instance
+    return acquire_single_instance()
 
 
 def main() -> int:
     _suppress_child_console_windows()
     _setup_logging()
 
-    mutex = _acquire_single_instance()
+    try:
+        mutex = _acquire_single_instance()
+    except OSError:
+        logging.exception("Cannot acquire single-instance mutex")
+        return 1
     if mutex is None:
         return 0
 
@@ -155,7 +149,8 @@ def main() -> int:
         return app.exec()
     finally:
         try:
-            ctypes.windll.kernel32.CloseHandle(mutex)
+            from winbar.services.native_lifecycle import close_handle
+            close_handle(mutex)
         except Exception:
             pass
 

@@ -210,6 +210,7 @@ class _MiniBarBtn(QPushButton):
     def __init__(self, icon_name: str, tokens: MacThemeTokens, icon_px: int = 13, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._icon_name = icon_name
+        self.setAccessibleName({"media_prev": "Previous track", "media_next": "Next track", "transport_play": "Play", "transport_pause": "Pause", "close_x": "Hide current song", "music_note": "Open music player"}.get(icon_name, icon_name.replace("_", " ")))
         self._icon_px = icon_px
         self._tokens = tokens
         self.setFixedSize(22, 22)
@@ -218,6 +219,7 @@ class _MiniBarBtn(QPushButton):
         self.set_tokens(tokens)
 
     def set_icon_name(self, name: str) -> None:
+        self.setAccessibleName({"media_prev": "Previous track", "media_next": "Next track", "transport_play": "Play", "transport_pause": "Pause", "close_x": "Hide current song", "music_note": "Open music player"}.get(name, name.replace("_", " ")))
         if name != self._icon_name:
             self._icon_name = name
             self.setIcon(render_svg_icon(self._icon_name, self._tokens.fg, self._icon_px + 1))
@@ -229,6 +231,7 @@ class _MiniBarBtn(QPushButton):
         self.setStyleSheet(
             f"QPushButton {{ background: transparent; border: none; border-radius: 6px; padding: 0px; }}"
             f"QPushButton:hover {{ background: {hv}; }}"
+            f"QPushButton:focus {{ border: 1px solid {tokens.accent_blue}; }}"
         )
 
 
@@ -370,7 +373,7 @@ class NowPlayingBarWidget(QWidget):
             self._prev_btn.hide()
             self._play_btn.hide()
             self._next_btn.hide()
-            self._dismiss_btn.show()
+            self._dismiss_btn.setVisible((not self._is_playing) or self._hovered)
         else:  # "full"
             self._disc.setVisible(self._show_art)
             self._eq.setVisible(self._show_viz)
@@ -378,16 +381,20 @@ class NowPlayingBarWidget(QWidget):
             self._prev_btn.show()
             self._play_btn.show()
             self._next_btn.show()
-            self._dismiss_btn.show()
+            self._dismiss_btn.setVisible((not self._is_playing) or self._hovered)
         self.update()
 
     def enterEvent(self, event) -> None:  # type: ignore[override]
         self._hovered = True
+        if self._has_session and self._style in ("compact", "full"):
+            self._dismiss_btn.show()
         self.update()
         super().enterEvent(event)
 
     def leaveEvent(self, event) -> None:  # type: ignore[override]
         self._hovered = False
+        if self._has_session and self._style in ("compact", "full") and self._is_playing:
+            self._dismiss_btn.hide()
         self.update()
         super().leaveEvent(event)
 

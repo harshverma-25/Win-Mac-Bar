@@ -41,9 +41,11 @@ from winbar.services.system_info import (
     format_seconds,
     get_audio_sessions,
     get_bluetooth_status,
+    get_night_light_state,
     get_user_avatar_path,
     get_username,
     launch_snip,
+    list_audio_output_devices,
     list_wifi_networks,
     lock_workstation,
     open_windows_settings,
@@ -120,10 +122,8 @@ def _slider_style(t: MacThemeTokens) -> str:
     """
 
 
-class _CCRowButton(QWidget):
+class _CCRowButton(QPushButton):
     """Flat connectivity row inside Control Center's left stacked module card."""
-
-    clicked = pyqtSignal()
 
     def __init__(
         self,
@@ -139,6 +139,9 @@ class _CCRowButton(QWidget):
         self._tokens = tokens
         self._active = active
         self._hovered = False
+        self.setAccessibleName(title)
+        self.setAccessibleDescription(subtitle)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setFixedHeight(42)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
@@ -162,6 +165,7 @@ class _CCRowButton(QWidget):
         row.addLayout(col, 1)
 
     def set_state(self, active: bool, subtitle: str, icon_name: str | None = None) -> None:
+        self.setAccessibleDescription(subtitle)
         self._active = active
         self._sub_lbl.setText(subtitle)
         self._badge.set_state(active, icon_name=icon_name, tokens=self._tokens)
@@ -178,26 +182,37 @@ class _CCRowButton(QWidget):
         super().leaveEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:  # type: ignore[override]
-        if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.position().toPoint()):
-            self.clicked.emit()
+        super().mouseReleaseEvent(event)
 
     def paintEvent(self, event) -> None:  # type: ignore[override]
-        if self._hovered:
+        if self._hovered or self.hasFocus():
             p = QPainter(self)
             p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor(255, 255, 255, 16) if self._tokens.is_dark else QColor(0, 0, 0, 12))
             p.drawRoundedRect(QRectF(self.rect()), 9.0, 9.0)
+            if self.hasFocus():
+                p.setPen(QPen(QColor(self._tokens.accent_blue), 2))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 8, 8)
             p.end()
 
 
-class _CCSquareButton(QWidget):
+class _CCSquareButton(QPushButton):
     """Compact centered square tile matching macOS Control Center (Keyboard / Mirroring)."""
 
-    clicked = pyqtSignal()
-
-    def __init__(self, icon_name: str, label: str, tokens: MacThemeTokens, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        icon_name: str,
+        label: str,
+        tokens: MacThemeTokens,
+        active: bool = False,
+        tint_hex: str | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
+        self.setAccessibleName(label)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self._tokens = tokens
         self._hovered = False
         self.setFixedHeight(78)
@@ -207,7 +222,7 @@ class _CCSquareButton(QWidget):
         col.setContentsMargins(6, 10, 6, 8)
         col.setSpacing(6)
         col.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        badge = IconBadge(icon_name, tokens, size=28, active=False, circular=True)
+        badge = IconBadge(icon_name, tokens, size=28, active=active, tint_hex=tint_hex, circular=True)
         badge.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         col.addWidget(badge, alignment=Qt.AlignmentFlag.AlignCenter)
         lbl = _label(label, tokens.fg, 10, bold=True)
@@ -225,8 +240,7 @@ class _CCSquareButton(QWidget):
         super().leaveEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:  # type: ignore[override]
-        if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.position().toPoint()):
-            self.clicked.emit()
+        super().mouseReleaseEvent(event)
 
     def paintEvent(self, event) -> None:  # type: ignore[override]
         t = self._tokens
@@ -244,6 +258,10 @@ class _CCSquareButton(QWidget):
         p.fillPath(path, fill)
         p.setPen(QPen(border, 1.0))
         p.drawPath(path)
+        if self.hasFocus():
+            p.setPen(QPen(QColor(t.accent_blue), 2))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(rect.adjusted(1, 1, -1, -1), 10, 10)
         p.end()
 
 
@@ -365,8 +383,9 @@ class ControlCenterPopup(MacPopup):
         )
 
         def _flip_dnd() -> None:
-            on_toggle_dnd()
-            self._dnd_on = not self._dnd_on
+            res = on_toggle_dnd()
+            if isinstance(res, bool):
+                self._dnd_on = res
             dnd_row.set_state(self._dnd_on, "On" if self._dnd_on else "Off", "dnd" if self._dnd_on else "dnd_outline")
 
         dnd_row.clicked.connect(_flip_dnd)
@@ -375,9 +394,23 @@ class ControlCenterPopup(MacPopup):
 
         sq_row = QHBoxLayout()
         sq_row.setSpacing(10)
-        sq_night = _CCSquareButton("sun", "Night\nLight", tokens)
+        nl_on = get_night_light_state()
+        sq_night = _CCSquareButton(
+            "sun",
+            "Night\nLight",
+            tokens,
+            active=bool(nl_on),
+            tint_hex="#FF9F0A" if nl_on else None,
+        )
+        nl_tip = (
+            "Night Light is On — click to open Windows settings"
+            if nl_on is True
+            else ("Night Light is Off — click to open Windows settings" if nl_on is False else "Open Windows Night Light settings")
+        )
+        sq_night.setToolTip(nl_tip)
         sq_night.clicked.connect(lambda: (self.close(), open_windows_settings("ms-settings:nightlight")))
         sq_mirror = _CCSquareButton("screen_mirror", "Screen\nMirroring", tokens)
+        sq_mirror.setToolTip("Open Windows Projection options (Win+P)")
         sq_mirror.clicked.connect(lambda: (self.close(), launch_snip("projection")))
         sq_row.addWidget(sq_night, 1)
         sq_row.addWidget(sq_mirror, 1)
@@ -483,13 +516,13 @@ class ControlCenterPopup(MacPopup):
         else:
             sp_badge = QLabel()
             sp_badge.setFixedSize(36, 36)
-            sp_pm = render_svg_pixmap("spotify", "#000000", 24, 2.0)
+            sp_pm = render_svg_pixmap("music_note", tokens.fg, 20, 2.0)
             sp_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
             sp_badge.setPixmap(sp_pm)
-            sp_badge.setStyleSheet("background: #1DB954; border-radius: 18px;")
+            sp_badge.setStyleSheet(f"background: {tokens.tile_bg}; border-radius: 10px;")
             ml.addWidget(sp_badge)
             m_title = "Not Playing"
-            m_sub = "Spotify"
+            m_sub = "No media active"
             m_playing = False
 
         mcol = QVBoxLayout()
@@ -503,6 +536,7 @@ class ControlCenterPopup(MacPopup):
 
         def _flat_btn(ic: str, fn) -> QPushButton:
             b = QPushButton()
+            b.setAccessibleName({"transport_play": "Play", "transport_pause": "Pause", "media_next": "Next track"}.get(ic, ic.replace("_", " ")))
             b.setIcon(render_svg_icon(ic, tokens.fg, 16))
             b.setFixedSize(28, 28)
             b.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -680,7 +714,7 @@ class BluetoothPopup(MacPopup):
 # Wi-Fi Popup
 # ---------------------------------------------------------------------------
 class WifiPopup(MacPopup):
-    _networks_loaded = pyqtSignal(list)
+    _networks_loaded = pyqtSignal(object)
 
     def __init__(self, tokens: MacThemeTokens, status: NetworkStatus, enable_blur: bool = False, parent: QWidget | None = None) -> None:
         super().__init__(tokens, width=292, parent=parent, enable_blur=enable_blur)
@@ -702,7 +736,7 @@ class WifiPopup(MacPopup):
             col.addWidget(_label(f"Signal {status.signal}% · Secured", tokens.fg_muted, 10))
         else:
             col.addWidget(_label("Not Connected", tokens.fg, 12, bold=True))
-            col.addWidget(_label("Select a network below", tokens.fg_muted, 10))
+            col.addWidget(_label(getattr(status, "detail", "") or "Select a network below", tokens.fg_muted, 10))
         hl.addLayout(col, 1)
         self.body.addWidget(hero)
 
@@ -712,7 +746,7 @@ class WifiPopup(MacPopup):
             ip_btn.setStyleSheet(_action_row_style(tokens))
             ip_btn.setCursor(Qt.CursorShape.PointingHandCursor)
 
-            def _copy_ip(val: str = status.local_ip) -> None:
+            def _copy_ip(_checked: bool = False, val: str = status.local_ip) -> None:
                 cb = QGuiApplication.clipboard()
                 if cb is not None:
                     cb.setText(val)
@@ -732,16 +766,17 @@ class WifiPopup(MacPopup):
             self.body.addLayout(self._net_box)
             self._networks_loaded.connect(self._populate_networks)
 
-            def _scan() -> None:
-                nets = list_wifi_networks()
-                if not sip.isdeleted(self):
-                    self._networks_loaded.emit(nets)
-
-            threading.Thread(target=_scan, daemon=True).start()
+            self._scan_running = False
+            self._refresh_networks()
         else:
             self._loading = None
+            self.body.addLayout(self._net_box)
+            self._networks_loaded.connect(self._populate_networks)
 
         self.add_divider()
+        refresh = QPushButton("Refresh nearby networks")
+        refresh.clicked.connect(lambda: self._refresh_networks())
+        self.body.addWidget(refresh)
         more = QPushButton("  Network Settings…")
         more.setIcon(render_svg_icon("settings", tokens.fg, 14))
         more.setStyleSheet(_action_row_style(tokens))
@@ -749,15 +784,32 @@ class WifiPopup(MacPopup):
         more.clicked.connect(lambda: (self.close(), open_windows_settings("ms-settings:network")))
         self.body.addWidget(more)
 
+    def _refresh_networks(self):
+        if getattr(self, "_scan_running", False):
+            return
+        self._scan_running = True
+        def worker():
+            nets = list_wifi_networks()
+            try:
+                self._networks_loaded.emit(nets)
+            except RuntimeError:
+                pass
+        threading.Thread(target=worker, name="WinBar-WifiScan", daemon=True).start()
+
     def _populate_networks(self, nets: list[tuple[str, int]]) -> None:
         if sip.isdeleted(self):
             return
+        self._scan_running = False
+        while self._net_box.count():
+            row = self._net_box.takeAt(0).widget()
+            if row is not None:
+                row.deleteLater()
         if self._loading is not None and not sip.isdeleted(self._loading):
             self._loading.hide()
         if self._shimmer is not None and not sip.isdeleted(self._shimmer):
             self._shimmer.hide()
         if not nets:
-            self._net_box.addWidget(_label("No networks found", self.tokens.fg_muted, 11))
+            self._net_box.addWidget(_label(getattr(nets, "message", "") or "No networks found. Try again after the wireless scan finishes.", self.tokens.fg_muted, 11))
             self.adjustSize()
             return
         self._net_box.addWidget(_label("AVAILABLE NETWORKS", self.tokens.fg_muted, 9, bold=True))
@@ -906,6 +958,18 @@ class VolumePopup(MacPopup):
         slider.valueChanged.connect(_on_change)
         cl.addWidget(slider)
         self.body.addWidget(card)
+
+        out_devs = list_audio_output_devices()
+        if out_devs:
+            self.body.addWidget(_label("OUTPUT DEVICE", tokens.fg_muted, 9, bold=True))
+            for d_name, is_def in out_devs[:4]:
+                d_lbl = QPushButton(f"  {d_name}")
+                d_lbl.setIcon(render_svg_icon("volume_high" if is_def else "volume_low", tokens.accent_blue if is_def else tokens.fg, 12))
+                d_lbl.setCursor(Qt.CursorShape.PointingHandCursor)
+                d_lbl.setToolTip("Active output device — click to open Sound settings" if is_def else "Open Windows Sound settings to switch output")
+                d_lbl.setStyleSheet(_action_row_style(tokens))
+                d_lbl.clicked.connect(lambda: (self.close(), open_windows_settings("ms-settings:sound")))
+                self.body.addWidget(d_lbl)
 
         self._apps_box = QVBoxLayout()
         self._apps_box.setSpacing(6)
@@ -1089,6 +1153,7 @@ class UserPopup(MacPopup):
         tokens: MacThemeTokens,
         on_open_settings: Callable[[], None],
         enable_blur: bool = False,
+        update_tag: str = "",
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(tokens, width=250, parent=parent, enable_blur=enable_blur)
@@ -1116,9 +1181,12 @@ class UserPopup(MacPopup):
             ("Restart…", "power", restart_pc, "Restart your PC now?"),
             ("Shut Down…", "power", shutdown_pc, "Shut down your PC now?"),
         ]
+        if update_tag:
+            items.insert(0, (f"Update Available ({update_tag})…", "settings", on_open_settings, None))
         for text, icon_name, fn, confirm_msg in items:
             btn = QPushButton(f"  {text}")
-            btn.setIcon(render_svg_icon(icon_name, tokens.accent_red if "Shut" in text else tokens.fg, 14))
+            ic_col = tokens.accent_red if "Shut" in text else (tokens.accent_blue if text.startswith("Update Available") else tokens.fg)
+            btn.setIcon(render_svg_icon(icon_name, ic_col, 14))
             btn.setStyleSheet(_action_row_style(tokens))
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
 

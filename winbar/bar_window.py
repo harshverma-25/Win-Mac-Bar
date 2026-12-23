@@ -12,6 +12,7 @@ import threading
 import time
 from ctypes import wintypes
 from typing import Any, Callable
+from winbar.services.countdown import Countdown
 
 from PyQt6 import sip
 from PyQt6.QtCore import (
@@ -43,6 +44,7 @@ from PyQt6.QtWidgets import (
     QLabel,
     QMenu,
     QMessageBox,
+    QPushButton,
     QSystemTrayIcon,
     QWidget,
 )
@@ -200,15 +202,18 @@ class _IslandBackdrop(QWidget):
         p.end()
 
 
-class BarItem(QWidget):
+class BarItem(QPushButton):
     """Menu bar item with smooth hover fade, subtle press feedback, gradient active pill & equalizer."""
 
-    clicked = pyqtSignal(object)
+    activated = pyqtSignal(object)
     hovered_signal = pyqtSignal(object)
 
     def __init__(self, widget_id: str, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.widget_id = widget_id
+        self.setAccessibleName(WIDGET_CATALOG.get(widget_id, {}).get("label", widget_id))
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.clicked.connect(lambda _checked=False: self.activated.emit(self))
         self._hovered = False
         self._pressed = False
         self._active = False
@@ -251,6 +256,9 @@ class BarItem(QWidget):
 
     def get_hover_alpha(self) -> float:
         return self._hover_alpha
+
+    def sizeHint(self):
+        return self._layout.sizeHint()
 
     def set_hover_alpha(self, val: float) -> None:
         self._hover_alpha = max(0.0, min(1.0, val))
@@ -330,7 +338,6 @@ class BarItem(QWidget):
             self._pressed = True
             self._layout.setContentsMargins(7, 1, 7, 0)
             self.update()
-            self.clicked.emit(self)
         super().mousePressEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:  # type: ignore[override]
@@ -349,7 +356,6 @@ class BarItem(QWidget):
 
     def paintEvent(self, event) -> None:  # type: ignore[override]
         if self._tokens is None:
-            super().paintEvent(event)
             return
 
         if self._feature_on and self._hover_alpha <= 0.05:
@@ -389,7 +395,12 @@ class BarItem(QWidget):
                 p.setBrush(fill)
             p.drawRoundedRect(rect, RADIUS_PILL, RADIUS_PILL)
             p.end()
-        super().paintEvent(event)
+        if self.hasFocus():
+            p = QPainter(self)
+            p.setPen(QPen(QColor(self._tokens.accent_blue), 2))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 5, 5)
+            p.end()
 
 
 class WinBarWindow(QWidget):
@@ -416,7 +427,18 @@ class WinBarWindow(QWidget):
         self._media_tint_hex: str | None = None
         self.volume_ctrl = VolumeController()
         self._media_service = MediaService(self)
+        from winbar.services import taskbar_service as tb
+        self._clock_hide_applied = False
+        self._preferences_restored = False
+        try:
+            self._taskbar_original = tb.capture_preferences()
+        except OSError:
+            self._taskbar_original = None
+            logging.warning("Could not snapshot taskbar preferences", exc_info=True)
         self._local_player = BuiltInMusicPlayer(config=config, parent=self)
+        from winbar.services.update_job import update_job
+        self._update_job = update_job()
+        self._update_job.apply_update = self._apply_downloaded_update
         self._media_state = MediaState()
         self._media_service.state_changed.connect(self._on_media_state_changed)
         self._local_player.state_changed.connect(self._on_local_media_state_changed)
@@ -433,6 +455,7 @@ class WinBarWindow(QWidget):
         self._brightness = 75
         self._dnd_on = get_dnd_state()
         self._keep_awake = False
+        self._awake_countdown = Countdown()
         self._keep_awake_sec = 0
         self._mic_active = False
         self._cam_active = False
@@ -446,6 +469,7 @@ class WinBarWindow(QWidget):
         w_unit = str(config.get("weather_unit", "C"))
         self._weather_temp, self._weather_detail = load_cached_weather(w_unit)
         self._clipboard_history: list[str] = []
+        self._countdown = Countdown()
         self._timer_sec = 0
         self._timer_running = False
         self._hidden_by_fullscreen = False
@@ -566,6 +590,7 @@ class WinBarWindow(QWidget):
 
         menu = QMenu()
         menu.addAction("WinBar Settings…", self.open_settings)
+        menu.addAction("Focus Menu Bar", self._focus_menu_bar)
         menu.addAction("Check for Updates…", lambda: self.check_for_updates_async(manual=True))
         menu.addAction("Refresh Status", lambda: (self._poll_fast(), self._poll_slow_async()))
         menu.addAction("Open Config Folder", self._open_config_dir)
@@ -599,6 +624,15 @@ class WinBarWindow(QWidget):
 
         threading.Thread(target=_worker, name="WinBar-UpdateCheck", daemon=True).start()
 
+    def _focus_menu_bar(self) -> None:
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        for item in self._items.values():
+            if item.isVisible():
+                item.setFocus(Qt.FocusReason.ShortcutFocusReason)
+                break
+
     def _show_update_dialog(self, info) -> None:
         if info is None:
             return
@@ -627,25 +661,31 @@ class WinBarWindow(QWidget):
                 if self._tray is not None:
                     self._tray.showMessage(
                         f"WinBar {info.tag} Available",
-                        "Click here or update from the popup window.",
+                        "Click here or open Settings → General to update.",
                         QSystemTrayIcon.MessageIcon.Information,
                         6000,
                     )
-                if self._hidden_by_fullscreen:
-                    self._pending_update_popup = True
-                else:
-                    self._show_update_dialog(info)
+                # Only pop up / steal focus on explicit manual checks (WB-24)
+                if manual:
+                    if self._hidden_by_fullscreen:
+                        self._pending_update_popup = True
+                    else:
+                        self._show_update_dialog(info)
         elif manual and self._tray is not None:
             self._tray.showMessage("WinBar Updates", msg, QSystemTrayIcon.MessageIcon.Information, 3500)
         if self._settings_is_alive() and self._settings_win is not None and hasattr(self._settings_win, "on_update_result"):
             self._settings_win.on_update_result(info, msg)
 
-    def _apply_downloaded_update(self, downloaded_path, mode: str) -> None:
+    def _apply_downloaded_update(self, downloaded_path, mode: str) -> bool:
         from winbar.services.update_service import launch_in_place_update
 
-        self.cleanup()
+        if not self._save_pending_notes():
+            return False
         if launch_in_place_update(downloaded_path, mode):
+            self.cleanup()
             QApplication.quit()
+            return True
+        return False
 
     def _open_config_dir(self) -> None:
         try:
@@ -663,6 +703,8 @@ class WinBarWindow(QWidget):
                 logging.warning("Failed to open crash log", exc_info=True)
 
     def _restart_app(self) -> None:
+        if not self._save_pending_notes():
+            return
         self.cleanup()
         # Delay child start briefly so the exiting instance releases its single-instance mutex first.
         if getattr(sys, "frozen", False):
@@ -678,6 +720,8 @@ class WinBarWindow(QWidget):
         QApplication.quit()
 
     def _quit_app(self) -> None:
+        if not self._save_pending_notes():
+            return
         self.cleanup()
         QApplication.quit()
 
@@ -704,11 +748,25 @@ class WinBarWindow(QWidget):
         self._reposition_and_blur()
         self._refresh_all_visuals()
 
+    def _target_screen(self):
+        target = str(self.config.get("display_target", "primary") or "primary")
+        if target != "primary":
+            for s in QGuiApplication.screens():
+                if s.name() == target:
+                    return s
+        return QGuiApplication.primaryScreen()
+
     def _dpr(self) -> float:
-        screen = QGuiApplication.primaryScreen()
+        screen = self._target_screen()
         return float(screen.devicePixelRatio()) if screen else 1.0
 
-    def _close_active_popup(self) -> None:
+    def _save_pending_notes(self) -> bool:
+        popup = self._active_popup
+        return not (popup is not None and not sip.isdeleted(popup) and hasattr(popup, "_save_notes")) or popup._save_notes()
+
+    def _close_active_popup(self) -> bool:
+        if not self._save_pending_notes():
+            return False
         popup = self._active_popup
         closed_wid = self._active_popup_wid
         self._active_popup = None
@@ -721,6 +779,7 @@ class WinBarWindow(QWidget):
                 popup.close()
             except RuntimeError:
                 pass
+        return True
 
     def _popup_is_alive(self) -> bool:
         return self._active_popup is not None and not sip.isdeleted(self._active_popup)
@@ -808,7 +867,7 @@ class WinBarWindow(QWidget):
                 bd.hide()
 
     def _reposition_and_blur(self) -> None:
-        screen = QGuiApplication.primaryScreen()
+        screen = self._target_screen()
         if not screen:
             return
         geo = screen.geometry()
@@ -1015,7 +1074,7 @@ class WinBarWindow(QWidget):
                 else:
                     item.text_label.setFont(self._bar_font)
                 item.set_tokens(self.tokens)
-                item.clicked.connect(self._on_item_clicked)
+                item.activated.connect(self._on_item_clicked)
                 item.hovered_signal.connect(self._on_item_hovered)
                 if wid == "volume":
                     item.set_wheel_handler(self._on_volume_wheel)
@@ -1091,7 +1150,7 @@ class WinBarWindow(QWidget):
                     m, s = divmod(self._timer_sec, 60)
                     item.set_text(f"{m:02d}:{s:02d}")
                 else:
-                    item.set_text("")
+                    item.set_text("Done" if self._countdown.finished else "")
                 item.set_feature_on(self._timer_running)
                 item.setToolTip("Timer / Pomodoro" + (" (Running)" if self._timer_running else ""))
 
@@ -1180,10 +1239,10 @@ class WinBarWindow(QWidget):
             elif wid == "volume":
                 if self._muted or self._volume == 0:
                     icon_name = "volume_mute"
-                    item.setToolTip("Sound: Muted (scroll to adjust)")
+                    item.setToolTip("Sound: Muted (scroll: volume · middle-click: unmute)")
                 else:
                     icon_name = "volume_low" if self._volume < 35 else ("volume_mid" if self._volume < 70 else "volume_high")
-                    item.setToolTip(f"Sound: {self._volume}% (scroll to adjust)")
+                    item.setToolTip(f"Sound: {self._volume}% (scroll: volume · middle-click: mute)")
                 key = (icon_name, fg, dpr)
                 if self._render_cache.get(wid) != key:
                     self._render_cache[wid] = key
@@ -1285,7 +1344,8 @@ class WinBarWindow(QWidget):
             self._active_hwnd = hwnd
             item = self._items.get("active_app")
             if item is not None and not sip.isdeleted(item):
-                item.set_text(name)
+                short = name if len(name) <= 22 else (name[:21].rstrip() + "…")
+                item.set_text(short)
                 item.setToolTip(f"{name} — click for window actions")
                 self.update()
 
@@ -1358,35 +1418,47 @@ class WinBarWindow(QWidget):
         self._refresh_all_visuals()
 
     def _on_clipboard_changed(self) -> None:
+        from winbar.services.clipboard_history import capture
         try:
             cb = QGuiApplication.clipboard()
-            if cb is None:
-                return
-            txt = cb.text().strip()
-            if not txt:
-                return
-            if txt in self._clipboard_history:
-                self._clipboard_history.remove(txt)
-            self._clipboard_history.insert(0, txt)
-            self._clipboard_history = self._clipboard_history[:20]
-        except Exception:
-            pass
+            capture(self._clipboard_history, cb.mimeData() if cb is not None else None,
+                    bool(self.config.get("clipboard_capture", True)))
+        except (RuntimeError, OSError):
+            logging.debug("Clipboard unavailable", exc_info=True)
+
+
+    @property
+    def _timer_sec(self) -> int:
+        return self._countdown.remaining
+
+    @_timer_sec.setter
+    def _timer_sec(self, value: int) -> None:
+        self._countdown.reset(value)
+
+    @property
+    def _timer_running(self) -> bool:
+        return self._countdown.running
+
+    @_timer_running.setter
+    def _timer_running(self, value: bool) -> None:
+        self._countdown.resume() if value else self._countdown.pause()
+
+    @property
+    def _keep_awake_sec(self) -> int:
+        return self._awake_countdown.remaining
+
+    @_keep_awake_sec.setter
+    def _keep_awake_sec(self, value: int) -> None:
+        self._awake_countdown.reset(value)
+        self._awake_countdown.resume()
 
     def _tick_timers(self) -> None:
-        changed = False
-        if self._timer_running and self._timer_sec > 0:
-            self._timer_sec -= 1
-            changed = True
-            if self._timer_sec == 0:
-                self._timer_running = False
-                if self._tray is not None:
-                    self._tray.showMessage("WinBar Timer", "Timer finished!", QSystemTrayIcon.MessageIcon.Information, 4000)
-        if self._keep_awake and self._keep_awake_sec > 0:
-            self._keep_awake_sec -= 1
-            if self._keep_awake_sec == 0:
-                self._keep_awake = False
-                set_keep_awake(False)
-                changed = True
+        changed = self._timer_running or self._awake_countdown.running
+        if self._countdown.poll() and self._tray is not None:
+            self._tray.showMessage("WinBar Timer", "Timer finished!", QSystemTrayIcon.MessageIcon.Information, 4000)
+        if self._keep_awake and self._awake_countdown.poll():
+            self._keep_awake = False
+            set_keep_awake(False)
         if changed:
             self._refresh_all_visuals()
 
@@ -1406,7 +1478,7 @@ class WinBarWindow(QWidget):
         if self._shell_fs_hwnd != 0 or is_foreground_fullscreen(self._fullscreen_ignore_hwnds(), bar_hwnd=int(self.winId())):
             return
         try:
-            screen = QGuiApplication.primaryScreen()
+            screen = self._target_screen()
             if not screen:
                 return
             sgeo = screen.geometry()
@@ -1679,14 +1751,22 @@ class WinBarWindow(QWidget):
             self.theme_watcher.set_theme_mode(str(self.config.get("theme_mode", "auto")))
         self.tokens = self.theme_watcher.tokens
 
+        if "clipboard_capture" in dirty and not self.config.get("clipboard_capture", True):
+            self._clipboard_history.clear()
+            if self._popup_is_alive() and hasattr(self._active_popup, "clear_clipboard_history"):
+                self._active_popup.clear_clipboard_history()  # type: ignore[union-attr]
+            if self._active_popup_wid in ("clipboard", "search"):
+                self._close_active_popup()
         if "layout" in dirty:
             self._rebuild_widgets()
             self._reposition_and_blur()
-            return
 
-        if dirty & {"bar_height", "item_spacing", "font_size"}:
+        if dirty & {"bar_height", "item_spacing", "font_size", "font_family"}:
+            if "font_family" in dirty:
+                self._font_family = resolve_ui_font_family(str(self.config.get("font_family", "SF Pro Text")))
+                self._render_cache.clear()
             self._apply_live_sizing()
-        if dirty & {"bar_style", "corner_style", "corner_radius", "reserve_screen_space"}:
+        if dirty & {"bar_style", "corner_style", "corner_radius", "reserve_screen_space", "display_target"}:
             self._reposition_and_blur()
         elif dirty & {"blur_strength", "bar_opacity", "preset", "reactive_media_tint"}:
             self._update_blur_only()
@@ -1763,6 +1843,8 @@ class WinBarWindow(QWidget):
     def _apply_taskbar_overrides(self) -> None:
         mode = self._taskbar_clip_mode()
         if not hasattr(self, "_tb_clip_event"):
+            from winbar.services.clip_gate import ClipGate
+            self._tb_clip_gate = ClipGate()
             self._tb_clip_event = threading.Event()
             self._tb_clip_stop = False
             self._tb_clip_thread: threading.Thread | None = None
@@ -1773,17 +1855,21 @@ class WinBarWindow(QWidget):
         try:
             from winbar.services import taskbar_service as tb
 
-            if bool(self.config.get("taskbar_hide_clock", False)):
-                tb.set_clock_visible(False)
+            hide_clock = bool(self.config.get("taskbar_hide_clock", False))
+            if hide_clock or self._clock_hide_applied:
+                if tb.set_clock_visible(not hide_clock):
+                    self._clock_hide_applied = hide_clock
+                else:
+                    logging.warning("Could not apply taskbar clock preference")
 
             if mode == "none":
                 self._tb_clip_timer.stop()
-                self._tb_clip_stop = True
+                self._tb_clip_gate.invalidate()
                 self._tb_clip_event.set()
-                self._set_clip_flag(False)
-                tb.restore_clip_region()
+                self._finish_clip_restore()
             else:
                 self._tb_clip_stop = False
+                self._tb_clip_gate.enable()
                 self._set_clip_flag(True)
                 if self._tb_clip_thread is None or not self._tb_clip_thread.is_alive():
                     self._tb_clip_thread = threading.Thread(
@@ -1795,6 +1881,17 @@ class WinBarWindow(QWidget):
                     self._tb_clip_timer.start()
         except Exception:
             pass
+
+    def _finish_clip_restore(self):
+        from winbar.services import taskbar_service as tb
+        if not getattr(self, "_tb_clip_stop", False) and self._taskbar_clip_mode() != "none":
+            return
+        if self._tb_clip_gate.restore(tb.restore_clip_region):
+            self._set_clip_flag(False)
+        elif not getattr(self, "_tb_clip_stop", False):
+            QTimer.singleShot(200, self._finish_clip_restore)
+        else:
+            logging.warning("Taskbar restore still pending; recovery flag retained for watchdog")
 
     def _tick_taskbar_clip(self) -> None:
         mode = self._taskbar_clip_mode()
@@ -1823,13 +1920,15 @@ class WinBarWindow(QWidget):
                 self._tb_clip_event.clear()
                 if getattr(self, "_tb_clip_stop", False):
                     break
+                generation = self._tb_clip_gate.token()
                 mode = self._taskbar_clip_mode()
                 if mode == "none":
                     continue
                 try:
                     rad = int(self.config.get("taskbar_pill_radius", 10))
                     pad = int(self.config.get("taskbar_pill_padding", 10))
-                    clipper.apply(mode, corner_radius=rad, pad_x=pad)
+                    clipper.apply(mode, corner_radius=rad, pad_x=pad,
+                                  commit=lambda operation: self._tb_clip_gate.commit(generation, operation))
                 except Exception:
                     pass
         except Exception:
@@ -1929,15 +2028,16 @@ class WinBarWindow(QWidget):
             ("empty recycle bin trash", "Empty Recycle Bin", "Delete all items in Recycle Bin", "trash", lambda: _confirm_and_run("Empty Recycle Bin", "Permanently delete all items in the Recycle Bin?", empty_recycle_bin)),
         ]
 
-    def _toggle_dnd(self) -> None:
+    def _toggle_dnd(self) -> bool:
         target = not self._dnd_on
         if set_dnd_state(target):
             self._dnd_on = target
         else:
-            # Fallback to local state + open Windows Focus settings if blocked
-            self._dnd_on = target
+            # Do not show fake Focus state when Windows blocks the write; refresh from OS.
             open_windows_settings("ms-settings:quiethours")
+            self._dnd_on = get_dnd_state()
         self._refresh_all_visuals()
+        return self._dnd_on
 
     def _on_item_hovered(self, item: BarItem) -> None:
         if not self._popup_is_alive() or sip.isdeleted(item):
@@ -1961,7 +2061,8 @@ class WinBarWindow(QWidget):
         self._open_popup_for(wid, anchor=item)
 
     def _open_popup_for(self, wid: str, anchor: BarItem | None = None) -> None:
-        self._close_active_popup()
+        if not self._close_active_popup():
+            return
         anchor_widget: QWidget = (
             anchor if (anchor is not None and not sip.isdeleted(anchor)) else self._items.get("overflow") or self
         )
@@ -2038,7 +2139,8 @@ class WinBarWindow(QWidget):
                 on_dismiss=self._dismiss_current_media,
             )
         elif wid == "user":
-            popup = UserPopup(tok, on_open_settings=self.open_settings, enable_blur=p_blur)
+            u_tag = self._available_update.tag if self._available_update is not None else ""
+            popup = UserPopup(tok, on_open_settings=self.open_settings, enable_blur=p_blur, update_tag=u_tag)
         elif wid == "search":
             from winbar.ui.spotlight_popup import SpotlightPopup
 
@@ -2094,7 +2196,9 @@ class WinBarWindow(QWidget):
             elif wid == "screenshot":
                 popup = extras.ScreenshotPopup(tok, enable_blur=p_blur)
             elif wid == "clipboard":
-                popup = extras.ClipboardPopup(tok, self._clipboard_history, lambda: self._clipboard_history.clear(), enable_blur=p_blur)
+                popup = extras.ClipboardPopup(tok, self._clipboard_history, lambda: self._clipboard_history.clear(), enable_blur=p_blur,
+                                              capture_enabled=bool(self.config.get("clipboard_capture", True)),
+                                              on_capture_changed=lambda enabled: self.config.update(clipboard_capture=enabled))
             elif wid == "timer":
                 def _start_timer(secs: int) -> None:
                     self._timer_sec = secs
@@ -2110,7 +2214,8 @@ class WinBarWindow(QWidget):
                     self._timer_running = False
                     self._refresh_all_visuals()
 
-                popup = extras.TimerPopup(tok, self._timer_sec, self._timer_running, _start_timer, _toggle_pause, _reset_timer, enable_blur=p_blur)
+                popup = extras.TimerPopup(tok, self._timer_sec, self._timer_running, _start_timer, _toggle_pause, _reset_timer, enable_blur=p_blur,
+                                          state_provider=lambda: (self._timer_sec, self._timer_running, self._countdown.finished))
             elif wid == "notes":
                 popup = extras.NotesPopup(tok, enable_blur=p_blur)
             elif wid == "recycle_bin":
@@ -2179,21 +2284,20 @@ class WinBarWindow(QWidget):
         menu.exec(event.globalPos())
 
     def cleanup(self) -> None:
+        if hasattr(self, "_update_job"):
+            self._update_job.cancel()
         self._close_active_popup()
         self._tb_clip_stop = True
         if hasattr(self, "_tb_clip_event"):
             self._tb_clip_event.set()
         if hasattr(self, "_tb_clip_timer"):
             self._tb_clip_timer.stop()
-        # Always restore native Windows taskbar region on exit so user is never stuck without a tray
-        self._set_clip_flag(False)
-        if self._taskbar_clip_mode() != "none":
-            try:
-                from winbar.services import taskbar_service as tb
-
-                tb.restore_clip_region()
-            except Exception:
-                pass
+        # Invalidate before restore; UIA measurements outside the gate cannot commit later.
+        if hasattr(self, "_tb_clip_gate"):
+            self._finish_clip_restore()
+        if not self._preferences_restored and self.config.get("taskbar_restore_on_exit", False) and self._taskbar_original is not None:
+            from winbar.services import taskbar_service as tb
+            self._preferences_restored = tb.restore_preferences(self._taskbar_original)
         if hasattr(self, "_left_backdrop"):
             self._left_backdrop.hide()
         if hasattr(self, "_right_backdrop"):

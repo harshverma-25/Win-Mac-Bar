@@ -57,7 +57,7 @@ No Python installation required. Pick either option below:
 
 WinBar is built with **Python + PyQt6** and tuned to stay light in the background:
 
-- **Memory (RAM):** **~77–105 MB** at idle *(measured in WinBar Settings → General and Windows Task Manager)*. Popups, Spotlight, and the Settings window are lazy-loaded only when opened, and Pillow is not used.
+- **Memory (RAM):** **~77–105 MB** at idle *(Windows 11, Python 3.14 + PyQt6, idle desktop with popups closed, measured via Settings → General and Task Manager)*. Popups, Spotlight, and the Settings window are lazy-loaded only when opened, and Pillow is not used.
 - **CPU:** **~0% at idle** — background polling uses coalesced timers and worker threads, and UIA taskbar clipping only updates when taskbar bounds change.
 
 ---

@@ -236,7 +236,7 @@ class MacPopup(QWidget):
         self._anchor_rect = QRect(anchor_global, anchor.size())
 
         screen = QGuiApplication.screenAt(anchor_global) or QGuiApplication.primaryScreen()
-        geo: QRect = screen.geometry() if screen else QRect(0, 0, 1920, 1080)
+        geo: QRect = screen.availableGeometry() if screen else QRect(0, 0, 1920, 1080)
 
         bottom_pos = anchor.mapToGlobal(QPoint(0, anchor.height()))
         sp = self._shadow_pad
@@ -247,6 +247,10 @@ class MacPopup(QWidget):
 
         target_x = max(geo.left() + 6, min(geo.right() - self.width() - 6, target_x))
         target_y = bottom_pos.y() + 8 - sp
+        max_y = geo.bottom() - self.height() - 6
+        if max_y >= geo.top() + 4:
+            target_y = min(target_y, max_y)
+        target_y = max(geo.top() + 2 - sp, target_y)
         end_pos = QPoint(target_x, target_y)
         start_pos = QPoint(target_x, target_y - 12)
         self._end_pos = end_pos

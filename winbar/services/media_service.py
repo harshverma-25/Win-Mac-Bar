@@ -76,7 +76,8 @@ def open_spotify() -> None:
 
 def open_music_folder() -> None:
     try:
-        music = Path.home() / "Music"
+        from winbar.services.known_folders import music_folder
+        music = music_folder()
         music.mkdir(parents=True, exist_ok=True)
         os.startfile(str(music))  # type: ignore[attr-defined]
     except Exception as exc:

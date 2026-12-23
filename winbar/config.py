@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from PyQt6.QtCore import QObject, pyqtSignal
+from winbar.storage import atomic_write_text
 
 CONFIG_DIR = Path.home() / ".winbar"
 CONFIG_FILE = CONFIG_DIR / "config.json"
@@ -70,6 +71,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "media_volume": 85,
     "media_shuffle": False,
     "media_repeat": "off",  # "off" | "all" | "one"
+    "music_folders": [],
+    "clipboard_capture": True,
+    "taskbar_restore_on_exit": False,
     "spotlight_hotkey": "alt_space",  # "alt_space" | "ctrl_space"
     "spotlight_files": True,
     "spotlight_conversions": True,
@@ -94,6 +98,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "auto_hide_fullscreen": True,
     "reserve_screen_space": True,
     "auto_check_updates": True,
+    "display_target": "primary",
     "layout": {
         "left": [
             "user",
@@ -137,6 +142,8 @@ class ConfigManager(QObject):
 
     changed = pyqtSignal(dict)
     keys_changed = pyqtSignal(dict, set)
+    save_failed = pyqtSignal(str)
+    saved = pyqtSignal()
 
     def __init__(self) -> None:
         super().__init__()
@@ -216,6 +223,8 @@ class ConfigManager(QObject):
             merged["font_family"] = "SF Pro Text"
 
         merged["layout"] = layout
+        folders = merged.get("music_folders", [])
+        merged["music_folders"] = list(dict.fromkeys(p for p in folders if isinstance(p, str) and p.strip()))[:32] if isinstance(folders, list) else []
         try:
             merged["corner_radius"] = max(0, min(16, int(merged["corner_radius"])))
         except Exception:
@@ -229,6 +238,8 @@ class ConfigManager(QObject):
         except Exception:
             merged["taskbar_pill_padding"] = 10
         for bkey in (
+            "clipboard_capture",
+            "taskbar_restore_on_exit",
             "spotlight_files",
             "spotlight_conversions",
             "spotlight_clipboard",
@@ -269,6 +280,8 @@ class ConfigManager(QObject):
             merged["bar_opacity"] = max(0.15, min(1.0, float(merged["bar_opacity"])))
         except Exception:
             merged["bar_opacity"] = 0.48
+        if not isinstance(merged.get("display_target"), str) or not merged["display_target"].strip():
+            merged["display_target"] = "primary"
         try:
             merged["font_size"] = max(11.0, min(15.0, float(merged["font_size"])))
         except Exception:
@@ -292,13 +305,15 @@ class ConfigManager(QObject):
                     logging.warning("Failed to back up corrupt config.json", exc_info=True)
         return deepcopy(DEFAULT_CONFIG)
 
-    def save(self) -> None:
+    def save(self) -> bool:
         try:
-            CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-            with CONFIG_FILE.open("w", encoding="utf-8") as fh:
-                json.dump(self._data, fh, indent=2)
+            atomic_write_text(CONFIG_FILE, json.dumps(self._data, indent=2))
+            self.saved.emit()
+            return True
         except Exception:
             logging.warning("Failed to save config.json", exc_info=True)
+            self.save_failed.emit("Could not save settings. Check folder permissions and free disk space.")
+            return False
 
     @property
     def data(self) -> dict[str, Any]:
@@ -375,8 +390,11 @@ class ConfigManager(QObject):
             raw = json.loads(path.read_text(encoding="utf-8"))
             if not isinstance(raw, dict):
                 return False
+            previous = self._data
             self._data = self._sanitize(raw)
-            self.save()
+            if not self.save():
+                self._data = previous
+                return False
             self.keys_changed.emit(self._data, set(self._data.keys()))
             self.changed.emit(self._data)
             return True

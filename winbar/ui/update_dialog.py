@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import threading
 import webbrowser
 
 from PyQt6 import sip
@@ -25,6 +24,7 @@ from winbar.services.update_service import (
     UpdateInfo,
     detect_install_mode,
     download_update_asset,
+    has_matching_asset,
     set_skipped_version,
 )
 from winbar.theme import MacThemeTokens
@@ -47,7 +47,10 @@ class UpdateDialog(QWidget):
         self._info = info
         self._tokens = tokens
         self._on_apply_update = on_apply_update
+        from winbar.services.update_job import update_job
+        self._job = update_job()
         self._mode = detect_install_mode()
+        self._manual_update = not has_matching_asset(info, self._mode)
 
         self.setWindowTitle("Software Update")
         self.setWindowIcon(app_logo_icon(tokens.fg, 24))
@@ -56,14 +59,15 @@ class UpdateDialog(QWidget):
             | Qt.WindowType.WindowStaysOnTopHint
             | Qt.WindowType.WindowCloseButtonHint
         )
-        self.setFixedWidth(440)
+        self.setMinimumWidth(360)
+        self.setMaximumWidth(440)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
 
-        bg = "#1E1E1E" if tokens.is_dark else "#F5F5F7"
-        card = "#2A2A2C" if tokens.is_dark else "#FFFFFF"
-        border = "rgba(255,255,255,0.10)" if tokens.is_dark else "rgba(0,0,0,0.10)"
-        fg = "#FFFFFF" if tokens.is_dark else "#1D1D1F"
-        muted = "#98989D" if tokens.is_dark else "#6E6E73"
+        bg = tokens.window_bg
+        card = tokens.card_bg_hex
+        border = tokens.divider
+        fg = tokens.fg
+        muted = tokens.fg_muted
         accent = tokens.accent_blue
 
         self.setStyleSheet(
@@ -128,6 +132,10 @@ class UpdateDialog(QWidget):
         self._status = QLabel("")
         self._status.setStyleSheet(f"color: {muted}; font-size: 11px; background: transparent;")
         self._status.hide()
+        if self._manual_update and self._mode != "source":
+            self._status.setText("This release has no matching build for your edition. View the release for download options.")
+            self._status.setWordWrap(True)
+            self._status.show()
         root.addWidget(self._status)
 
         self._bar = QProgressBar()
@@ -140,6 +148,7 @@ class UpdateDialog(QWidget):
         btns = QHBoxLayout()
         btns.setSpacing(8)
         skip_btn = QPushButton("Skip This Version")
+        self._skip_btn = skip_btn
         skip_btn.setObjectName("link")
         skip_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         skip_btn.clicked.connect(self._skip_version)
@@ -151,8 +160,13 @@ class UpdateDialog(QWidget):
         self._later_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._later_btn.clicked.connect(self.close)
         btns.addWidget(self._later_btn)
+        self._cancel_btn = QPushButton("Cancel download")
+        self._cancel_btn.setObjectName("secondary")
+        self._cancel_btn.clicked.connect(self._job.cancel)
+        self._cancel_btn.hide()
+        btns.addWidget(self._cancel_btn)
 
-        self._update_btn = QPushButton("View Release" if self._mode == "source" else "Update & Restart")
+        self._update_btn = QPushButton("View Release" if self._manual_update else "Update & Restart")
         self._update_btn.setObjectName("primary")
         self._update_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._update_btn.clicked.connect(self._start_update)
@@ -161,6 +175,8 @@ class UpdateDialog(QWidget):
 
         self._dl_progress.connect(self._on_progress)
         self._dl_finished.connect(self._on_finished)
+        self._job.changed.connect(self._sync_job)
+        self._sync_job()
 
         self.adjustSize()
         scr = QGuiApplication.primaryScreen()
@@ -176,32 +192,36 @@ class UpdateDialog(QWidget):
             pass
 
     def _skip_version(self) -> None:
+        if self._job.active:
+            return
         set_skipped_version(self._info.tag)
         self.close()
 
     def _start_update(self) -> None:
-        if self._mode == "source":
+        if self._manual_update:
             webbrowser.open(self._info.html_url)
             self.close()
             return
-        self._update_btn.setEnabled(False)
-        self._later_btn.setEnabled(False)
-        self._status.setText("Downloading update…")
+        self._job.start(self._info, self._mode)
+
+    def _sync_job(self):
+        job = self._job
+        if job.state == "idle":
+            return
+        self._status.setText(job.message)
+        self._status.setWordWrap(True)
         self._status.show()
-        self._bar.setRange(0, 0)
-        self._bar.show()
+        self._bar.setVisible(job.state == "downloading")
+        self._bar.setRange(0, 100 if job.total else 0)
+        if job.total:
+            self._bar.setValue(min(100, round(100 * job.done / job.total)))
+        self._skip_btn.setEnabled(not job.active)
+        self._update_btn.setEnabled(not job.active)
+        self._later_btn.setEnabled(True)
+        self._later_btn.setText("Background" if job.active else "Later")
+        self._cancel_btn.setVisible(job.state in ("downloading", "cancelling"))
+        self._cancel_btn.setEnabled(job.state == "downloading")
         self.adjustSize()
-        info, mode = self._info, self._mode
-
-        def _worker() -> None:
-            path = download_update_asset(info, mode, on_progress=lambda d, t: self._dl_progress.emit(d, t))
-            if not sip.isdeleted(self):
-                try:
-                    self._dl_finished.emit(path, mode)
-                except RuntimeError:
-                    pass
-
-        threading.Thread(target=_worker, name="WinBar-UpdateDialogDL", daemon=True).start()
 
     def _on_progress(self, done: int, total: int) -> None:
         if total > 0:
@@ -222,4 +242,9 @@ class UpdateDialog(QWidget):
             return
         self._status.setText("Installing update & restarting…")
         if callable(self._on_apply_update):
-            self._on_apply_update(path, mode)
+            if not self._on_apply_update(path, mode):
+                self._status.setText("Could not start the update. WinBar is still running. Retry or view the release.")
+                self._status.setWordWrap(True)
+                self._update_btn.setEnabled(True)
+                self._later_btn.setEnabled(True)
+

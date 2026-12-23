@@ -15,6 +15,7 @@ from PyQt6.QtWidgets import (
     QLineEdit,
     QPushButton,
     QScrollArea,
+    QSlider,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
@@ -88,14 +89,18 @@ def _download_thumb(url: str) -> bytes | None:
     return None
 
 
-class _SeekBar(QWidget):
+class _SeekBar(QSlider):
     """Thin macOS seek bar with live hover timestamp preview."""
 
     seek_requested = pyqtSignal(float)
     hover_time_changed = pyqtSignal(str)  # "" when not hovering
 
     def __init__(self, tokens: MacThemeTokens, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
+        super().__init__(Qt.Orientation.Horizontal, parent)
+        self.setRange(0, 1000)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setAccessibleName("Playback position")
+        self.setAccessibleDescription("Arrow keys seek within the track; Home and End jump to its ends.")
         self._tokens = tokens
         self._ratio = 0.0
         self._duration = 0.0
@@ -105,9 +110,22 @@ class _SeekBar(QWidget):
         self.setFixedHeight(16)
         self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.valueChanged.connect(lambda _value: self.seek_requested.emit(self._ratio) if not self._dragging and self._duration > 0 else None)
+
+    @property
+    def _ratio(self) -> float:
+        return self.value() / 1000.0
+
+    @_ratio.setter
+    def _ratio(self, ratio: float) -> None:
+        blocked = self.blockSignals(True)
+        self.setValue(round(max(0.0, min(1.0, ratio)) * 1000))
+        self.blockSignals(blocked)
 
     def set_duration(self, dur: float) -> None:
         self._duration = max(0.0, dur)
+        self.setSingleStep(max(1, round(5000 / dur)) if dur > 0 else 1)
+        self.setPageStep(max(1, round(30000 / dur)) if dur > 0 else 10)
 
     def set_ratio(self, ratio: float) -> None:
         if not self._dragging:
@@ -130,6 +148,7 @@ class _SeekBar(QWidget):
 
     def mousePressEvent(self, event) -> None:  # type: ignore[override]
         if event.button() == Qt.MouseButton.LeftButton:
+            self.setFocus(Qt.FocusReason.MouseFocusReason)
             self._dragging = True
             self._ratio = self._ratio_from_x(event.position().x())
             if self._duration > 0:
@@ -155,7 +174,7 @@ class _SeekBar(QWidget):
     def paintEvent(self, event) -> None:  # type: ignore[override]
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        h = 5.0 if (self._hovered or self._dragging) else 3.5
+        h = 5.0 if (self._hovered or self._dragging or self.hasFocus()) else 3.5
         y = (self.height() - h) / 2.0
         track = QColor(255, 255, 255, 42) if self._tokens.is_dark else QColor(0, 0, 0, 32)
         p.setPen(Qt.PenStyle.NoPen)
@@ -170,15 +189,20 @@ class _SeekBar(QWidget):
             hx = self.width() * self._hover_ratio
             p.setBrush(QColor(255, 255, 255, 65) if self._tokens.is_dark else QColor(0, 0, 0, 45))
             p.drawRoundedRect(QRectF(hx - 1, y - 1, 2, h + 2), 1, 1)
-        if self._dragging or self._hovered:
+        if self._dragging or self._hovered or self.hasFocus():
             kx = max(5.0, min(self.width() - 5.0, fw))
             p.setBrush(QColor("#FFFFFF") if self._tokens.is_dark else QColor("#1D1D1F"))
             p.drawEllipse(QRectF(kx - 4.5, self.height() / 2.0 - 4.5, 9.0, 9.0))
+        if self.hasFocus():
+            p.setPen(QPen(QColor(self._tokens.accent_blue), 1.5))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 3, 3)
         p.end()
 
 
 class MediaPopup(MacPopup):
-    _search_results_ready = pyqtSignal(list, bool)  # (results, is_local_only)
+    _search_results_ready = pyqtSignal(int, str, list)  # request, query, results
+    _local_hits_ready = pyqtSignal(int, str, list)
     _thumb_loaded = pyqtSignal(str, object)  # (thumb_url, bytes)
 
     def __init__(
@@ -199,6 +223,7 @@ class MediaPopup(MacPopup):
         self._search_results: list = []
         self._result_thumb_labels: dict[str, list[QLabel]] = {}
         self._search_seq = 0
+        self._last_yt_search_ok = True
         self._cur_duration = 0.0
         self._cur_position = 0.0
 
@@ -283,7 +308,13 @@ class MediaPopup(MacPopup):
         self._rendered_err = False
         self._rendered_ext_history = False
 
-        self._search_results_ready.connect(self._populate_search_results)
+        from winbar.services.local_player import music_library
+        self._library = music_library()
+        self._library.changed.connect(self._on_library_changed)
+        self._local_limit = 60
+        self._library.refresh()
+        self._local_hits_ready.connect(self._accept_local_results)
+        self._search_results_ready.connect(self._accept_search_results)
         self._thumb_loaded.connect(self._apply_result_thumb)
         self._local_search_timer = QTimer(self)
         self._local_search_timer.setSingleShot(True)
@@ -376,6 +407,7 @@ class MediaPopup(MacPopup):
             btn.setStyleSheet(
                 f"QPushButton {{ background: transparent; border: none; border-radius: 8px; }}"
                 f"QPushButton:hover {{ background: {self.tokens.pill_hover}; }}"
+                f"QPushButton:focus {{ border: 1px solid {self.tokens.accent_blue}; }}"
             )
             rl = QHBoxLayout(btn)
             rl.setContentsMargins(6, 4, 8, 4)
@@ -478,10 +510,10 @@ class MediaPopup(MacPopup):
     # Search (Live Local + YouTube with Thumbnails)
     # ------------------------------------------------------------------
     def _on_search_text_changed(self, text: str) -> None:
+        self._search_seq += 1
         q = text.strip()
         if not q:
             self._local_search_timer.stop()
-            self._search_seq += 1
             _clear_box(self._results_box)
             self._result_thumb_labels.clear()
             self.adjustSize()
@@ -495,10 +527,18 @@ class MediaPopup(MacPopup):
             return
         from winbar.services.local_player import search_local_music
 
-        hits = search_local_music(q, limit=4)
-        self._populate_search_results(hits, is_local_only=True)
+        seq = self._search_seq
+        tracks = self._library.tracks
+        def worker():
+            hits = [t for t in tracks if q.casefold() in t.title.casefold() or q.casefold() in t.artist.casefold()][:4]
+            try:
+                self._local_hits_ready.emit(seq, q, hits)
+            except RuntimeError:
+                pass
+        threading.Thread(target=worker, name="WinBar-LocalSearch", daemon=True).start()
 
     def _run_youtube_search(self) -> None:
+        self._local_search_timer.stop()
         q = self._search_inp.text().strip()
         if not q:
             return
@@ -511,14 +551,29 @@ class MediaPopup(MacPopup):
         self.adjustSize()
 
         def _worker() -> None:
-            from winbar.services.local_player import search_local_music, search_youtube
+            from winbar.services.local_player import search_local_music, search_youtube_checked
 
             local_hits = search_local_music(q, limit=3)
-            yt_hits = search_youtube(q, limit=5)
+            yt_hits, yt_ok = search_youtube_checked(q, limit=5)
             if not sip.isdeleted(self) and seq == self._search_seq:
-                self._search_results_ready.emit(local_hits + yt_hits, False)
+                self._last_yt_search_ok = yt_ok
+                self._search_results_ready.emit(seq, q, local_hits + yt_hits)
 
         threading.Thread(target=_worker, daemon=True).start()
+
+    def _accept_local_results(self, seq, query, results):
+        if seq == self._search_seq and query == self._search_inp.text().strip():
+            self._populate_search_results(results, is_local_only=True)
+
+    def _on_library_changed(self):
+        if hasattr(self, "_local_search_timer") and not self._library.scanning:
+            self._run_local_preview_search()
+        if self._tabs.current_key() == "local":
+            self._populate_local_tab()
+
+    def _accept_search_results(self, seq: int, query: str, results: list) -> None:
+        if seq == self._search_seq and query == self._search_inp.text().strip():
+            self._populate_search_results(results, is_local_only=False)
 
     def _populate_search_results(self, results: list, is_local_only: bool) -> None:
         if sip.isdeleted(self):
@@ -528,7 +583,12 @@ class MediaPopup(MacPopup):
         self._search_results = results
         if not results:
             if not is_local_only:
-                self._results_box.addWidget(_lbl("No songs found", self.tokens.fg_muted, 11))
+                msg = (
+                    "Could not search YouTube — check your connection."
+                    if not self._last_yt_search_ok
+                    else "No songs found"
+                )
+                self._results_box.addWidget(_lbl(msg, "#FF453A" if not self._last_yt_search_ok else self.tokens.fg_muted, 11))
             self.adjustSize()
             return
 
@@ -596,7 +656,23 @@ class MediaPopup(MacPopup):
                     self._play_music_track(track, queue=self._search_results)
 
                 btn.clicked.connect(_play)
-                self._results_box.addWidget(btn)
+                row_wrap = QHBoxLayout()
+                row_wrap.setContentsMargins(0, 0, 0, 0)
+                row_wrap.setSpacing(2)
+                row_wrap.addWidget(btn, 1)
+                if self._local is not None:
+                    add_q = QPushButton("+")
+                    add_q.setFixedSize(22, 32)
+                    add_q.setToolTip("Add to Up Next queue")
+                    add_q.setCursor(Qt.CursorShape.PointingHandCursor)
+                    add_q.setStyleSheet(
+                        f"QPushButton {{ background: transparent; color: {'#AEAEB2' if self.tokens.is_dark else '#6E6E73'};"
+                        f" border: none; border-radius: 6px; font-size: 13px; font-weight: 600; }}"
+                        f"QPushButton:hover {{ background: {hv}; color: {self.tokens.fg}; }}"
+                    )
+                    add_q.clicked.connect(lambda _c=False, track=tr: self._local.add_to_queue(track))
+                    row_wrap.addWidget(add_q)
+                self._results_box.addLayout(row_wrap)
 
         _add_group("LOCAL LIBRARY", local_hits)
         _add_group("YOUTUBE", yt_hits)
@@ -836,13 +912,52 @@ class MediaPopup(MacPopup):
 
         dismiss_btn.clicked.connect(_do_dismiss)
         dismiss_col.addWidget(dismiss_btn)
+        if self._local is not None and self._local.is_active:
+            more_btn = QPushButton("⋯")
+            more_btn.setFixedSize(22, 22)
+            more_btn.setToolTip("Output device, speed & sleep timer")
+            more_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            more_btn.setStyleSheet(
+                f"QPushButton {{ background: transparent; color: {'#AEAEB2' if self.tokens.is_dark else '#6E6E73'};"
+                f" border: none; border-radius: 6px; font-size: 13px; }}"
+                f"QPushButton:hover {{ background: {self.tokens.pill_hover}; }}"
+            )
+
+            def _open_more() -> None:
+                from PyQt6.QtWidgets import QMenu
+
+                menu = QMenu(more_btn)
+                out_act = menu.addAction(f"Output: {self._local.output_device_name()}")
+                out_act.setEnabled(False)
+                menu.addSeparator()
+                spd_menu = menu.addMenu(f"Speed ({self._local.playback_rate:g}×)")
+                for rate in (0.75, 1.0, 1.25, 1.5, 2.0):
+                    a = spd_menu.addAction(f"{rate:g}×")
+                    a.setCheckable(True)
+                    a.setChecked(abs(self._local.playback_rate - rate) < 0.01)
+                    a.triggered.connect(lambda _c=False, r=rate: self._local.set_playback_rate(r))
+                slp_menu = menu.addMenu(f"Sleep Timer ({self._local.sleep_timer_label})")
+                for label, val in (("Off", 0), ("15 min", 15), ("30 min", 30), ("60 min", 60), ("End of track", "end")):
+                    slp_menu.addAction(label, lambda v=val: self._local.set_sleep_timer(v))
+                menu.exec(more_btn.mapToGlobal(more_btn.rect().bottomLeft()))
+
+            more_btn.clicked.connect(_open_more)
+            dismiss_col.addWidget(more_btn)
         dismiss_col.addStretch()
         hdr.addLayout(dismiss_col)
         self._player_box.addWidget(hero)
 
-        # Inline actionable error bar (Retry / Skip)
+        # Inline status bar: calm amber pill for reconnecting, red card for terminal error
         ctrl_src = self._active_source()
-        if is_err and self._local is not None and self._local.is_active:
+        is_reconnecting = state.app_name.startswith(("Reconnecting", "Retrying", "Skipping"))
+        if is_reconnecting and self._local is not None and self._local.is_active:
+            rec_card = GlassCard(self.tokens, radius=9)
+            rl_row = QHBoxLayout(rec_card)
+            rl_row.setContentsMargins(10, 5, 10, 5)
+            rl_row.addWidget(_lbl(state.app_name, "#FF9F0A", 11, bold=True), 1)
+            self._error_box = rec_card
+            self._player_box.addWidget(rec_card)
+        elif is_err and self._local is not None and self._local.is_active:
             err_card = GlassCard(self.tokens, radius=9)
             el_row = QHBoxLayout(err_card)
             el_row.setContentsMargins(10, 6, 8, 6)
@@ -893,6 +1008,7 @@ class MediaPopup(MacPopup):
 
         def _icon_btn(icon_name: str, sz: int, dim: int, on_click, active: bool = False, tip: str = "") -> QPushButton:
             b = QPushButton()
+            b.setAccessibleName(tip or icon_name.replace("_", " "))
             ic_col = self.tokens.accent_blue if active else self.tokens.fg
             b.setIcon(render_svg_icon(icon_name, ic_col, sz))
             b.setIconSize(QSize(sz, sz))
@@ -1033,18 +1149,24 @@ class MediaPopup(MacPopup):
     # Local ~/Music Library Tab
     # ------------------------------------------------------------------
     def _populate_local_tab(self) -> None:
-        from winbar.services.local_player import scan_local_music
-
         lay = self._local_page[1]
         _clear_box(lay)
-        tracks = scan_local_music(limit=60)
+        all_tracks = self._library.tracks
+        tracks = all_tracks[:self._local_limit]
+        if self._library.scanning:
+            lay.addWidget(_lbl("Indexing music folders…", self.tokens.fg_muted, 11))
+        if self._library.error:
+            lay.addWidget(_lbl("Could not index music. Check your folders and retry.", self.tokens.fg_muted, 11))
+        refresh = QPushButton("Refresh library")
+        refresh.clicked.connect(lambda: self._library.refresh(force=True))
+        lay.addWidget(refresh)
         if not tracks:
-            lay.addWidget(_lbl("No audio files found in ~/Music.", self.tokens.fg_muted, 11))
+            lay.addWidget(_lbl("No audio files found. Add folders in Settings → Widgets.", self.tokens.fg_muted, 11))
             lay.addStretch()
             return
 
         hdr = QHBoxLayout()
-        hdr.addWidget(_lbl(f"MUSIC FOLDER  ({len(tracks)})", self.tokens.fg_muted, 9, bold=True))
+        hdr.addWidget(_lbl(f"LIBRARY  ({len(tracks)} of {len(all_tracks)})", self.tokens.fg_muted, 9, bold=True))
         hdr.addStretch()
         shuf = QPushButton("  Shuffle All")
         shuf.setIcon(render_svg_icon("shuffle", self.tokens.fg, 11))
@@ -1054,7 +1176,7 @@ class MediaPopup(MacPopup):
             f" border-radius: 6px; padding: 3px 8px; font-size: 10px; font-weight: 600; }}"
             f"QPushButton:hover {{ background: {self.tokens.tile_bg_hover}; }}"
         )
-        shuf.clicked.connect(lambda: (self._svc.pause() if (self._svc is not None and self._svc.state.is_playing) else None, self._local.shuffle_play_list(tracks) if self._local else None, self._tabs.set_selected("player", animate=True), self._stack.setCurrentIndex(0)))
+        shuf.clicked.connect(lambda: (self._svc.pause() if (self._svc is not None and self._svc.state.is_playing) else None, self._local.shuffle_play_list(all_tracks) if self._local else None, self._tabs.set_selected("player", animate=True), self._stack.setCurrentIndex(0)))
         hdr.addWidget(shuf)
         lay.addLayout(hdr)
 
@@ -1072,9 +1194,17 @@ class MediaPopup(MacPopup):
                 f" font-weight: {'600' if is_cur else '400'}; }}"
                 f"QPushButton:hover {{ background: {self.tokens.pill_hover}; }}"
             )
-            b.clicked.connect(lambda _c=False, track=tr: self._play_music_track(track, queue=tracks))
+            b.clicked.connect(lambda _c=False, track=tr: self._play_music_track(track, queue=all_tracks))
             lay.addWidget(b)
+        if len(tracks) < len(all_tracks):
+            more = QPushButton("Show 60 more")
+            more.clicked.connect(self._show_more_local)
+            lay.addWidget(more)
         lay.addStretch()
+
+    def _show_more_local(self):
+        self._local_limit += 60
+        self._populate_local_tab()
 
     def _on_progress(self, pos: float, dur: float) -> None:
         if sip.isdeleted(self):
@@ -1090,6 +1220,8 @@ class MediaPopup(MacPopup):
             self._total_lbl.setText(format_duration(dur))
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
+        self._search_seq += 1
+        self._local_search_timer.stop()
         if self._svc is not None:
             try:
                 self._svc.state_changed.disconnect(self._refresh_from_sources)

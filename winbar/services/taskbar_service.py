@@ -41,9 +41,10 @@ class _APPBARDATA(ctypes.Structure):
     ]
 
 
-_user32 = ctypes.windll.user32
+# Dedicated WinDLL handles prevent clobbering global ctypes.windll argtypes used by appbar.py.
+_user32 = ctypes.WinDLL("user32")
 _gdi32 = ctypes.windll.gdi32
-_shell32 = ctypes.windll.shell32
+_shell32 = ctypes.WinDLL("shell32")
 
 _user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
 _user32.FindWindowW.restype = wintypes.HWND
@@ -289,7 +290,7 @@ class TaskbarRegionClipper:
             return (int(rgn_rc.left), int(rgn_rc.top), int(rgn_rc.right), int(rgn_rc.bottom))
         return None
 
-    def apply(self, mode: str, corner_radius: int = 10, pad_x: int = 10) -> tuple[int, int, int, int] | None:
+    def apply(self, mode: str, corner_radius: int = 10, pad_x: int = 10, commit=None) -> tuple[int, int, int, int] | None:
         """Apply region clipping mode: 'none' | 'hide_tray' | 'pill'."""
         shell_hwnd = get_shell_tray_hwnd()
         if not shell_hwnd:
@@ -352,7 +353,8 @@ class TaskbarRegionClipper:
         if not hrgn:
             return None
 
-        ok = int(_user32.SetWindowRgn(wintypes.HWND(shell_hwnd), hrgn, True))
+        operation = lambda: int(_user32.SetWindowRgn(wintypes.HWND(shell_hwnd), hrgn, True))
+        ok = commit(operation) if commit is not None else operation()
         if ok:
             # Windows owns hrgn after successful SetWindowRgn; do NOT delete it.
             self._last_mode = mode
@@ -363,15 +365,17 @@ class TaskbarRegionClipper:
             _gdi32.DeleteObject(hrgn)
             return None
 
-    def restore(self) -> None:
+    def restore(self) -> bool:
+        ok = True
         shell_hwnd = get_shell_tray_hwnd()
         if shell_hwnd:
-            _user32.SetWindowRgn(wintypes.HWND(shell_hwnd), None, True)
+            ok = bool(_user32.SetWindowRgn(wintypes.HWND(shell_hwnd), None, True)) and ok
         for sec in _find_secondary_trays():
-            _user32.SetWindowRgn(wintypes.HWND(sec), None, True)
+            ok = bool(_user32.SetWindowRgn(wintypes.HWND(sec), None, True)) and ok
         self._last_mode = "none"
         self._last_rect = None
         self._last_hwnd = 0
+        return ok
 
 
 _CLIPPER = TaskbarRegionClipper()
@@ -385,8 +389,8 @@ def apply_clip_mode(mode: str, corner_radius: int = 10, pad_x: int = 10) -> tupl
     return _CLIPPER.apply(mode, corner_radius=corner_radius, pad_x=pad_x)
 
 
-def restore_clip_region() -> None:
-    _CLIPPER.restore()
+def restore_clip_region() -> bool:
+    return _CLIPPER.restore()
 
 
 # ---------------------------------------------------------------------------
@@ -529,3 +533,46 @@ def restore_windows_defaults() -> None:
     set_widgets_visible(True)
     set_chat_visible(False)
     set_clock_visible(True)
+
+
+_PREFERENCE_KEYS = (
+    (ADV_KEY, "TaskbarAl"), (ADV_KEY, "TaskbarGlomLevel"), (ADV_KEY, "TaskbarSi"),
+    (ADV_KEY, "ShowTaskViewButton"), (ADV_KEY, "TaskbarDa"), (ADV_KEY, "TaskbarMn"),
+    (ADV_KEY, "ShowSystrayDateTimeValueName"), (SEARCH_KEY, "SearchboxTaskbarMode"),
+)
+
+
+def capture_preferences():
+    """Capture exact values, including missing keys, before WinBar edits them."""
+    values = {}
+    for path, name in _PREFERENCE_KEYS:
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path, 0, winreg.KEY_READ) as key:
+                values[(path, name)] = winreg.QueryValueEx(key, name)
+        except FileNotFoundError:
+            values[(path, name)] = None
+    return {"values": values, "auto_hide": get_auto_hide()}
+
+
+def restore_preferences(snapshot) -> bool:
+    ok = True
+    for path, name in _PREFERENCE_KEYS:
+        if (path, name) not in snapshot["values"]:
+            continue
+        previous = snapshot["values"][(path, name)]
+        try:
+            with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, path, 0, winreg.KEY_SET_VALUE) as key:
+                if previous is None:
+                    try:
+                        winreg.DeleteValue(key, name)
+                    except FileNotFoundError:
+                        pass
+                else:
+                    value, kind = previous
+                    winreg.SetValueEx(key, name, 0, kind, value)
+        except OSError:
+            ok = False
+            logging.warning("Could not restore taskbar preference %s", name, exc_info=True)
+    ok = set_auto_hide(snapshot["auto_hide"]) and ok
+    _broadcast_setting_change("TraySettings")
+    return ok

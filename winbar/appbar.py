@@ -52,13 +52,7 @@ WS_EX_TRANSPARENT = 0x00000020
 MONITOR_DEFAULTTONEAREST = 2
 
 
-class RECT(ctypes.Structure):
-    _fields_ = [
-        ("left", wintypes.LONG),
-        ("top", wintypes.LONG),
-        ("right", wintypes.LONG),
-        ("bottom", wintypes.LONG),
-    ]
+RECT = wintypes.RECT
 
 
 class APPBARDATA(ctypes.Structure):
@@ -98,10 +92,11 @@ class MONITORINFO(ctypes.Structure):
     ]
 
 
-shell32 = ctypes.windll.shell32
-user32 = ctypes.windll.user32
-gdi32 = ctypes.windll.gdi32
-dwmapi = ctypes.windll.dwmapi
+# Use dedicated WinDLL handles so other modules (e.g. taskbar_service) cannot overwrite argtypes.
+shell32 = ctypes.WinDLL("shell32")
+user32 = ctypes.WinDLL("user32")
+gdi32 = ctypes.WinDLL("gdi32")
+dwmapi = ctypes.WinDLL("dwmapi")
 
 dwmapi.DwmSetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
 dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
@@ -352,8 +347,9 @@ class AppBarController:
             shell32.SHAppBarMessage(ABM_QUERYPOS, ctypes.byref(abd))
             abd.rc.bottom = abd.rc.top + height
             shell32.SHAppBarMessage(ABM_SETPOS, ctypes.byref(abd))
-        except Exception:
-            pass
+        except Exception as exc:
+            import logging
+            logging.warning("AppBar register failed: %s", exc)
 
     def unregister(self) -> None:
         if not self._registered or not self._hwnd:
@@ -363,8 +359,9 @@ class AppBarController:
             abd.cbSize = ctypes.sizeof(APPBARDATA)
             abd.hWnd = wintypes.HWND(self._hwnd)
             shell32.SHAppBarMessage(ABM_REMOVE, ctypes.byref(abd))
-        except Exception:
-            pass
+        except Exception as exc:
+            import logging
+            logging.warning("AppBar unregister failed: %s", exc)
         finally:
             self._registered = False
 

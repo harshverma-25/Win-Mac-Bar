@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import random
 import re
 import threading
@@ -17,7 +18,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from PyQt6.QtCore import QObject, QTimer, QUrl, pyqtSignal
+from PyQt6.QtCore import QCoreApplication, QObject, QTimer, QUrl, pyqtSignal
 
 from winbar.services.media_service import MediaState
 
@@ -25,7 +26,10 @@ AUDIO_EXTS = {".mp3", ".m4a", ".wav", ".flac", ".ogg", ".aac", ".wma"}
 HISTORY_FILE = Path.home() / ".winbar" / "music_history.json"
 MAX_HISTORY = 20
 MAX_AUTO_RETRIES = 3
+MAX_MIDSONG_RECONNECTS = 2
 MAX_CONSECUTIVE_SKIPS = 5
+MIDSONG_STABLE_SEC = 20.0
+STALL_TIMEOUT_SEC = 6.0
 
 # Persistent warm caches & YoutubeDL instances (huge speedup vs recreating every call)
 _SEARCH_CACHE: dict[str, list["TrackResult"]] = {}
@@ -33,7 +37,7 @@ _STREAM_CACHE: dict[str, tuple[str, str, float, float]] = {}  # url -> (stream_u
 _INFLIGHT_PRELOADS: set[str] = set()
 _MAX_SEARCH_CACHE = 30
 _MAX_STREAM_CACHE = 40
-_STREAM_TTL = 7200.0  # 2 hours
+_STREAM_TTL = 1800.0  # 30 minutes (avoids stale signed googlevideo URLs)
 _LOCAL_CACHE: tuple[float, list["TrackResult"]] | None = None
 _LOCAL_CACHE_TTL = 30.0
 _LOCAL_CACHE_LOCK = threading.Lock()
@@ -110,36 +114,109 @@ class TrackResult:
     thumb_url: str = ""
 
 
-def scan_local_music(limit: int = 300, force: bool = False) -> list[TrackResult]:
-    """Scan ~/Music recursively for audio files (cached 30s to keep UI typing instant)."""
-    global _LOCAL_CACHE
+_MUSIC_FOLDERS: tuple[str, ...] = ()
+_LOCAL_CACHE_ROOTS: tuple[str, ...] = ()
+_LOCAL_SCAN_ERROR = ""
+
+
+def set_music_folders(folders) -> None:
+    global _MUSIC_FOLDERS, _LOCAL_CACHE
+    roots = tuple(folders)
+    with _LOCAL_CACHE_LOCK:
+        if roots != _MUSIC_FOLDERS:
+            _MUSIC_FOLDERS = roots
+            _LOCAL_CACHE = None
+    if _LIBRARY is not None:
+        _LIBRARY.refresh(force=True)
+
+
+def scan_local_music(limit: int | None = None, force: bool = False) -> list[TrackResult]:
+    """Worker-only full-library scan; a UI page limit never limits the index."""
+    global _LOCAL_CACHE, _LOCAL_CACHE_ROOTS, _LOCAL_SCAN_ERROR
+    from winbar.services.known_folders import music_folder
+    roots = tuple(dict.fromkeys((str(music_folder()), *_MUSIC_FOLDERS)))
     now = time.monotonic()
-    if not force:
-        with _LOCAL_CACHE_LOCK:
-            if _LOCAL_CACHE is not None and (now - _LOCAL_CACHE[0]) < _LOCAL_CACHE_TTL:
-                return _LOCAL_CACHE[1][:limit]
-    music_dir = Path.home() / "Music"
-    if not music_dir.exists():
-        return []
-    results: list[TrackResult] = []
-    try:
-        for p in sorted(music_dir.rglob("*")):
-            if p.is_file() and p.suffix.lower() in AUDIO_EXTS:
+    with _LOCAL_CACHE_LOCK:
+        if not force and _LOCAL_CACHE is not None and roots == _LOCAL_CACHE_ROOTS and now - _LOCAL_CACHE[0] < _LOCAL_CACHE_TTL:
+            return _LOCAL_CACHE[1][:limit]
+    results = []
+    errors = []
+    seen = set()
+    for root in roots:
+        music_dir = Path(root)
+        def report_error(error):
+            errors.append(str(error))
+            logging.warning("Music folder scan: %s", error)
+        for directory, dirs, names in os.walk(music_dir, followlinks=False, onerror=report_error):
+            dirs[:] = [d for d in dirs if not Path(directory, d).is_symlink() and not Path(directory, d).is_junction()]
+            for name in names:
+                p = Path(directory, name)
+                if p.suffix.lower() not in AUDIO_EXTS or str(p).casefold() in seen:
+                    continue
+                seen.add(str(p).casefold())
                 stem = p.stem.replace("_", " ").strip()
                 artist = p.parent.name if p.parent != music_dir else "Local Library"
                 if " - " in stem:
-                    parts = stem.split(" - ", 1)
-                    artist, title = parts[0].strip(), parts[1].strip()
+                    artist, title = (part.strip() for part in stem.split(" - ", 1))
                 else:
                     title = stem
                 results.append(TrackResult(source="local", title=title, artist=artist, ref=str(p)))
-                if len(results) >= max(limit, 300):
-                    break
-    except Exception as exc:
-        logging.debug("Local music scan failed: %s", exc)
+    results.sort(key=lambda track: (track.title.casefold(), track.ref.casefold()))
+    _LOCAL_SCAN_ERROR = "Some music folders could not be read. Check folder paths and permissions." if errors else ""
     with _LOCAL_CACHE_LOCK:
-        _LOCAL_CACHE = (now, results)
+        _LOCAL_CACHE_ROOTS = roots
+        _LOCAL_CACHE = (time.monotonic(), results)
     return results[:limit]
+
+
+class MusicLibrary(QObject):
+    changed = pyqtSignal()
+    _ready = pyqtSignal(list, str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.tracks = []
+        self.scanning = False
+        self.error = ""
+        self._again = False
+        self._ready.connect(self._publish)
+
+    def refresh(self, force=False):
+        if self.scanning:
+            self._again |= force
+            return
+        self.scanning = True
+        self.changed.emit()
+        def worker():
+            try:
+                tracks = scan_local_music(force=force)
+                error = _LOCAL_SCAN_ERROR
+            except Exception as exc:
+                tracks, error = [], str(exc)
+            try:
+                self._ready.emit(tracks, error)
+            except RuntimeError:
+                pass  # Application has exited; no window owns this worker.
+        threading.Thread(target=worker, name="WinBar-MusicIndex", daemon=True).start()
+
+    def _publish(self, tracks, error):
+        self.scanning = False
+        if self._again:
+            self._again = False
+            self.refresh(force=True)
+            return
+        self.tracks, self.error = tracks, error
+        self.changed.emit()
+
+
+_LIBRARY = None
+
+
+def music_library():
+    global _LIBRARY
+    if _LIBRARY is None:
+        _LIBRARY = MusicLibrary(QCoreApplication.instance())
+    return _LIBRARY
 
 
 def search_local_music(query: str, limit: int = 5) -> list[TrackResult]:
@@ -151,16 +228,16 @@ def search_local_music(query: str, limit: int = 5) -> list[TrackResult]:
     return hits[:limit]
 
 
-def search_youtube(query: str, limit: int = 6) -> list[TrackResult]:
-    """Search YouTube via warm yt-dlp extract_flat with in-memory caching."""
+def search_youtube_checked(query: str, limit: int = 6) -> tuple[list[TrackResult], bool]:
+    """Return (results, succeeded) so UI can distinguish empty results from network errors."""
     q = query.strip()
     if not q:
-        return []
+        return [], True
     cache_key = f"{q.lower()}:{limit}"
     with _CACHE_LOCK:
         cached = _SEARCH_CACHE.get(cache_key)
     if cached is not None:
-        return cached
+        return cached, True
     try:
         with _SEARCH_LOCK:
             ydl = _get_search_ydl()
@@ -192,13 +269,16 @@ def search_youtube(query: str, limit: int = 6) -> list[TrackResult]:
             if len(_SEARCH_CACHE) >= _MAX_SEARCH_CACHE:
                 _SEARCH_CACHE.pop(next(iter(_SEARCH_CACHE)))
             _SEARCH_CACHE[cache_key] = results
-        # Pre-warm the #1 result's stream URL in the background so clicking Play is instant!
-        if results:
-            preload_youtube_stream(results[0].ref)
-        return results
+        return results, True
     except Exception as exc:
         logging.warning("YouTube search failed: %s", exc)
-        return []
+        return [], False
+
+
+def search_youtube(query: str, limit: int = 6) -> list[TrackResult]:
+    """Search YouTube via warm yt-dlp extract_flat with in-memory caching."""
+    results, _ok = search_youtube_checked(query, limit=limit)
+    return results
 
 
 def preload_youtube_stream(video_url: str) -> None:
@@ -359,9 +439,16 @@ class BuiltInMusicPlayer(QObject):
     _thumb_ready = pyqtSignal(str, object, int)  # (video_ref, thumb_bytes, gen)
     _radio_ready = pyqtSignal(list, bool)  # (related_tracks, play_next)
 
+    def _on_library_config(self, data, dirty):
+        if "music_folders" in dirty:
+            set_music_folders(data.get("music_folders", []))
+
     def __init__(self, config=None, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._config = config
+        if config is not None:
+            set_music_folders(config.get("music_folders", []))
+            config.keys_changed.connect(self._on_library_config)
         self._player: Any = None
         self._audio: Any = None
         self._state = MediaState()
@@ -369,7 +456,11 @@ class BuiltInMusicPlayer(QObject):
         self._queue_idx: int = -1
         self._played_refs: set[str] = set()
         self._retry_counts: dict[str, int] = {}
+        self._midsong_retries: dict[str, int] = {}
         self._stream_ok_since: float = 0.0
+        self._last_good_pos: float = 0.0
+        self._last_pos_change_at: float = 0.0
+        self._last_watchdog_pos: int = -1
         self._consecutive_skips: int = 0
         self._current_ref: str = ""
         self._current_track: TrackResult | None = None
@@ -388,6 +479,16 @@ class BuiltInMusicPlayer(QObject):
         self._vol_save_timer.setSingleShot(True)
         self._vol_save_timer.setInterval(150)
         self._vol_save_timer.timeout.connect(self._flush_volume_config)
+        self._stall_timer = QTimer(self)
+        self._stall_timer.setInterval(2000)
+        self._stall_timer.timeout.connect(self._check_stream_stall)
+        self._playback_rate: float = 1.0
+        self._sleep_deadline: float = 0.0
+        self._sleep_end_of_track: bool = False
+        self._sleep_timer = QTimer(self)
+        self._sleep_timer.setSingleShot(True)
+        self._sleep_timer.timeout.connect(self._on_sleep_timeout)
+        self._next_preloaded_for: str = ""
         self._history: list[TrackResult] = self._load_history()
         self._stream_ready.connect(self._on_stream_ready)
         self._thumb_ready.connect(self._on_thumb_ready)
@@ -513,10 +614,83 @@ class BuiltInMusicPlayer(QObject):
             self._queue_idx = -1
         self.queue_changed.emit()
 
+    def play_next(self, track: TrackResult) -> None:
+        """Insert `track` immediately after the current track (or start playing if idle)."""
+        if not self._queue or not self._active:
+            self.play_track(track, queue=[track])
+            return
+        # Remove duplicate later/earlier if not currently playing
+        for i in range(len(self._queue) - 1, -1, -1):
+            if self._queue[i].ref == track.ref and i != self._queue_idx:
+                self._queue.pop(i)
+                if i < self._queue_idx:
+                    self._queue_idx -= 1
+        insert_at = min(len(self._queue), max(0, self._queue_idx + 1))
+        self._queue.insert(insert_at, track)
+        self.queue_changed.emit()
+
+    def add_to_queue(self, track: TrackResult) -> None:
+        """Append `track` to the end of Up Next (deduplicated)."""
+        if not self._queue or not self._active:
+            self.play_track(track, queue=[track])
+            return
+        if any(t.ref == track.ref for t in self._queue):
+            return
+        self._queue.append(track)
+        self.queue_changed.emit()
+
+    @property
+    def playback_rate(self) -> float:
+        return self._playback_rate
+
+    def set_playback_rate(self, rate: float) -> None:
+        self._playback_rate = max(0.5, min(2.0, float(rate)))
+        if self._player is not None:
+            try:
+                self._player.setPlaybackRate(self._playback_rate)
+            except Exception:
+                pass
+
+    @property
+    def sleep_timer_label(self) -> str:
+        if self._sleep_end_of_track:
+            return "End of track"
+        if self._sleep_deadline > 0.0:
+            rem = max(0, int(round((self._sleep_deadline - time.monotonic()) / 60.0)))
+            return f"{max(1, rem)}m"
+        return "Off"
+
+    def set_sleep_timer(self, mode: int | str) -> None:
+        """Set sleep timer: 0/'off', minutes (15/30/60), or 'end' (end of track)."""
+        self._sleep_timer.stop()
+        self._sleep_deadline = 0.0
+        self._sleep_end_of_track = False
+        if mode == "end":
+            self._sleep_end_of_track = True
+        elif isinstance(mode, int) and mode > 0:
+            self._sleep_deadline = time.monotonic() + mode * 60.0
+            self._sleep_timer.start(mode * 60 * 1000)
+
+    def _on_sleep_timeout(self) -> None:
+        self._sleep_deadline = 0.0
+        self._sleep_end_of_track = False
+        self.pause()
+
+    def output_device_name(self) -> str:
+        if self._audio is not None:
+            try:
+                dev = self._audio.device()
+                if not dev.isNull():
+                    return dev.description() or "Default Output"
+            except Exception:
+                pass
+        return "System Default"
+
     def retry_current(self) -> None:
         if self._current_track is None:
             return
         self._retry_counts.pop(self._current_track.ref, None)
+        self._midsong_retries.pop(self._current_track.ref, None)
         self._consecutive_skips = 0
         with _CACHE_LOCK:
             _STREAM_CACHE.pop(self._current_track.ref, None)
@@ -605,13 +779,19 @@ class BuiltInMusicPlayer(QObject):
         self._current_ref = track.ref
         self._current_track = track
         self._resume_pos = 0.0
+        self._last_good_pos = 0.0
+        self._last_pos_change_at = 0.0
+        self._last_watchdog_pos = -1
+        self._next_preloaded_for = ""
         self._play_next_on_radio = False
         self._stream_ok_since = 0.0
         self._retry_counts.pop(track.ref, None)
+        self._midsong_retries.pop(track.ref, None)
         self._played_refs.add(track.ref)
         self._record_history(track)
         if queue is not None:
             self._retry_counts.clear()
+            self._midsong_retries.clear()
             self._consecutive_skips = 0
             if track.source == "local" and len(queue) > 1:
                 self._queue = list(queue)
@@ -809,6 +989,14 @@ class BuiltInMusicPlayer(QObject):
     def next_track(self, from_end: bool = False) -> None:
         if not self._queue:
             return
+        if from_end and self._sleep_end_of_track:
+            self._sleep_end_of_track = False
+            self._stop_player_silently()
+            self._state.is_playing = False
+            self._state.position = 0.0
+            self.state_changed.emit(self._state)
+            self.progress_changed.emit(0.0, self._state.duration)
+            return
         if from_end and self._repeat_mode == "one" and self._current_track is not None:
             self.seek(0)
             if self._player is not None:
@@ -831,6 +1019,14 @@ class BuiltInMusicPlayer(QObject):
         cur = self._queue[self._queue_idx]
         if self._autoplay_related and cur.source == "youtube":
             self._prefetch_radio(cur.ref, play_next_when_ready=True)
+            return
+        if from_end:
+            # Natural completion with repeat off: stop cleanly and keep queue ready for replay.
+            self._stop_player_silently()
+            self._state.is_playing = False
+            self._state.position = 0.0
+            self.state_changed.emit(self._state)
+            self.progress_changed.emit(0.0, self._state.duration)
             return
         self._queue_idx = (self._queue_idx + 1) % len(self._queue)
         self.play_track(self._queue[self._queue_idx])
@@ -857,19 +1053,42 @@ class BuiltInMusicPlayer(QObject):
         if self._vol_save_timer.isActive():
             self._vol_save_timer.stop()
             self._flush_volume_config()
+        self._stall_timer.stop()
         self._active = False
         self._play_gen += 1
         self._current_ref = ""
         self._current_track = None
         self._play_next_on_radio = False
         self._resume_pos = 0.0
+        self._last_good_pos = 0.0
+        self._last_pos_change_at = 0.0
+        self._last_watchdog_pos = -1
         self._stop_player_silently()
         self._state = MediaState(has_session=False)
         self.state_changed.emit(self._state)
 
     def _on_position(self, ms: int) -> None:
-        self._state.position = max(0.0, ms / 1000.0)
+        sec = max(0.0, ms / 1000.0)
+        if ms >= 1000:
+            self._last_good_pos = sec
+        if ms != self._last_watchdog_pos:
+            self._last_watchdog_pos = ms
+            self._last_pos_change_at = time.monotonic()
+        self._state.position = sec
         self.progress_changed.emit(self._state.position, self._state.duration)
+        # Smart preloading: warm the next queued YouTube track at 75% progress or <=30s left
+        dur = self._state.duration
+        if (
+            dur > 10.0
+            and self._current_ref
+            and self._next_preloaded_for != self._current_ref
+            and (sec >= dur * 0.75 or (dur - sec) <= 30.0)
+            and self._queue_idx + 1 < len(self._queue)
+        ):
+            nxt = self._queue[self._queue_idx + 1]
+            if nxt.source == "youtube":
+                self._next_preloaded_for = self._current_ref
+                preload_youtube_stream(nxt.ref)
 
     def _on_duration(self, ms: int) -> None:
         if ms > 0:
@@ -880,26 +1099,104 @@ class BuiltInMusicPlayer(QObject):
         from PyQt6.QtMultimedia import QMediaPlayer
 
         playing = pb_state == QMediaPlayer.PlaybackState.PlayingState
+        if playing and self._active and self._state.app_id == "winbar_yt":
+            if self._last_pos_change_at <= 0.0:
+                self._last_pos_change_at = time.monotonic()
+            if not self._stall_timer.isActive():
+                self._stall_timer.start()
+        else:
+            self._stall_timer.stop()
         if playing != self._state.is_playing:
             self._state.is_playing = playing
             self.state_changed.emit(self._state)
 
+    def _check_stream_stall(self) -> None:
+        """Reconnect if a YouTube stream stops advancing while supposedly playing."""
+        if not self._active or not self._state.is_playing or self._state.app_id != "winbar_yt":
+            self._stall_timer.stop()
+            return
+        if self._last_pos_change_at <= 0.0 or self._player is None:
+            return
+        from PyQt6.QtMultimedia import QMediaPlayer
+
+        if self._player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
+            self._stall_timer.stop()
+            return
+        if (time.monotonic() - self._last_pos_change_at) < STALL_TIMEOUT_SEC:
+            return
+        self._stall_timer.stop()
+        self._last_pos_change_at = 0.0
+        track = self._current_track
+        gen = self._play_gen
+        logging.warning("Stream stalled for >=%.1fs at %.1fs; reconnecting: %s", STALL_TIMEOUT_SEC, max(self._state.position, self._last_good_pos), track.title if track else "")
+        self._stop_player_silently()
+        self._schedule_retry_or_skip(track, gen, reason="Stream Stalled")
+
     def _schedule_retry_or_skip(self, track: TrackResult | None, gen: int, reason: str = "Playback Error") -> None:
-        """Auto-retry failed YouTube tracks up to MAX_AUTO_RETRIES times, then skip to next."""
-        # Reset consecutive skip counter only after sustained playback (keep per-track retry cap intact).
-        if self._stream_ok_since > 0.0 and (time.monotonic() - self._stream_ok_since) >= 20.0:
+        """Auto-retry failed YouTube tracks (separate startup & mid-song budgets), then skip."""
+        self._stall_timer.stop()
+        played_stably = self._stream_ok_since > 0.0 and (time.monotonic() - self._stream_ok_since) >= MIDSONG_STABLE_SEC
+        if played_stably:
             self._consecutive_skips = 0
         self._stream_ok_since = 0.0
         if not self._active or gen != self._play_gen:
             return
 
         if track is not None and track.source == "youtube":
+            best_pos = max(self._state.position, self._last_good_pos)
+            if played_stably:
+                ms_attempt = self._midsong_retries.get(track.ref, 0)
+                if ms_attempt < MAX_MIDSONG_RECONNECTS:
+                    ms_attempt += 1
+                    self._midsong_retries[track.ref] = ms_attempt
+                    if best_pos > 1.0:
+                        self._resume_pos = best_pos
+                    tier = 0 if ms_attempt == 1 else 1
+                    use_fallback = (tier == 1)
+                    delay_ms = 350 if ms_attempt == 1 else 800
+                    mm, ss = divmod(int(self._resume_pos), 60)
+                    self._state.app_name = f"Reconnecting at {mm}:{ss:02d}…"
+                    self._state.is_playing = False
+                    self.state_changed.emit(self._state)
+                    logging.info(
+                        "Mid-song reconnect (%d/%d, pos=%d:%02d, tier=%d): %s",
+                        ms_attempt,
+                        MAX_MIDSONG_RECONNECTS,
+                        mm,
+                        ss,
+                        tier,
+                        track.title,
+                    )
+
+                    def _kick_ms(t: TrackResult = track, g: int = gen, fb: bool = use_fallback, ft: int = tier) -> None:
+                        if g != self._play_gen or not self._active or t.ref != self._current_ref:
+                            return
+
+                        def _resolve_ms() -> None:
+                            stream_url, thumb_url, dur = _resolve_youtube_audio_url(
+                                t.ref, force_refresh=True, fallback_format=fb, fallback_tier=ft
+                            )
+                            t_updated = TrackResult(
+                                source="youtube",
+                                title=t.title,
+                                artist=t.artist,
+                                ref=t.ref,
+                                duration=dur or t.duration,
+                                thumb_url=thumb_url or t.thumb_url,
+                            )
+                            self._stream_ready.emit(t_updated, stream_url or "", thumb_url or t.thumb_url, g)
+
+                        threading.Thread(target=_resolve_ms, daemon=True).start()
+
+                    QTimer.singleShot(delay_ms, _kick_ms)
+                    return
+
             attempt = self._retry_counts.get(track.ref, 0)
             if attempt < MAX_AUTO_RETRIES:
                 attempt += 1
                 self._retry_counts[track.ref] = attempt
-                if self._state.position > 1.0:
-                    self._resume_pos = self._state.position
+                if best_pos > 1.0:
+                    self._resume_pos = best_pos
                 # Alternate webm/opus (itag 251), fresh m4a (140), and low-bitrate fallback across retries
                 tier = 1 if attempt == 1 else (0 if attempt == 2 else 2)
                 use_fallback = (tier == 1)

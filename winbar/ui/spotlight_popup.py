@@ -190,6 +190,8 @@ class SpotlightPopup(MacPopup):
         self._file_timer.setInterval(80)
         self._file_timer.timeout.connect(self._run_file_search)
         self._files_ready.connect(self._on_files_ready)
+        from winbar.services.spotlight_service import currency_events
+        currency_events().changed.connect(self._on_currency_changed)
 
         # ---- Top Search Bar ----
         s_row = QHBoxLayout()
@@ -279,12 +281,24 @@ class SpotlightPopup(MacPopup):
         self._render_results()
         QTimer.singleShot(40, lambda: None if sip.isdeleted(self._inp) else self._inp.setFocus())
 
+    def clear_clipboard_history(self) -> None:
+        """Immediately erase in-memory clipboard snapshot when capture is disabled or cleared."""
+        self._clipboard.clear()
+        self._enable_clipboard = False
+        self._render_results()
+
     def show_spotlight_centered(self) -> None:
         """Show centered in the upper ~20% of the active monitor, matching macOS Spotlight."""
         from PyQt6.QtGui import QCursor
 
-        self.adjustSize()
         screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
+        if screen is not None:
+            geo = screen.availableGeometry()
+            target_w = max(360, min(680 + self._shadow_pad * 2, geo.width() - 24))
+            self.setFixedWidth(target_w)
+            show_preview = (target_w - self._shadow_pad * 2) >= 560
+            self._preview_card.setVisible(show_preview)
+        self.adjustSize()
         end_pos = self.pos()
         if screen is not None:
             geo = screen.availableGeometry()
@@ -377,6 +391,10 @@ class SpotlightPopup(MacPopup):
                 self._files_ready.emit(seq, hits)
 
         threading.Thread(target=_worker, name="WinBar-FileSearch", daemon=True).start()
+
+    def _on_currency_changed(self):
+        if not self._closing and self._enable_conversions:
+            self._render_results()
 
     def _on_files_ready(self, seq: int, hits: list) -> None:
         if sip.isdeleted(self) or seq != self._search_seq:
@@ -474,12 +492,12 @@ class SpotlightPopup(MacPopup):
             if fx_res is not None:
                 calc_hits.append(
                     SpotlightResult(
-                        kind="currency",
-                        title=fx_res[0],
-                        subtitle=fx_res[1],
-                        tag="Copy",
+                        kind="currency" if fx_res.value else "status",
+                        title=fx_res.title,
+                        subtitle=fx_res.subtitle,
+                        tag="Copy" if fx_res.value else fx_res.state.title(),
                         icon_name="sparkles",
-                        target=fx_res[0],
+                        target=fx_res.value,
                         score=138.0,
                         accent_tint=self.tokens.accent_green,
                     )
@@ -607,6 +625,7 @@ class SpotlightPopup(MacPopup):
     def _make_row_btn(self, item: SpotlightResult) -> QPushButton:
         has_sub = bool(item.subtitle and item.kind in ("math", "unit", "currency", "music"))
         btn = QPushButton()
+        btn.setEnabled(item.kind != "status")
         btn.setFixedHeight(44 if has_sub else 34)
         btn.setCursor(Qt.CursorShape.PointingHandCursor)
         rl = QHBoxLayout(btn)
@@ -800,6 +819,8 @@ class SpotlightPopup(MacPopup):
             webbrowser.open(f"https://www.google.com/search?q={urllib.parse.quote(q)}")
 
     def _execute_item(self, item: SpotlightResult, reveal: bool = False) -> None:
+        if item.kind == "status":
+            return
         record_launch(item)
         self.close()
         if reveal and item.kind in ("app", "file"):

@@ -9,12 +9,13 @@ from pathlib import Path
 
 from PyQt6 import sip
 from PyQt6.QtCore import QEasingCurve, QPropertyAnimation, QRectF, QSize, Qt, QTimer, pyqtProperty, pyqtSignal
-from PyQt6.QtGui import QColor, QFont, QIcon, QPainter, QPainterPath, QPen
+from PyQt6.QtGui import QColor, QFont, QGuiApplication, QIcon, QPainter, QPainterPath, QPen
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
     QFileDialog,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -91,120 +92,46 @@ class _GroupedCard(QFrame):
         self._row_count += 1
 
 
-class _SidebarNav(QWidget):
-    """Authentic macOS Settings sidebar with blue icons & subtle neutral grey active pill."""
-
+class _SidebarNav(QListWidget):
+    """Keyboard- and screen-reader-accessible settings navigation."""
     pageChanged = pyqtSignal(int)
 
-    def __init__(self, items: list[tuple[str, str]], tokens: MacThemeTokens, parent: QWidget | None = None) -> None:
+    def __init__(self, items, tokens, parent=None):
         super().__init__(parent)
         self._items = items
+        self._badge_indices = set()
+        self.setAccessibleName("Settings pages")
+        self.setFixedHeight(len(items) * 34 + 8)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        for label, icon in items:
+            self.addItem(label)
+            self.item(self.count() - 1).setSizeHint(QSize(160, 32))
+        self.setCurrentRow(0)
+        self.currentRowChanged.connect(self.pageChanged.emit)
+        self.set_tokens(tokens)
+
+    def set_tokens(self, tokens):
         self._tokens = tokens
-        self._idx = 0
-        self._pill_y = 0.0
-        self._hover_idx = -1
-        self._badge_indices: set[int] = set()
-        self._row_h = 30.0
-        self._gap = 2.0
-        self.setFixedHeight(int(len(items) * (self._row_h + self._gap)))
-        self.setMouseTracking(True)
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self._anim = QPropertyAnimation(self, b"pillY", self)
+        for index, (label, icon) in enumerate(self._items):
+            self.item(index).setIcon(render_svg_icon(icon, tokens.accent_blue, 15))
+        self.setStyleSheet(
+            f"QListWidget {{ border: none; background: transparent; color: {tokens.fg}; }}"
+            "QListWidget::item { padding: 4px 6px; border-radius: 6px; font-size: 13px; }"
+            f"QListWidget::item:selected {{ background: {tokens.tile_bg_hover}; color: {tokens.fg}; }}"
+            f"QListWidget::item:focus {{ border: 1px solid {tokens.accent_blue}; }}"
+        )
 
-    def get_pill_y(self) -> float:
-        return self._pill_y
+    def set_current(self, index):
+        blocked = self.blockSignals(True)
+        self.setCurrentRow(index)
+        self.blockSignals(blocked)
 
-    def set_pill_y(self, v: float) -> None:
-        self._pill_y = v
-        self.update()
+    def set_badge(self, index, visible):
+        label = self._items[index][0]
+        self.item(index).setText(label + (" •" if visible else ""))
+        self.item(index).setToolTip("Update available" if visible else label)
 
-    pillY = pyqtProperty(float, get_pill_y, set_pill_y)
-
-    def set_tokens(self, tokens: MacThemeTokens) -> None:
-        self._tokens = tokens
-        self.update()
-
-    def set_badge(self, idx: int, visible: bool) -> None:
-        if visible:
-            self._badge_indices.add(idx)
-        else:
-            self._badge_indices.discard(idx)
-        self.update()
-
-    def set_current(self, idx: int) -> None:
-        idx = max(0, min(len(self._items) - 1, idx))
-        if idx == self._idx:
-            return
-        self._idx = idx
-        target = idx * (self._row_h + self._gap)
-        dur = scaled_ms(160)
-        self._anim.stop()
-        if dur <= 0:
-            self._pill_y = target
-            self.update()
-            return
-        self._anim.setDuration(dur)
-        self._anim.setStartValue(self._pill_y)
-        self._anim.setEndValue(target)
-        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
-        self._anim.start()
-
-    def _row_at(self, y: float) -> int:
-        idx = int(y / (self._row_h + self._gap))
-        return idx if 0 <= idx < len(self._items) else -1
-
-    def mouseMoveEvent(self, event) -> None:  # type: ignore[override]
-        ni = self._row_at(event.position().y())
-        if ni != self._hover_idx:
-            self._hover_idx = ni
-            self.update()
-
-    def leaveEvent(self, event) -> None:  # type: ignore[override]
-        self._hover_idx = -1
-        self.update()
-        super().leaveEvent(event)
-
-    def mousePressEvent(self, event) -> None:  # type: ignore[override]
-        if event.button() == Qt.MouseButton.LeftButton:
-            ni = self._row_at(event.position().y())
-            if ni >= 0 and ni != self._idx:
-                self.set_current(ni)
-                self.pageChanged.emit(ni)
-
-    def paintEvent(self, event) -> None:  # type: ignore[override]
-        t = self._tokens
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-
-        if 0 <= self._hover_idx < len(self._items) and self._hover_idx != self._idx:
-            hy = self._hover_idx * (self._row_h + self._gap)
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(255, 255, 255, 14) if t.is_dark else QColor(0, 0, 0, 10))
-            p.drawRoundedRect(QRectF(0, hy, self.width(), self._row_h), 6.0, 6.0)
-
-        # Exact macOS Settings neutral selection pill (#3E3E41 dark / #DCDCE0 light)
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor("#3E3E41") if t.is_dark else QColor("#DCDCE0"))
-        p.drawRoundedRect(QRectF(0, self._pill_y, self.width(), self._row_h), 6.0, 6.0)
-
-        f = QFont()
-        f.setPixelSize(13)
-        for i, (label, icon_name) in enumerate(self._items):
-            ry = i * (self._row_h + self._gap)
-            active = i == self._idx
-            pm = render_svg_pixmap(icon_name, t.accent_blue, 15, 2.0)
-            p.drawPixmap(10, int(ry + (self._row_h - 15) / 2), 15, 15, pm)
-            f.setWeight(QFont.Weight.DemiBold if active else QFont.Weight.Normal)
-            p.setFont(f)
-            p.setPen(QColor("#FFFFFF") if t.is_dark else QColor("#1D1D1F"))
-            p.drawText(QRectF(33, ry, self.width() - 38, self._row_h), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, label)
-            if i in self._badge_indices:
-                p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(QColor(t.accent_blue))
-                p.drawEllipse(QRectF(self.width() - 18, ry + (self._row_h - 8) / 2, 8, 8))
-        p.end()
 
 
 class _ColorSwatch(QPushButton):
@@ -216,6 +143,7 @@ class _ColorSwatch(QPushButton):
         self._color_hex = color_hex
         self.setCheckable(True)
         self.setToolTip(label)
+        self.setAccessibleName(label)
         self.setFixedSize(22, 22)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
@@ -390,20 +318,31 @@ class SettingsWindow(QWidget):
         self._available_update = available_update
         self._on_check_update = on_check_update
         self._on_apply_update = on_apply_update
+        from winbar.services.update_job import update_job
+        self._update_job = update_job()
         self.tokens = theme_watcher.tokens
         self._index_rebuilt.connect(self._on_index_rebuilt)
         self._dl_progress.connect(self._on_dl_progress)
         self._dl_finished.connect(self._on_dl_finished)
         self._syncing_lists = False
         self._zone_lists: dict[str, _ZoneList] = {}
+        self._zone_hdr_labels: dict[str, QLabel] = {}
+        self._zone_titles: dict[str, str] = {
+            "left": "Left",
+            "right": "Right",
+            "overflow": "Overflow (•••)",
+            "disabled": "Off",
+        }
         self._switches: list[ToggleSwitch] = []
         self._sliders: list[PrecisionSlider] = []
         self._cards: list[_GroupedCard] = []
+        self._themed_buttons: list[QPushButton] = []
+        self._prev_layout: dict[str, list[str]] | None = None
 
         self.setWindowTitle("WinBar Settings")
         self.setWindowIcon(app_logo_icon(self.tokens.fg, 24))
         self.resize(910, 640)
-        self.setMinimumSize(820, 560)
+        self.setMinimumSize(680, 480)
         self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
 
         outer = QHBoxLayout(self)
@@ -449,6 +388,14 @@ class SettingsWindow(QWidget):
         rl.setContentsMargins(24, 18, 24, 16)
         rl.setSpacing(10)
 
+        self._save_error = QLabel()
+        self._save_error.setWordWrap(True)
+        self._save_error.setStyleSheet("color: #FF453A;")
+        self._save_error.hide()
+        rl.addWidget(self._save_error)
+        self.config.save_failed.connect(self._show_save_error)
+        self.config.saved.connect(self._save_error.hide)
+
         self._stack = QStackedWidget()
         self._stack.setStyleSheet("background: transparent;")
         self._stack.addWidget(self._build_menubar_page())
@@ -464,12 +411,18 @@ class SettingsWindow(QWidget):
         self._apply_style(self.tokens)
         self.theme_watcher.theme_changed.connect(self._on_theme_changed)
         self.config.keys_changed.connect(self._on_config_keys_changed)
+        self._update_job.changed.connect(self._sync_update_job)
+        self._sync_update_job()
 
         self._clock_timer = QTimer(self)
         self._clock_timer.setInterval(1000)
         self._clock_timer.timeout.connect(self._update_clock_preview)
         self._clock_timer.start()
         self._update_clock_preview()
+
+    def _show_save_error(self, message: str) -> None:
+        self._save_error.setText(message + " Changes are not saved; retry after resolving the problem.")
+        self._save_error.show()
 
     def showEvent(self, event) -> None:  # type: ignore[override]
         super().showEvent(event)
@@ -531,6 +484,8 @@ class SettingsWindow(QWidget):
             col.addWidget(sub)
         h.addLayout(col, 1)
         sw = ToggleSwitch(checked, self.tokens)
+        sw.setAccessibleName(title)
+        sw.setAccessibleDescription(subtitle)
         sw.toggled.connect(on_toggle)
         self._switches.append(sw)
         h.addWidget(sw, alignment=Qt.AlignmentFlag.AlignVCenter)
@@ -548,6 +503,8 @@ class SettingsWindow(QWidget):
         h.addStretch(1)
         ll = _lbl(left_lbl, 11, muted=True)
         sl = PrecisionSlider(val, min_v, max_v, self.tokens)
+        sl.setAccessibleName(title)
+        t_lbl.setBuddy(sl)
         sl.setFixedWidth(195)
         self._sliders.append(sl)
         rl = _lbl(right_lbl, 11, muted=True)
@@ -585,7 +542,7 @@ class SettingsWindow(QWidget):
     def _build_menubar_page(self) -> QWidget:
         scroll, v = self._page_shell("Menu Bar")
 
-        v.addWidget(self._section_title("MENU BAR"))
+        v.addWidget(self._section_title("LIVE PREVIEW"))
         c_top = self._new_card()
         prev_wrap = QWidget()
         prev_wrap.setStyleSheet("background: transparent;")
@@ -594,33 +551,15 @@ class SettingsWindow(QWidget):
         self._preview = _MiniBarPreview(self.config, self.tokens)
         pl.addWidget(self._preview)
         c_top.add_row(prev_wrap)
-
-        r_h, self.height_slider = self._slider_row(
-            "Size", "Small", "Large", 24, 40, int(self.config.get("bar_height", 29)),
-            lambda val: self.config.update(bar_height=val),
-        )
-        c_top.add_row(r_h)
-        r_sp, self.space_slider = self._slider_row(
-            "Item spacing", "Tight", "Wide", 0, 12, int(self.config.get("item_spacing", 2)),
-            lambda val: self.config.update(item_spacing=val),
-        )
-        c_top.add_row(r_sp)
-        r_st, self.cb_bar_style = self._combo_row(
-            "Bar style",
-            [("docked", "Docked (Edge-to-Edge)"), ("floating", "Floating Strip"), ("islands", "Split Islands")],
-            str(self.config.get("bar_style", "floating")),
-            lambda k: (self.config.update(bar_style=k), self._preview.update()),
-        )
-        c_top.add_row(r_st)
         v.addWidget(c_top)
 
-        v.addWidget(self._section_title("ICONS IN THE MENU BAR"))
+        v.addWidget(self._section_title("ICONS & ORDER"))
         c_lay = self._new_card()
         lay_wrap = QWidget()
         lay_wrap.setStyleSheet("background: transparent;")
         lw = QVBoxLayout(lay_wrap)
         lw.setContentsMargins(16, 12, 16, 12)
-        lw.setSpacing(8)
+        lw.setSpacing(10)
 
         self._filter_inp = QLineEdit()
         self._filter_inp.setPlaceholderText("Filter widgets…")
@@ -628,20 +567,80 @@ class SettingsWindow(QWidget):
         self._filter_inp.textChanged.connect(self._apply_filter)
         lw.addWidget(self._filter_inp)
 
-        cols = QHBoxLayout()
-        cols.setSpacing(8)
-        for z_key, z_title in (("left", "Left"), ("right", "Right"), ("overflow", "Overflow"), ("disabled", "Off")):
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(12)
+        grid.setVerticalSpacing(10)
+        zone_positions = (
+            ("left", 0, 0),
+            ("right", 0, 1),
+            ("overflow", 1, 0),
+            ("disabled", 1, 1),
+        )
+        for z_key, r, c in zone_positions:
             col = QVBoxLayout()
             col.setSpacing(4)
-            col.addWidget(_lbl(z_title, 11, bold=True, muted=True))
+            hdr = _lbl(self._zone_titles[z_key], 11, bold=True, muted=True)
+            self._zone_hdr_labels[z_key] = hdr
+            col.addWidget(hdr)
             lst = _ZoneList(z_key)
-            lst.setMinimumHeight(185)
+            lst.setMinimumHeight(165)
+            lst.setMaximumHeight(230)
             lst.dropped.connect(self._commit_lists)
-            lst.itemClicked.connect(lambda _it, cur=lst: self._clear_other_selections(cur))
+            lst.itemClicked.connect(lambda it, cur=lst: (self._clear_other_selections(cur), self._show_widget_hint(it)))
             self._zone_lists[z_key] = lst
             col.addWidget(lst)
-            cols.addLayout(col, 1)
-        lw.addLayout(cols)
+            grid.addLayout(col, r, c)
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 1)
+        lw.addLayout(grid)
+
+        self._widget_hint_lbl = _lbl("Select a widget to view its full name and description.", 11, muted=True)
+        self._widget_hint_lbl.setWordWrap(True)
+        lw.addWidget(self._widget_hint_lbl)
+
+        preset_row = QHBoxLayout()
+        preset_row.setSpacing(6)
+        preset_row.addWidget(_lbl("Quick layouts:", 11, muted=True))
+        undo_btn = QPushButton("Undo")
+        undo_btn.setObjectName("miniBtn")
+        undo_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        undo_btn.setEnabled(False)
+        undo_btn.setToolTip("Restore the previous 4-zone widget layout")
+
+        def _apply_quick_layout(lo: dict[str, list[str]]) -> None:
+            cur = self.config.get("layout", {})
+            self._prev_layout = {k: list(v) for k, v in cur.items()} if isinstance(cur, dict) else None
+            undo_btn.setEnabled(self._prev_layout is not None)
+            self.config.update(layout={k: list(v) for k, v in lo.items()})
+            self._populate_lists()
+            self._preview.update()
+
+        def _undo_quick_layout() -> None:
+            if not self._prev_layout:
+                return
+            restore = self._prev_layout
+            self._prev_layout = None
+            undo_btn.setEnabled(False)
+            self.config.update(layout=restore)
+            self._populate_lists()
+            self._preview.update()
+
+        undo_btn.clicked.connect(_undo_quick_layout)
+        for p_name, p_layout in (
+            ("Compact", {"left": ["active_app"], "right": ["volume", "battery", "overflow", "control_center", "clock"], "overflow": ["user", "media", "sys_stats", "dnd", "bluetooth", "wifi", "search", "display", "keep_awake", "screenshot", "clipboard", "timer", "notes", "weather"], "disabled": ["language", "net_traffic", "power_plan", "recycle_bin", "capslock"]}),
+            ("Minimal", {"left": ["active_app"], "right": ["battery", "wifi", "control_center", "clock"], "overflow": ["volume", "bluetooth", "dnd", "search", "display", "keep_awake", "screenshot", "clipboard", "timer", "notes", "weather"], "disabled": ["user", "media", "sys_stats", "language", "net_traffic", "power_plan", "recycle_bin", "capslock"]}),
+            ("Work", {"left": ["active_app", "user"], "right": ["sys_stats", "dnd", "volume", "battery", "wifi", "search", "overflow", "control_center", "clock"], "overflow": ["bluetooth", "display", "keep_awake", "screenshot", "clipboard", "timer", "notes", "weather"], "disabled": ["media", "language", "net_traffic", "power_plan", "recycle_bin", "capslock"]}),
+            ("Media", {"left": ["active_app", "media"], "right": ["volume", "bluetooth", "battery", "wifi", "search", "overflow", "control_center", "clock"], "overflow": ["user", "sys_stats", "dnd", "display", "keep_awake", "screenshot", "clipboard", "timer", "notes", "weather"], "disabled": ["language", "net_traffic", "power_plan", "recycle_bin", "capslock"]}),
+        ):
+            pb = QPushButton(p_name)
+            pb.setObjectName("miniBtn")
+            pb.setCursor(Qt.CursorShape.PointingHandCursor)
+            pb.setToolTip(f"Apply the {p_name} starting layout")
+            pb.clicked.connect(lambda _c=False, lo=p_layout: _apply_quick_layout(lo))
+            preset_row.addWidget(pb)
+        preset_row.addWidget(undo_btn)
+        preset_row.addStretch()
+        lw.addLayout(preset_row)
 
         foot = QHBoxLayout()
         foot.setSpacing(6)
@@ -680,12 +679,21 @@ class SettingsWindow(QWidget):
         from winbar.services import taskbar_service as tb
 
         scroll, v = self._page_shell("Taskbar")
+        scope = _lbl("Windows layout, visibility and auto-hide settings persist after WinBar exits. Floating/clipped regions are temporary and restored on exit.", 11, muted=True)
+        scope.setWordWrap(True)
+        v.addWidget(scope)
+        restore_row, self.sw_tb_restore = self._toggle_row(
+            "Restore previous Windows settings on exit",
+            "On normal exit, restore the taskbar preferences captured when WinBar started. This differs from Restore Windows Defaults. Force-kill restores clipping only.",
+            bool(self.config.get("taskbar_restore_on_exit", False)), lambda value: self.config.update(taskbar_restore_on_exit=value))
+        v.addWidget(restore_row)
+
         state = tb.get_taskbar_state(
             hide_tray_pref=bool(self.config.get("taskbar_hide_tray", False)),
             pill_mode_pref=bool(self.config.get("taskbar_pill_mode", False)),
         )
 
-        v.addWidget(self._section_title("LAYOUT & BEHAVIOR"))
+        v.addWidget(self._section_title("LAYOUT & BEHAVIOR (PERSISTENT WINDOWS SETTINGS)"))
         c1 = self._new_card()
         r_al, self.cb_tb_align = self._combo_row(
             "Alignment",
@@ -727,7 +735,7 @@ class SettingsWindow(QWidget):
         c1.add_row(r_cm)
         v.addWidget(c1)
 
-        v.addWidget(self._section_title("TASKBAR TRIM (UIA CLIPPING)"))
+        v.addWidget(self._section_title("TASKBAR TRIM (TEMPORARY UIA CLIPPING)"))
         c_clip = self._new_card()
         cur_clip = "pill" if state.pill_mode else ("hide_tray" if not state.show_tray else "none")
         r_cl, self.cb_tb_clip = self._combo_row(
@@ -824,6 +832,7 @@ class SettingsWindow(QWidget):
         ex_btn = QPushButton("Restart Explorer")
         ex_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         ex_btn.setStyleSheet(self._btn_style())
+        self._themed_buttons.append(ex_btn)
 
         def _confirm_explorer() -> None:
             box = QMessageBox(
@@ -842,6 +851,7 @@ class SettingsWindow(QWidget):
         rs_btn = QPushButton("Restore Windows Defaults")
         rs_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         rs_btn.setStyleSheet(self._btn_style())
+        self._themed_buttons.append(rs_btn)
         rs_btn.clicked.connect(self._restore_taskbar_defaults)
         rl.addWidget(ex_btn)
         rl.addWidget(rs_btn)
@@ -954,6 +964,38 @@ class SettingsWindow(QWidget):
         c_theme.add_row(acc_w)
         v.addWidget(c_theme)
 
+        v.addWidget(self._section_title("BAR LAYOUT"))
+        c_bar = self._new_card()
+        r_h, self.height_slider = self._slider_row(
+            "Size", "Small", "Large", 24, 40, int(self.config.get("bar_height", 29)),
+            lambda val: self.config.update(bar_height=val),
+        )
+        c_bar.add_row(r_h)
+        r_sp, self.space_slider = self._slider_row(
+            "Item spacing", "Tight", "Wide", 0, 12, int(self.config.get("item_spacing", 2)),
+            lambda val: self.config.update(item_spacing=val),
+        )
+        c_bar.add_row(r_sp)
+        r_st, self.cb_bar_style = self._combo_row(
+            "Bar style",
+            [("docked", "Docked (Edge-to-Edge)"), ("floating", "Floating Strip"), ("islands", "Split Islands")],
+            str(self.config.get("bar_style", "floating")),
+            lambda k: (self.config.update(bar_style=k), self._preview.update()),
+        )
+        c_bar.add_row(r_st)
+        screen_opts = [("primary", "Primary Monitor")] + [
+            (s.name(), f"{s.name()} ({s.geometry().width()}×{s.geometry().height()})")
+            for s in QGuiApplication.screens()
+        ]
+        r_mon, self.cb_display_target = self._combo_row(
+            "Display monitor",
+            screen_opts,
+            str(self.config.get("display_target", "primary")),
+            lambda k: self.config.update(display_target=k),
+        )
+        c_bar.add_row(r_mon)
+        v.addWidget(c_bar)
+
         v.addWidget(self._section_title("TRANSLUCENCY & MOTION"))
         c_g = self._new_card()
         r_op, self.opacity_slider = self._slider_row(
@@ -976,6 +1018,18 @@ class SettingsWindow(QWidget):
             lambda val: (self.config.update(font_size=float(val)), self.font_slider._winbar_right_lbl.setText(f"{val} px")),
         )
         c_g.add_row(r_fn)
+        r_ff, self.cb_font_family = self._combo_row(
+            "Font family",
+            [
+                ("SF Pro Text", "SF Pro Text"),
+                ("Inter", "Inter"),
+                ("Segoe UI Variable Text", "Segoe UI Variable"),
+                ("Segoe UI", "Segoe UI"),
+            ],
+            str(self.config.get("font_family", "SF Pro Text")),
+            lambda k: self.config.update(font_family=k),
+        )
+        c_g.add_row(r_ff)
 
         r_ad, self.sw_adaptive = self._toggle_row(
             "Smart adaptive contrast",
@@ -1146,6 +1200,27 @@ class SettingsWindow(QWidget):
         c.add_row(r_wu)
         v.addWidget(c)
 
+        v.addWidget(self._section_title("MUSIC LIBRARY"))
+        music = self._new_card()
+        self._music_paths = _lbl("Windows Music folder plus: " + (", ".join(self.config.get("music_folders", [])) or "no additional folders"), 11, muted=True)
+        self._music_paths.setWordWrap(True)
+        music.add_row(self._music_paths)
+        add_folder = QPushButton("Add music folder…")
+        add_folder.clicked.connect(self._add_music_folder)
+        music.add_row(add_folder)
+        reset_folders = QPushButton("Use only Windows Music folder")
+        reset_folders.clicked.connect(lambda: self._set_music_folders([]))
+        music.add_row(reset_folders)
+        v.addWidget(music)
+
+        v.addWidget(self._section_title("CLIPBOARD PRIVACY"))
+        clipboard = self._new_card()
+        capture_row, self.sw_clip_capture = self._toggle_row(
+            "Capture clipboard history", "In memory only: last 20 text items, up to 64 KB each. Turning off clears history. Independent of widget visibility.",
+            bool(self.config.get("clipboard_capture", True)), lambda value: self.config.update(clipboard_capture=value))
+        clipboard.add_row(capture_row)
+        v.addWidget(clipboard)
+
         v.addWidget(self._section_title("SPOTLIGHT SEARCH"))
         c2 = self._new_card()
         r_hk, self.cb_sp_hotkey = self._combo_row(
@@ -1198,10 +1273,12 @@ class SettingsWindow(QWidget):
         rb_btn = QPushButton("Rebuild Index")
         rb_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         rb_btn.setStyleSheet(self._btn_style())
+        self._themed_buttons.append(rb_btn)
         rb_btn.clicked.connect(self._rebuild_spotlight_index)
         cl_btn = QPushButton("Clear Recents")
         cl_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         cl_btn.setStyleSheet(self._btn_style())
+        self._themed_buttons.append(cl_btn)
         cl_btn.clicked.connect(self._clear_spotlight_history)
         al.addWidget(rb_btn)
         al.addWidget(cl_btn)
@@ -1209,6 +1286,15 @@ class SettingsWindow(QWidget):
         v.addWidget(c2)
         v.addStretch()
         return scroll
+
+    def _set_music_folders(self, folders):
+        self.config.update(music_folders=folders)
+        self._music_paths.setText("Windows Music folder plus: " + (", ".join(folders) or "no additional folders"))
+
+    def _add_music_folder(self):
+        folder = QFileDialog.getExistingDirectory(self, "Add music folder")
+        if folder:
+            self._set_music_folders(list(dict.fromkeys([*self.config.get("music_folders", []), folder])))
 
     def refresh_hotkey_status(self) -> None:
         if not hasattr(self, "_hk_status_lbl") or sip.isdeleted(self._hk_status_lbl):
@@ -1227,11 +1313,17 @@ class SettingsWindow(QWidget):
             self._hk_status_lbl.setStyleSheet("color: #FF9F0A; background: transparent; font-size: 11px;")
         self._hk_status_lbl.show()
 
-    def _btn_style(self) -> str:
+    def _btn_style(self, tokens: MacThemeTokens | None = None) -> str:
+        t = tokens or self.tokens
+        bg = "rgba(255,255,255,0.09)" if t.is_dark else "rgba(0,0,0,0.06)"
+        hv = "rgba(255,255,255,0.15)" if t.is_dark else "rgba(0,0,0,0.11)"
+        border = "rgba(255,255,255,0.12)" if t.is_dark else "rgba(0,0,0,0.14)"
         return (
-            "QPushButton { background: rgba(255,255,255,0.09); color: #FFFFFF; border: 1px solid rgba(255,255,255,0.12);"
-            " border-radius: 7px; padding: 5px 11px; font-size: 11px; font-weight: 500; }"
-            "QPushButton:hover { background: rgba(255,255,255,0.15); }"
+            f"QPushButton {{ background: {bg}; color: {t.fg}; border: 1px solid {border};"
+            f" border-radius: 7px; padding: 5px 11px; font-size: 11px; font-weight: 500; }}"
+            f"QPushButton:hover {{ background: {hv}; }}"
+            f"QPushButton:focus {{ border: 1px solid {t.accent_blue}; }}"
+            f"QPushButton:disabled {{ color: {t.fg_muted}; background: transparent; }}"
         )
 
     def _rebuild_spotlight_index(self) -> None:
@@ -1291,6 +1383,7 @@ class SettingsWindow(QWidget):
         self._upd_check_btn = QPushButton("Check for Updates")
         self._upd_check_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._upd_check_btn.setStyleSheet(self._btn_style())
+        self._themed_buttons.append(self._upd_check_btn)
         self._upd_check_btn.clicked.connect(self._trigger_update_check)
         u_top.addWidget(self._upd_check_btn)
 
@@ -1437,6 +1530,9 @@ class SettingsWindow(QWidget):
                     item.setToolTip(meta.get("desc", ""))
                     item.setData(Qt.ItemDataRole.UserRole, wid)
                     lst.addItem(item)
+                hdr = self._zone_hdr_labels.get(zone)
+                if hdr is not None:
+                    hdr.setText(f"{self._zone_titles.get(zone, zone)} ({lst.count()})")
             self._apply_filter(self._filter_inp.text())
         finally:
             self._syncing_lists = False
@@ -1503,7 +1599,7 @@ class SettingsWindow(QWidget):
         src, _ = QFileDialog.getOpenFileName(self, "Import WinBar Config", "", "JSON Files (*.json)")
         if src:
             ok = self.config.import_from(Path(src))
-            self._sys_status.setText("Imported configuration." if ok else "Invalid config JSON.")
+            self._sys_status.setText("Imported configuration." if ok else "Could not import or save configuration. Check the JSON file and folder permissions.")
             if ok:
                 self._sync_all_controls()
 
@@ -1585,6 +1681,8 @@ class SettingsWindow(QWidget):
         if hasattr(self, "cb_sp_hotkey"):
             self._set_combo_key(self.cb_sp_hotkey, str(self.config.get("spotlight_hotkey", "alt_space")))
         for attr, key in (
+            ("sw_tb_restore", "taskbar_restore_on_exit"),
+            ("sw_clip_capture", "clipboard_capture"),
             ("sw_sp_files", "spotlight_files"),
             ("sw_sp_conv", "spotlight_conversions"),
             ("sw_sp_clip", "spotlight_clipboard"),
@@ -1592,7 +1690,7 @@ class SettingsWindow(QWidget):
         ):
             sw = getattr(self, attr, None)
             if sw is not None and not sip.isdeleted(sw):
-                sw.setChecked(bool(self.config.get(key, True)))
+                sw.setChecked(bool(self.config.get(key, False if key == "taskbar_restore_on_exit" else True)))
         if hasattr(self, "radius_slider"):
             self.radius_slider._winbar_right_lbl.setText(f"{self.radius_slider.value()} px")
         if hasattr(self, "font_slider"):
@@ -1633,27 +1731,25 @@ class SettingsWindow(QWidget):
             return
         import threading
         import webbrowser
-        from winbar.services.update_service import detect_install_mode, download_update_asset
+        from winbar.services.update_service import detect_install_mode, download_update_asset, has_matching_asset
 
         mode = detect_install_mode()
-        if mode == "source":
+        if mode == "source" or not has_matching_asset(self._available_update, mode):
+            if mode != "source":
+                self._upd_sub.setText("No matching build for your edition. Opening the release download options.")
             webbrowser.open(self._available_update.html_url)
             return
 
-        self._upd_install_btn.setEnabled(False)
-        self._upd_check_btn.setEnabled(False)
-        self._upd_sub.setText("Downloading update…")
-        info = self._available_update
+        self._update_job.start(self._available_update, mode)
 
-        def _worker() -> None:
-            path = download_update_asset(info, mode, on_progress=lambda d, t: self._dl_progress.emit(d, t))
-            if not sip.isdeleted(self):
-                try:
-                    self._dl_finished.emit(path, mode)
-                except RuntimeError:
-                    pass
-
-        threading.Thread(target=_worker, name="WinBar-UpdateDownload", daemon=True).start()
+    def _sync_update_job(self):
+        job = self._update_job
+        if job.state == "idle" or not hasattr(self, "_upd_sub"):
+            return
+        self._upd_sub.setText(job.message)
+        self._upd_sub.setWordWrap(True)
+        self._upd_install_btn.setEnabled(not job.active)
+        self._upd_check_btn.setEnabled(not job.active)
 
     def _on_dl_progress(self, done: int, total: int) -> None:
         if hasattr(self, "_upd_sub") and not sip.isdeleted(self._upd_sub):
@@ -1674,9 +1770,40 @@ class SettingsWindow(QWidget):
             return
         self._upd_sub.setText("Installing update & restarting…")
         if self._on_apply_update is not None:
-            self._on_apply_update(path, mode)
+            if not self._on_apply_update(path, mode):
+                self._upd_sub.setText("Could not start the update. WinBar is still running; retry or download from GitHub.")
+                self._upd_install_btn.setEnabled(True)
+                self._upd_check_btn.setEnabled(True)
+
+    def _show_widget_hint(self, item) -> None:
+        if item is None or not hasattr(self, "_widget_hint_lbl"):
+            return
+        wid = item.data(Qt.ItemDataRole.UserRole)
+        meta = WIDGET_CATALOG.get(wid, {})
+        label = meta.get("label", str(wid))
+        desc = meta.get("desc", "")
+        self._widget_hint_lbl.setText(f"{label} — {desc}" if desc else label)
 
     def _on_reset(self) -> None:
+        res = QMessageBox.question(
+            self,
+            "Restore WinBar Defaults",
+            "Reset all WinBar menu bar, theme, and widget settings to defaults?\n\n"
+            "Your Windows taskbar registry preferences will NOT be changed, and a backup "
+            "will be saved to ~/.winbar/config.previous.json.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        if res != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            import shutil
+
+            src = CONFIG_DIR / "config.json"
+            if src.exists():
+                shutil.copy2(src, CONFIG_DIR / "config.previous.json")
+        except Exception:
+            pass
         self.config.reset_defaults()
         self._sync_all_controls()
 
@@ -1714,6 +1841,10 @@ class SettingsWindow(QWidget):
         for sl in self._sliders:
             if not sip.isdeleted(sl):
                 sl.set_tokens(t)
+        btn_css = self._btn_style(t)
+        for btn in self._themed_buttons:
+            if not sip.isdeleted(btn):
+                btn.setStyleSheet(btn_css)
 
         self.setStyleSheet(
             f"""

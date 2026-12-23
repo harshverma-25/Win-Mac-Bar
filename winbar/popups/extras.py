@@ -12,12 +12,15 @@ from PyQt6.QtWidgets import (
     QHBoxLayout,
     QMessageBox,
     QPlainTextEdit,
+    QScrollArea,
+    QLineEdit,
     QPushButton,
     QVBoxLayout,
     QWidget,
 )
 
 from winbar.config import CONFIG_DIR
+from winbar.storage import atomic_write_text
 from winbar.icons import render_svg_icon
 from winbar.popups.base import MacPopup
 from winbar.popups.items import _action_row_style, _chip_style, _label
@@ -111,6 +114,7 @@ class DisplayPopup(MacPopup):
 
         sl.valueChanged.connect(_on_br)
         cl.addWidget(sl)
+        cl.addWidget(_label("If external monitors don't respond, use Display Settings.", tokens.fg_muted, 9))
         self.body.addWidget(card)
 
         for label, icon_name, fn in (
@@ -201,9 +205,16 @@ class ClipboardPopup(MacPopup):
         on_clear: Callable[[], None],
         enable_blur: bool = False,
         parent: QWidget | None = None,
+        capture_enabled: bool = True,
+        on_capture_changed: Callable[[bool], None] | None = None,
     ) -> None:
         super().__init__(tokens, width=326, parent=parent, enable_blur=enable_blur)
         hdr = self.add_header("Clipboard", str(len(history)))
+        if on_capture_changed is not None:
+            pause = QPushButton("Pause capture" if capture_enabled else "Resume capture")
+            pause.clicked.connect(lambda: (on_capture_changed(not capture_enabled), self.close()))
+            self.body.addWidget(pause)
+        self.body.addWidget(_label("In memory only · last 20 items · 64 KB per item", tokens.fg_muted, 10))
         if history:
             clr = QPushButton("Clear")
             clr.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -223,7 +234,21 @@ class ClipboardPopup(MacPopup):
             self.body.addWidget(card)
             return
 
-        for idx, text in enumerate(history[:8]):
+        search = QLineEdit()
+        search.setPlaceholderText("Search clipboard history…")
+        search.setAccessibleName("Search clipboard history")
+        self.body.addWidget(search)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setMaximumHeight(280)
+        scroll.setMinimumHeight(min(280, len(history) * 34 + 10))
+        content = QWidget()
+        rows = QVBoxLayout(content)
+        rows.setContentsMargins(0, 0, 0, 0)
+        scroll.setWidget(content)
+        self.body.addWidget(scroll)
+        buttons = []
+        for idx, text in enumerate(history):
             preview = text.replace("\n", " ").strip()
             if len(preview) > 42:
                 preview = preview[:41] + "…"
@@ -233,14 +258,16 @@ class ClipboardPopup(MacPopup):
             btn.setStyleSheet(_action_row_style(tokens))
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
 
-            def _copy(val: str = text) -> None:
+            def _copy(_checked: bool = False, val: str = text) -> None:
                 cb = QGuiApplication.clipboard()
                 if cb is not None:
                     cb.setText(val)
                 self.close()
 
             btn.clicked.connect(_copy)
-            self.body.addWidget(btn)
+            rows.addWidget(btn)
+            buttons.append((btn, text))
+        search.textChanged.connect(lambda query: [button.setVisible(query.casefold() in text.casefold()) for button, text in buttons])
 
 
 class TimerPopup(MacPopup):
@@ -254,22 +281,28 @@ class TimerPopup(MacPopup):
         on_reset: Callable[[], None],
         enable_blur: bool = False,
         parent: QWidget | None = None,
+        state_provider: Callable[[], tuple[int, bool, bool]] | None = None,
     ) -> None:
         super().__init__(tokens, width=254, parent=parent, enable_blur=enable_blur)
         m, s = divmod(max(0, remaining_sec), 60)
-        self.add_header("Timer / Pomodoro", "Running" if running else ("Paused" if remaining_sec > 0 else "Ready"))
+        header = self.add_header("Timer / Pomodoro")
+        self._timer_status = _label("Running" if running else ("Paused" if remaining_sec > 0 else "Ready"), tokens.fg_muted, 10)
+        header.addWidget(self._timer_status)
 
         hero = GlassCard(tokens, radius=12)
         hl = QVBoxLayout(hero)
         hl.setContentsMargins(14, 12, 14, 12)
         hl.setSpacing(6)
         lbl = _label(f"{m:02d}:{s:02d}" if remaining_sec > 0 else "25:00", tokens.fg, 28, bold=True)
+        self._countdown_label = lbl
+        self._pause_btn = None
         lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         hl.addWidget(lbl)
         if remaining_sec > 0:
             ctrl_row = QHBoxLayout()
             ctrl_row.setSpacing(6)
             p_btn = QPushButton("Pause" if running else "Resume")
+            self._pause_btn = p_btn
             p_btn.setCursor(Qt.CursorShape.PointingHandCursor)
             p_btn.setStyleSheet(
                 f"QPushButton {{ background: {tokens.accent_blue}; color: #FFFFFF; border: none;"
@@ -301,16 +334,39 @@ class TimerPopup(MacPopup):
             btn.clicked.connect(lambda _, sec=secs: (on_start(sec), self.close()))
             grid.addWidget(btn, i // 2, i % 2)
         self.body.addLayout(grid)
+        if state_provider is not None:
+            def refresh() -> None:
+                seconds, is_running, finished = state_provider()
+                minutes, seconds = divmod(seconds, 60)
+                self._countdown_label.setText(f"{minutes:02d}:{seconds:02d}" if (minutes or seconds or finished) else "25:00")
+                self._timer_status.setText("Finished" if finished else ("Running" if is_running else ("Paused" if minutes or seconds else "Ready")))
+                if self._pause_btn is not None:
+                    self._pause_btn.setEnabled(bool(minutes or seconds))
+                    self._pause_btn.setText("Pause" if is_running else "Resume")
+            self._refresh_timer = QTimer(self)
+            self._refresh_timer.setInterval(200)
+            self._refresh_timer.timeout.connect(refresh)
+            self._refresh_timer.start()
+            refresh()
 
 
 class NotesPopup(MacPopup):
     def __init__(self, tokens: MacThemeTokens, enable_blur: bool = False, parent: QWidget | None = None) -> None:
         super().__init__(tokens, width=336, parent=parent, enable_blur=enable_blur)
-        self.add_header("Quick Notes", "Auto-saved")
+        header = self.add_header("Quick Notes")
+        self._save_status = _label("Saved", tokens.fg_muted, 10)
+        header.addWidget(self._save_status)
+        self._dirty = False
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.setInterval(400)
+        self._save_timer.timeout.connect(self._save_notes)
         card = GlassCard(tokens, radius=12)
         cl = QVBoxLayout(card)
         cl.setContentsMargins(8, 8, 8, 8)
         editor = QPlainTextEdit()
+        self._editor = editor
+        editor.setAccessibleName("Quick notes")
         editor.setPlaceholderText("Write quick notes or a checklist…")
         editor.setMinimumHeight(185)
         editor.setStyleSheet(
@@ -319,19 +375,37 @@ class NotesPopup(MacPopup):
         try:
             if NOTES_FILE.exists():
                 editor.setPlainText(NOTES_FILE.read_text(encoding="utf-8"))
-        except Exception:
-            pass
+        except (OSError, UnicodeError):
+            self._save_status.setText("Could not read notes")
+            editor.setReadOnly(True)
 
-        def _save() -> None:
-            try:
-                CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-                NOTES_FILE.write_text(editor.toPlainText(), encoding="utf-8")
-            except Exception:
-                pass
-
-        editor.textChanged.connect(_save)
+        editor.textChanged.connect(self._schedule_save)
         cl.addWidget(editor)
         self.body.addWidget(card)
+
+    def _schedule_save(self) -> None:
+        self._dirty = True
+        self._save_status.setText("Saving…")
+        self._save_timer.start()
+
+    def _save_notes(self) -> bool:
+        self._save_timer.stop()
+        if not self._dirty:
+            return True
+        try:
+            atomic_write_text(NOTES_FILE, self._editor.toPlainText())
+        except (OSError, UnicodeError):
+            self._save_status.setText("Save failed — check disk space/permissions")
+            return False
+        self._dirty = False
+        self._save_status.setText("Saved")
+        return True
+
+    def closeEvent(self, event) -> None:
+        if not self._save_notes():
+            event.ignore()
+            return
+        super().closeEvent(event)
 
 
 class RecycleBinPopup(MacPopup):

@@ -275,6 +275,7 @@ class NetworkStatus:
     ssid: str = ""
     signal: int = 0
     local_ip: str = ""
+    detail: str = ""
 
 
 def get_local_ip() -> str:
@@ -307,81 +308,29 @@ def get_local_ip() -> str:
 
 
 def get_network_status() -> NetworkStatus:
-    ip = get_local_ip()
+    from winbar.services.native_wifi import query_wifi, ethernet_ip
+    wifi = query_wifi()
+    if wifi.connected:
+        return NetworkStatus(True, "wifi", wifi.ssid or "Wi-Fi", wifi.signal, get_local_ip(), wifi.message)
     try:
-        out = subprocess.check_output(
-            ["netsh", "wlan", "show", "interfaces"],
-            creationflags=CREATE_NO_WINDOW,
-            timeout=3.0,
-            text=True,
-            errors="ignore",
-        )
-        state_m = re.search(r"^\s*State\s*:\s*(.+)$", out, re.MULTILINE | re.IGNORECASE)
-        ssid_m = re.search(r"^\s*SSID\s*:\s*(.+)$", out, re.MULTILINE | re.IGNORECASE)
-        sig_m = re.search(r"^\s*Signal\s*:\s*(\d+)%", out, re.MULTILINE | re.IGNORECASE)
-        state = state_m.group(1).strip().lower() if state_m else ""
-        if "connected" in state and "disconnected" not in state:
-            return NetworkStatus(
-                connected=True,
-                kind="wifi",
-                ssid=ssid_m.group(1).strip() if ssid_m else "Wi-Fi",
-                signal=int(sig_m.group(1)) if sig_m else 80,
-                local_ip=ip,
-            )
-    except Exception:
-        pass
+        wired = ethernet_ip()
+    except OSError:
+        wired = ""
+    if wired:
+        return NetworkStatus(True, "ethernet", "Ethernet", 100, wired, wifi.message)
+    return NetworkStatus(connected=False, kind="none", detail=wifi.message)
 
-    # Fallback: detect active wired Ethernet adapter cleanly via psutil
-    try:
-        import psutil
 
-        stats = psutil.net_if_stats()
-        addrs = psutil.net_if_addrs()
-        for iface, st in stats.items():
-            low = iface.lower()
-            if not st.isup or "loopback" in low or "virtual" in low or "bluetooth" in low or "wi-fi" in low or "wlan" in low:
-                continue
-            for a in addrs.get(iface, []):
-                if a.family == socket.AF_INET and a.address and not a.address.startswith("169.254.") and a.address != "127.0.0.1":
-                    return NetworkStatus(
-                        connected=True,
-                        kind="ethernet",
-                        ssid="Ethernet",
-                        signal=100,
-                        local_ip=a.address,
-                    )
-    except Exception as exc:
-        logging.debug("Ethernet check failed: %s", exc)
-
-    return NetworkStatus(connected=False, kind="none", ssid="", signal=0, local_ip=ip)
+class WifiNetworks(list):
+    def __init__(self, networks=(), message=""):
+        super().__init__(networks)
+        self.message = message
 
 
 def list_wifi_networks() -> list[tuple[str, int]]:
-    try:
-        out = subprocess.check_output(
-            ["netsh", "wlan", "show", "networks", "mode=bssid"],
-            creationflags=CREATE_NO_WINDOW,
-            timeout=3.5,
-            text=True,
-            errors="ignore",
-        )
-        nets: dict[str, int] = {}
-        current_ssid = ""
-        for line in out.splitlines():
-            m_ssid = re.match(r"^\s*SSID\s+\d+\s*:\s*(.+)$", line)
-            if m_ssid:
-                current_ssid = m_ssid.group(1).strip()
-                if current_ssid and current_ssid not in nets:
-                    nets[current_ssid] = 0
-                continue
-            m_sig = re.match(r"^\s*Signal\s*:\s*(\d+)%", line)
-            if m_sig and current_ssid:
-                sig = int(m_sig.group(1))
-                if sig > nets.get(current_ssid, 0):
-                    nets[current_ssid] = sig
-        return sorted(nets.items(), key=lambda x: x[1], reverse=True)[:10]
-    except Exception:
-        return []
+    from winbar.services.native_wifi import query_wifi
+    result = query_wifi(include_networks=True)
+    return WifiNetworks(result.networks, result.message if result.status in ("permission", "unavailable") else "")
 
 
 def connect_wifi(ssid: str) -> None:
@@ -1184,9 +1133,17 @@ def load_cached_weather(unit: str = "C") -> tuple[str, str]:
     try:
         if WEATHER_CACHE_FILE.exists():
             data = json.loads(WEATHER_CACHE_FILE.read_text(encoding="utf-8"))
-            return _format_weather(data, unit)
-    except Exception:
-        pass
+            temp, detail = _format_weather(data, unit)
+            age_sec = max(0.0, time.time() - WEATHER_CACHE_FILE.stat().st_mtime)
+            if age_sec >= 3600:
+                age_txt = f"{int(age_sec // 3600)}h ago"
+            elif age_sec >= 120:
+                age_txt = f"{int(age_sec // 60)}m ago"
+            else:
+                age_txt = "just now"
+            return temp, f"{detail} · Updated {age_txt}"
+    except Exception as exc:
+        logging.debug("load_cached_weather failed: %s", exc)
     return "--°", "Loading weather…"
 
 
@@ -1398,3 +1355,51 @@ def set_bluetooth_enabled(enabled: bool) -> bool:
     except Exception as exc:
         logging.warning("set_bluetooth_enabled(%s) failed: %s", enabled, exc)
         return False
+
+
+def get_night_light_state() -> bool | None:
+    """Read Windows 11 Night Light state from CloudStore registry bytes (None if unavailable)."""
+    key_path = (
+        r"Software\Microsoft\Windows\CurrentVersion\CloudStore\Store\DefaultAccount\Current"
+        r"\default$windows.data.bluelightreduction.bluelightreductionstate"
+        r"\windows.data.bluelightreduction.bluelightreductionstate"
+    )
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path) as k:
+            data, _ = winreg.QueryValueEx(k, "Data")
+        if isinstance(data, (bytes, bytearray)) and len(data) > 18:
+            # Windows 10/11 CloudStore binary format: byte 18 is 0x15 when enabled, 0x13 when disabled
+            if data[18] == 0x15:
+                return True
+            if data[18] == 0x13:
+                return False
+    except OSError:
+        pass
+    except Exception as exc:
+        logging.debug("get_night_light_state failed: %s", exc)
+    return None
+
+
+def list_audio_output_devices() -> list[tuple[str, bool]]:
+    """Return connected audio output devices as [(description, is_default)] via QtMultimedia."""
+    try:
+        from PyQt6.QtMultimedia import QMediaDevices
+
+        default_dev = QMediaDevices.defaultAudioOutput()
+        default_id = default_dev.id() if not default_dev.isNull() else b""
+        out: list[tuple[str, bool]] = []
+        seen: set[bytes] = set()
+        for dev in QMediaDevices.audioOutputs():
+            if dev.isNull():
+                continue
+            did = dev.id()
+            if did in seen:
+                continue
+            seen.add(did)
+            desc = (dev.description() or "Audio Output").strip()
+            out.append((desc, bool(default_id and did == default_id)))
+        return sorted(out, key=lambda x: (not x[1], x[0].lower()))
+    except Exception as exc:
+        logging.debug("list_audio_output_devices failed: %s", exc)
+        return []
+

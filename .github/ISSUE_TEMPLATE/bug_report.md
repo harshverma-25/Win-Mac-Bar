@@ -19,3 +19,4 @@ A clear description of what happened.
 
 ### Logs
 If applicable, attach `~/.winbar/winbar.log`.
+

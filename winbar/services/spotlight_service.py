@@ -16,6 +16,7 @@ import urllib.request
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Callable
+from PyQt6.QtCore import QCoreApplication, QObject, pyqtSignal
 
 HISTORY_FILE = Path.home() / ".winbar" / "spotlight_history.json"
 FX_CACHE_FILE = Path.home() / ".winbar" / "fx_cache.json"
@@ -317,24 +318,41 @@ def eval_math(expr: str) -> tuple[str, str] | None:
     }
     consts = {"pi": math.pi, "e": math.e}
 
-    def _ev(node):
-        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
-            return node.value
+    def _bounded(value):
+        if type(value) not in (int, float) or not math.isfinite(value) or abs(value) > 1e100:
+            raise ValueError("Result outside calculator limits")
+        return value
+
+    def _ev(node, depth=0):
+        if depth > 16:
+            raise ValueError("Expression too deeply nested")
+        if isinstance(node, ast.Constant) and type(node.value) in (int, float):
+            return _bounded(node.value)
         if isinstance(node, ast.Name) and node.id.lower() in consts:
             return consts[node.id.lower()]
         if isinstance(node, ast.BinOp) and type(node.op) in ops:
-            if isinstance(node.op, ast.Pow) and isinstance(node.right, ast.Constant) and abs(node.right.value) > 100:
-                raise ValueError("Exponent too large")
-            return ops[type(node.op)](_ev(node.left), _ev(node.right))
+            left, right = _ev(node.left, depth + 1), _ev(node.right, depth + 1)
+            if isinstance(node.op, ast.Pow):
+                if abs(right) > 100:
+                    raise ValueError("Exponent too large")
+                if left and math.log10(abs(left)) * right > 100:
+                    raise ValueError("Power result too large")
+            return _bounded(ops[type(node.op)](left, right))
         if isinstance(node, ast.UnaryOp) and type(node.op) in ops:
-            return ops[type(node.op)](_ev(node.operand))
+            return _bounded(ops[type(node.op)](_ev(node.operand, depth + 1)))
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id.lower() in funcs:
-            args = [_ev(a) for a in node.args]
-            return funcs[node.func.id.lower()](*args)
+            if node.keywords or len(node.args) > 2:
+                raise ValueError("Unsupported function arguments")
+            args = [_ev(a, depth + 1) for a in node.args]
+            if node.func.id.lower() == "round" and len(args) == 2 and abs(args[1]) > 100:
+                raise ValueError("Precision too large")
+            return _bounded(funcs[node.func.id.lower()](*args))
         raise ValueError("Unsupported")
 
     try:
         tree = ast.parse(clean.replace("^", "**"), mode="eval")
+        if sum(1 for _ in ast.walk(tree)) > 64:
+            return None
         res = _ev(tree.body)
         if not isinstance(res, (int, float)):
             return None
@@ -405,6 +423,31 @@ _FX_CODES = {
 _fx_rates: dict[str, float] | None = None
 _fx_ts: float = 0.0
 _fx_fetching = False
+_fx_error = ""
+_fx_last_attempt = 0.0
+
+
+class CurrencyEvents(QObject):
+    changed = pyqtSignal()
+
+
+_FX_EVENTS = None
+
+
+def currency_events():
+    global _FX_EVENTS
+    if _FX_EVENTS is None:
+        _FX_EVENTS = CurrencyEvents(QCoreApplication.instance())
+    return _FX_EVENTS
+
+
+@dataclass(frozen=True)
+class CurrencyResult:
+    title: str
+    subtitle: str
+    state: str
+    value: str = ""
+
 
 
 def _load_fx_cache() -> dict[str, float] | None:
@@ -415,7 +458,7 @@ def _load_fx_cache() -> dict[str, float] | None:
         if FX_CACHE_FILE.exists():
             raw = json.loads(FX_CACHE_FILE.read_text(encoding="utf-8"))
             if isinstance(raw, dict) and isinstance(raw.get("rates"), dict):
-                _fx_rates = {k.lower(): float(v) for k, v in raw["rates"].items()}
+                _fx_rates = {k.lower(): float(v) for k, v in raw["rates"].items() if math.isfinite(float(v)) and float(v) > 0} or None
                 _fx_ts = float(raw.get("ts", 0.0))
                 return _fx_rates
     except Exception:
@@ -424,13 +467,15 @@ def _load_fx_cache() -> dict[str, float] | None:
 
 
 def _refresh_fx_async() -> None:
-    global _fx_fetching
-    if _fx_fetching:
+    global _fx_fetching, _fx_last_attempt
+    if _fx_fetching or (_fx_last_attempt and time.monotonic() - _fx_last_attempt < 30):
         return
     _fx_fetching = True
+    _fx_last_attempt = time.monotonic()
+    events = currency_events()
 
     def _worker() -> None:
-        global _fx_rates, _fx_ts, _fx_fetching
+        global _fx_rates, _fx_ts, _fx_fetching, _fx_error
         try:
             req = urllib.request.Request(
                 "https://open.er-api.com/v6/latest/USD",
@@ -439,19 +484,30 @@ def _refresh_fx_async() -> None:
             with urllib.request.urlopen(req, timeout=4.0) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             if isinstance(data, dict) and isinstance(data.get("rates"), dict):
-                _fx_rates = {k.lower(): float(v) for k, v in data["rates"].items()}
+                rates = {k.lower(): float(v) for k, v in data["rates"].items() if math.isfinite(float(v)) and float(v) > 0}
+                if not rates:
+                    raise ValueError("No usable exchange rates")
+                _fx_rates = rates
+                _fx_error = ""
                 _fx_ts = time.time()
                 FX_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
                 FX_CACHE_FILE.write_text(json.dumps({"ts": _fx_ts, "rates": _fx_rates}), encoding="utf-8")
+            else:
+                raise ValueError("No exchange rates in response")
         except Exception as exc:
+            _fx_error = "Could not fetch exchange rates. Check your connection and retry in 30 seconds."
             logging.debug("FX refresh failed: %s", exc)
         finally:
             _fx_fetching = False
+            try:
+                events.changed.emit()
+            except RuntimeError:
+                pass
 
     threading.Thread(target=_worker, name="WinBar-FX", daemon=True).start()
 
 
-def eval_currency_conversion(expr: str) -> tuple[str, str] | None:
+def eval_currency_conversion(expr: str) -> CurrencyResult | None:
     m = _UNIT_RE.match(expr)
     if not m:
         return None
@@ -465,8 +521,15 @@ def eval_currency_conversion(expr: str) -> tuple[str, str] | None:
         _refresh_fx_async()
     if rates and u_from in rates and u_to in rates and rates[u_from] > 0:
         res = val * (rates[u_to] / rates[u_from])
-        return f"{res:,.2f} {u_to.upper()}", f"{val:,.2f} {u_from.upper()} → {u_to.upper()} (cached)"
-    return "Fetching rates…", f"{val:g} {u_from.upper()} → {u_to.upper()}"
+        age = max(0, int((time.time() - _fx_ts) / 60))
+        stale = time.time() - _fx_ts > FX_TTL_SEC
+        value = f"{res:,.2f} {u_to.upper()}"
+        return CurrencyResult(value, f"{val:,.2f} {u_from.upper()} → {u_to.upper()} · rates {age} min old" + (" · offline/stale" if stale else ""), "stale" if stale else "ready", value)
+    if _fx_error and not _fx_fetching:
+        return CurrencyResult("Rates unavailable", _fx_error, "error")
+    if rates and not _fx_fetching:
+        return CurrencyResult("Currency unavailable", "This currency is not included in the latest rates.", "error")
+    return CurrencyResult("Fetching rates…", f"{val:g} {u_from.upper()} → {u_to.upper()}", "loading")
 
 
 # ---------------------------------------------------------------------------
