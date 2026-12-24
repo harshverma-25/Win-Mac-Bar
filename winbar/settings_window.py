@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 from PyQt6 import sip
-from PyQt6.QtCore import QEasingCurve, QPropertyAnimation, QRectF, QSize, Qt, QTimer, pyqtProperty, pyqtSignal
+from PyQt6.QtCore import QRectF, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QFont, QGuiApplication, QIcon, QPainter, QPainterPath, QPen
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -38,12 +38,11 @@ from winbar.theme import (
     PRESET_ORDER,
     THEME_PRESETS,
     ThemeWatcher,
-    qcolor,
     read_windows_accent_color,
 )
 from winbar.ui.controls import PrecisionSlider, ToggleSwitch
 from winbar.ui.media_bar import NowPlayingBarWidget
-from winbar.ui.motion import fade_widget_in, scaled_ms
+from winbar.ui.motion import fade_widget_in
 
 
 def _hex_to_rgb(h: str) -> tuple[int, int, int]:
@@ -104,7 +103,7 @@ class _SidebarNav(QListWidget):
         self.setFixedHeight(len(items) * 34 + 8)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        for label, icon in items:
+        for label, _icon in items:
             self.addItem(label)
             self.item(self.count() - 1).setSizeHint(QSize(160, 32))
         self.setCurrentRow(0)
@@ -113,7 +112,7 @@ class _SidebarNav(QListWidget):
 
     def set_tokens(self, tokens):
         self._tokens = tokens
-        for index, (label, icon) in enumerate(self._items):
+        for index, (_label, icon) in enumerate(self._items):
             self.item(index).setIcon(render_svg_icon(icon, tokens.accent_blue, 15))
         self.setStyleSheet(
             f"QListWidget {{ border: none; background: transparent; color: {tokens.fg}; }}"
@@ -1729,9 +1728,8 @@ class SettingsWindow(QWidget):
     def _start_update_install(self) -> None:
         if self._available_update is None:
             return
-        import threading
         import webbrowser
-        from winbar.services.update_service import detect_install_mode, download_update_asset, has_matching_asset
+        from winbar.services.update_service import detect_install_mode, has_matching_asset
 
         mode = detect_install_mode()
         if mode == "source" or not has_matching_asset(self._available_update, mode):

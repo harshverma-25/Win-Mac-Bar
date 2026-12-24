@@ -4,24 +4,18 @@ from __future__ import annotations
 
 import calendar
 import datetime
-import os
-import subprocess
 import threading
-import urllib.parse
-import webbrowser
 from typing import Callable
 
 from PyQt6 import sip
-from PyQt6.QtCore import QRectF, QSize, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QColor, QFont, QFontMetrics, QGuiApplication, QIcon, QLinearGradient, QPainter, QPainterPath, QPen
+from PyQt6.QtCore import QRectF, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QColor, QFont, QFontMetrics, QGuiApplication, QLinearGradient, QPainter, QPainterPath, QPen
 from PyQt6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
-    QLineEdit,
     QMessageBox,
     QPushButton,
-    QSlider,
     QVBoxLayout,
     QWidget,
 )
@@ -32,12 +26,10 @@ from winbar.services.system_info import (
     BatteryStatus,
     BluetoothStatus,
     NetworkStatus,
+    RadioResult,
     VK_MEDIA_NEXT_TRACK,
-    VK_MEDIA_PLAY_PAUSE,
-    VK_MEDIA_PREV_TRACK,
     VolumeController,
     connect_wifi,
-    eval_math_expression,
     format_seconds,
     get_audio_sessions,
     get_bluetooth_status,
@@ -50,17 +42,15 @@ from winbar.services.system_info import (
     lock_workstation,
     open_windows_settings,
     restart_pc,
-    search_start_menu_apps,
     send_media_key,
     set_app_session_volume,
-    set_bluetooth_enabled,
     set_brightness,
-    set_keep_awake,
     shutdown_pc,
     sleep_pc,
+    toggle_radio,
 )
-from winbar.theme import MacThemeTokens, extract_dominant_color
-from winbar.ui.controls import CapsuleSlider, EqualizerBars, GlassCard, IconBadge, ShimmerBar, ToggleSwitch
+from winbar.theme import MacThemeTokens
+from winbar.ui.controls import CapsuleSlider, GlassCard, IconBadge, ShimmerBar, ToggleSwitch
 
 
 def _label(text: str, color: str, size: int = 12, bold: bool = False) -> QLabel:
@@ -269,7 +259,8 @@ class _CCSquareButton(QPushButton):
 # Control Center Popup (Authentic macOS Reference Layout)
 # ---------------------------------------------------------------------------
 class ControlCenterPopup(MacPopup):
-    _bt_updated = pyqtSignal(object)
+    _bt_updated = pyqtSignal(object, object)  # (BluetoothStatus, RadioResult | None)
+    _wifi_updated = pyqtSignal(object, bool)  # (RadioResult, target_on)
 
     def __init__(
         self,
@@ -307,42 +298,124 @@ class ControlCenterPopup(MacPopup):
         cl.setContentsMargins(6, 7, 6, 7)
         cl.setSpacing(2)
 
-        wifi_sub = net_status.ssid if (net_status.connected and net_status.ssid) else ("Ethernet" if net_status.kind == "ethernet" else "Off")
+        self._wifi_on = bool(net_status.connected)
+        self._wifi_busy = False
+        self._bt_busy = False
+        wifi_sub = net_status.ssid if (net_status.connected and net_status.ssid) else ("Ethernet" if net_status.kind == "ethernet" else ("Off" if net_status.kind == "none" else "Disconnected"))
         wifi_sub = QFontMetrics(QFont()).elidedText(wifi_sub, Qt.TextElideMode.ElideRight, 86)
         wifi_row = _CCRowButton("wifi_3" if net_status.connected else "wifi_off", "Wi-Fi", wifi_sub, tokens, active=net_status.connected)
-        wifi_row.clicked.connect(lambda: (self.close(), open_windows_settings("ms-settings:network-wifi")))
+        wifi_row.setAccessibleName("Toggle Wi-Fi")
+
+        self._radio_msg_lbl = _label("", tokens.fg_muted, 10)
+        self._radio_msg_lbl.setWordWrap(True)
+        self._radio_msg_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._radio_msg_lbl.hide()
+        self._radio_msg_timer = QTimer(self)
+        self._radio_msg_timer.setSingleShot(True)
+        self._radio_msg_timer.setInterval(4000)
+        self._radio_msg_timer.timeout.connect(lambda: (self._radio_msg_lbl.hide(), self.smooth_adjust_size(120)) if not sip.isdeleted(self) else None)
+
+        def _show_radio_msg(msg: str) -> None:
+            if not msg or sip.isdeleted(self):
+                return
+            self._radio_msg_lbl.setText(msg)
+            self._radio_msg_lbl.show()
+            self.smooth_adjust_size(120)
+            self._radio_msg_timer.start()
+
+        def _on_wifi_done(result: RadioResult, target: bool) -> None:
+            self._wifi_busy = False
+            if sip.isdeleted(self):
+                return
+            if result.ok:
+                actual_on = result.state == "on" if result.state in ("on", "off") else target
+                self._wifi_on = actual_on
+                wifi_row.set_state(actual_on, "On" if actual_on else "Off", "wifi_3" if actual_on else "wifi_off")
+                wifi_row.setToolTip("")
+                self._radio_msg_lbl.hide()
+            else:
+                if result.state in ("on", "off"):
+                    self._wifi_on = result.state == "on"
+                label = "No adapter" if result.status == "unavailable" else ("Denied" if result.status == "denied" else wifi_sub)
+                wifi_row.set_state(self._wifi_on, label, "wifi_3" if self._wifi_on else "wifi_off")
+                wifi_row.setToolTip(result.message)
+                _show_radio_msg(result.message)
+
+        self._wifi_updated.connect(_on_wifi_done)
+
+        def _flip_wifi() -> None:
+            if self._wifi_busy:
+                return
+            if net_status.kind == "ethernet":
+                self.close()
+                open_windows_settings("ms-settings:network-wifi")
+                return
+            self._wifi_busy = True
+            target = not self._wifi_on
+            wifi_row.set_state(target, "Turning On…" if target else "Turning Off…", "wifi_3" if target else "wifi_off")
+
+            def _worker() -> None:
+                res = toggle_radio("WiFi", target)
+                if not sip.isdeleted(self):
+                    try:
+                        self._wifi_updated.emit(res, target)
+                    except RuntimeError:
+                        pass
+
+            threading.Thread(target=_worker, name="WinBar-WiFi-Toggle", daemon=True).start()
+
+        wifi_row.clicked.connect(_flip_wifi)
 
         bt_conn = self._bt_status.connected_names
-        if not self._bt_status.radio_on:
+        if not self._bt_status.adapter_present:
+            bt_sub = "No adapter"
+        elif not self._bt_status.radio_on:
             bt_sub = "Off"
         elif bt_conn:
             bt_sub = QFontMetrics(QFont()).elidedText(bt_conn[0], Qt.TextElideMode.ElideRight, 86)
         else:
             bt_sub = "On"
         bt_row = _CCRowButton("bluetooth", "Bluetooth", bt_sub, tokens, active=self._bt_status.radio_on)
+        bt_row.setAccessibleName("Toggle Bluetooth")
 
-        def _on_bt_done(new_st: BluetoothStatus) -> None:
+        def _on_bt_done(new_st: BluetoothStatus, result: RadioResult | None) -> None:
+            self._bt_busy = False
             if sip.isdeleted(self):
                 return
             self._bt_status = new_st
+            if result is not None and not result.ok:
+                label = "No adapter" if result.status == "unavailable" else ("Denied" if result.status == "denied" else ("Off" if not new_st.radio_on else "On"))
+                bt_row.set_state(new_st.radio_on, label, "bluetooth")
+                bt_row.setToolTip(result.message)
+                _show_radio_msg(result.message)
+                return
             cn = new_st.connected_names
-            sub = "Off" if not new_st.radio_on else (QFontMetrics(QFont()).elidedText(cn[0], Qt.TextElideMode.ElideRight, 86) if cn else "On")
+            sub = "No adapter" if not new_st.adapter_present else ("Off" if not new_st.radio_on else (QFontMetrics(QFont()).elidedText(cn[0], Qt.TextElideMode.ElideRight, 86) if cn else "On"))
             bt_row.set_state(new_st.radio_on, sub, "bluetooth")
+            bt_row.setToolTip("")
             if on_bluetooth_changed is not None:
                 on_bluetooth_changed()
 
         self._bt_updated.connect(_on_bt_done)
 
         def _flip_bt() -> None:
+            if self._bt_busy:
+                return
+            self._bt_busy = True
             target = not self._bt_status.radio_on
             bt_row.set_state(target, "Turning On…" if target else "Turning Off…", "bluetooth")
 
             def _worker() -> None:
-                ok = set_bluetooth_enabled(target)
-                new_st = get_bluetooth_status() if ok else self._bt_status
+                res = toggle_radio("Bluetooth", target)
+                if res.ok:
+                    new_st = get_bluetooth_status()
+                elif res.status == "unavailable":
+                    new_st = BluetoothStatus(radio_on=False, devices=(), adapter_present=False)
+                else:
+                    new_st = get_bluetooth_status()
                 if not sip.isdeleted(self):
                     try:
-                        self._bt_updated.emit(new_st)
+                        self._bt_updated.emit(new_st, res)
                     except RuntimeError:
                         pass
 
@@ -351,6 +424,7 @@ class ControlCenterPopup(MacPopup):
         bt_row.clicked.connect(_flip_bt)
 
         awake_row = _CCRowButton("coffee", "Keep Awake", "On" if keep_awake else "Off", tokens, active=keep_awake)
+        awake_row.setAccessibleName("Toggle Keep Awake")
 
         def _flip_awake() -> None:
             on_toggle_keep_awake()
@@ -381,6 +455,7 @@ class ControlCenterPopup(MacPopup):
             active=dnd_on,
             tint_hex=tokens.accent_purple if dnd_on else None,
         )
+        dnd_row.setAccessibleName("Toggle Do Not Disturb")
 
         def _flip_dnd() -> None:
             res = on_toggle_dnd()
@@ -417,6 +492,7 @@ class ControlCenterPopup(MacPopup):
         right_col.addLayout(sq_row)
         top_row.addLayout(right_col, 11)
         self.body.addLayout(top_row)
+        self.body.addWidget(self._radio_msg_lbl)
 
         def _circle_action(icon_name: str, tip: str, fn) -> QPushButton:
             b = QPushButton()
@@ -490,6 +566,7 @@ class ControlCenterPopup(MacPopup):
             on_volume_changed(-1)
 
         mute_btn = _circle_action("volume_mute", "Mute / Unmute", _toggle_mute_in_place)
+        mute_btn.setAccessibleName("Mute or unmute audio")
         v_row.addWidget(v_slider, 1)
         v_row.addWidget(mute_btn)
         sl.addLayout(v_row)
@@ -590,6 +667,7 @@ class BluetoothPopup(MacPopup):
         hdr.addWidget(self._badge)
         hdr.addSpacing(8)
         self._sw = ToggleSwitch(self._status.radio_on, tokens)
+        self._sw.setAccessibleName("Bluetooth radio")
         self._sw.toggled.connect(self._on_toggle_radio)
         hdr.addWidget(self._sw)
         self.body.addLayout(hdr)
@@ -619,40 +697,64 @@ class BluetoothPopup(MacPopup):
         threading.Thread(target=_refresh_bg, name="WinBar-BT-Refresh", daemon=True).start()
 
     def _on_toggle_radio(self, target: bool) -> None:
+        if getattr(self, "_bt_busy", False):
+            return
+        self._bt_busy = True
         self._badge.setText("Turning On…" if target else "Turning Off…")
+        self._badge.setToolTip("")
         self._sw.setEnabled(False)
 
         def _worker() -> None:
-            set_bluetooth_enabled(target)
-            st = get_bluetooth_status()
+            res = toggle_radio("Bluetooth", target)
+            if res.status == "unavailable":
+                st = BluetoothStatus(radio_on=False, devices=(), adapter_present=False)
+            else:
+                st = get_bluetooth_status()
             if not sip.isdeleted(self):
                 try:
-                    self._status_ready.emit(st)
+                    self._status_ready.emit((st, res))
                 except RuntimeError:
                     pass
 
         threading.Thread(target=_worker, name="WinBar-BT-Toggle", daemon=True).start()
 
-    def _apply_status(self, st: BluetoothStatus) -> None:
+    def _apply_status(self, payload: object) -> None:
         if sip.isdeleted(self):
             return
+        self._bt_busy = False
+        res: RadioResult | None = None
+        if isinstance(payload, tuple) and len(payload) == 2:
+            st, res = payload
+        else:
+            st = payload  # type: ignore[assignment]
         self._status = st
-        self._sw.setEnabled(True)
+        self._sw.setEnabled(st.adapter_present)
         self._sw.setChecked(st.radio_on, animate=True)
         conn = st.connected_names
-        if not st.radio_on:
+        if not st.adapter_present:
+            self._badge.setText("No adapter")
+            self._badge.setStyleSheet(_chip_style(self.tokens, accent=False))
+        elif res is not None and not res.ok:
+            lbl = "Denied" if res.status == "denied" else ("Off" if not st.radio_on else "On")
+            self._badge.setText(lbl)
+            self._badge.setToolTip(res.message)
+            self._badge.setStyleSheet(_chip_style(self.tokens, accent=False))
+        elif not st.radio_on:
             self._badge.setText("Off")
+            self._badge.setToolTip("")
             self._badge.setStyleSheet(_chip_style(self.tokens, accent=False))
         elif conn:
             self._badge.setText(f"{len(conn)} Connected")
+            self._badge.setToolTip("")
             self._badge.setStyleSheet(_chip_style(self.tokens, accent=True))
         else:
             self._badge.setText("On")
+            self._badge.setToolTip("")
             self._badge.setStyleSheet(_chip_style(self.tokens, accent=False))
         if self._on_status_changed is not None:
             self._on_status_changed(st)
         self._render_devices()
-        self.adjustSize()
+        self.smooth_adjust_size(140)
 
     def _render_devices(self) -> None:
         while self._devices_box.count():
@@ -715,6 +817,7 @@ class BluetoothPopup(MacPopup):
 # ---------------------------------------------------------------------------
 class WifiPopup(MacPopup):
     _networks_loaded = pyqtSignal(object)
+    _connect_done = pyqtSignal(bool, str)
 
     def __init__(self, tokens: MacThemeTokens, status: NetworkStatus, enable_blur: bool = False, parent: QWidget | None = None) -> None:
         super().__init__(tokens, width=292, parent=parent, enable_blur=enable_blur)
@@ -773,8 +876,18 @@ class WifiPopup(MacPopup):
             self.body.addLayout(self._net_box)
             self._networks_loaded.connect(self._populate_networks)
 
+        self._status_lbl = _label("", tokens.fg_muted, 10)
+        self._status_lbl.setWordWrap(True)
+        self._status_lbl.hide()
+        self.body.addWidget(self._status_lbl)
+        self._connecting = False
+        self._connect_done.connect(self._on_connect_done)
+
         self.add_divider()
-        refresh = QPushButton("Refresh nearby networks")
+        refresh = QPushButton("  Refresh nearby networks")
+        refresh.setIcon(render_svg_icon("activity", tokens.fg, 14))
+        refresh.setStyleSheet(_action_row_style(tokens))
+        refresh.setCursor(Qt.CursorShape.PointingHandCursor)
         refresh.clicked.connect(lambda: self._refresh_networks())
         self.body.addWidget(refresh)
         more = QPushButton("  Network Settings…")
@@ -803,6 +916,7 @@ class WifiPopup(MacPopup):
         while self._net_box.count():
             row = self._net_box.takeAt(0).widget()
             if row is not None:
+                row.hide()
                 row.deleteLater()
         if self._loading is not None and not sip.isdeleted(self._loading):
             self._loading.hide()
@@ -810,7 +924,7 @@ class WifiPopup(MacPopup):
             self._shimmer.hide()
         if not nets:
             self._net_box.addWidget(_label(getattr(nets, "message", "") or "No networks found. Try again after the wireless scan finishes.", self.tokens.fg_muted, 11))
-            self.adjustSize()
+            self.smooth_adjust_size(140)
             return
         self._net_box.addWidget(_label("AVAILABLE NETWORKS", self.tokens.fg_muted, 9, bold=True))
         for ssid, sig in nets[:6]:
@@ -819,9 +933,38 @@ class WifiPopup(MacPopup):
             btn.setIcon(render_svg_icon(icon_name, self.tokens.fg, 14))
             btn.setStyleSheet(_action_row_style(self.tokens))
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.clicked.connect(lambda _, s=ssid: (self.close(), connect_wifi(s)))
+            btn.clicked.connect(lambda _, s=ssid: self._start_connect(s))
             self._net_box.addWidget(btn)
-        self.adjustSize()
+        self.smooth_adjust_size(140)
+
+    def _start_connect(self, ssid: str) -> None:
+        if self._connecting:
+            return
+        self._connecting = True
+        self._status_lbl.setText(f"Connecting to {ssid}…")
+        self._status_lbl.show()
+        self.smooth_adjust_size(120)
+
+        def _worker() -> None:
+            ok, msg = connect_wifi(ssid)
+            if not sip.isdeleted(self):
+                try:
+                    self._connect_done.emit(ok, msg)
+                except RuntimeError:
+                    pass
+
+        threading.Thread(target=_worker, name="WinBar-WifiConnect", daemon=True).start()
+
+    def _on_connect_done(self, ok: bool, msg: str) -> None:
+        if sip.isdeleted(self):
+            return
+        self._connecting = False
+        if ok:
+            self.close()
+            return
+        self._status_lbl.setText(msg)
+        self._status_lbl.show()
+        self.smooth_adjust_size(120)
 
 
 # ---------------------------------------------------------------------------
@@ -1030,7 +1173,7 @@ class VolumePopup(MacPopup):
             row.addWidget(s_app, 1)
             row.addWidget(vl)
             self._apps_box.addLayout(row)
-        self.adjustSize()
+        self.smooth_adjust_size(140)
 
 
 # ---------------------------------------------------------------------------
@@ -1141,7 +1284,7 @@ class CalendarPopup(MacPopup):
                         f"QLabel:hover {{ background: {self.tokens.pill_hover}; color: {self.tokens.fg}; }}"
                     )
                 self._grid.addWidget(dl, r, c)
-        self.adjustSize()
+        self.smooth_adjust_size(140)
 
 
 # ---------------------------------------------------------------------------

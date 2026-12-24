@@ -1,0 +1,36 @@
+[tool.ruff]
+target-version = "py312"
+line-length = 140
+extend-exclude = [".venv", "build", "dist", "assets", "installer", "__pycache__", "docs"]
+
+[tool.ruff.lint]
+# Focus on high-confidence defects rather than stylistic churn
+select = ["F", "E9", "B", "W6"]
+ignore = ["F403", "B008"]
+
+[tool.ruff.lint.per-file-ignores]
+"winbar/services/system_info.py" = ["F401"]
+
+[tool.pyright]
+include = ["winbar"]
+exclude = [".venv", "build", "dist", "assets", "installer", "**/__pycache__", "docs", "tests"]
+venvPath = "."
+venv = ".venv"
+pythonVersion = "3.12"
+typeCheckingMode = "basic"
+reportMissingImports = "warning"
+reportMissingModuleSource = "none"
+reportUnusedVariable = "warning"
+reportUnusedImport = "none"
+reportOptionalMemberAccess = "none"
+reportAttributeAccessIssue = "none"
+reportArgumentType = "none"
+reportGeneralTypeIssues = "none"
+reportCallIssue = "none"
+
+[tool.vulture]
+paths = ["winbar"]
+exclude = [".venv", "build", "dist", "assets", "installer", "__pycache__", "tests"]
+min_confidence = 80
+ignore_decorators = ["@pyqtSlot", "@property", "@staticmethod", "@classmethod"]
+ignore_names = ["paintEvent", "resizeEvent", "closeEvent", "hideEvent", "showEvent", "keyPressEvent", "mousePressEvent", "mouseReleaseEvent", "mouseMoveEvent", "enterEvent", "leaveEvent", "wheelEvent", "changeEvent", "eventFilter"]

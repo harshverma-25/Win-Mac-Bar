@@ -48,3 +48,46 @@ Start with batches 1 and 2. They address behavior visible in the current source.
 3. From the repository root in PowerShell, set `$env:QT_QPA_PLATFORM='offscreen'` and run `.\.venv\Scripts\python.exe -B -m unittest discover -s tests -v`. Record the actual count, failures and relevant files beside the completed batch.
 4. Use the live Windows checklist above for release verification. For packaging, launch each built executable in a clean profile and exercise its update path. For accessibility, navigate from the bar to an action and back using the keyboard and Narrator. Record the OS build and any outstanding hardware checks.
 5. Refresh the release screenshots and resource measurements after the UI settles. Update this file after each batch with its status, evidence and remaining checks. Keep unrelated refactors in a separate change.
+## Premium UI and design roadmap
+
+This plan focuses on a more polished and coherent WinBar experience across the bar, popups, Settings, and release materials. Keep the current functionality and use the existing `MacThemeTokens` system as the source for colors, surfaces, borders, and states.
+
+### Design direction
+
+Aim for a calm, refined Windows utility with restrained glass effects, clear hierarchy, consistent spacing, and useful motion. Premium should come from legibility, alignment, responsiveness, and reliable feedback. Keep decorative effects subtle and let the user's active theme and accent color carry through every surface.
+
+### Staged design work
+
+| Stage | Area | Design work | Acceptance check |
+| --- | --- | --- | --- |
+| 1. Shared visual rules | `winbar/theme.py`, `winbar/ui/controls.py`, `winbar/popups/base.py`, `winbar/settings_window.py` | Define shared spacing, typography sizes, corner radii, surface levels, borders, focus rings, disabled states, and semantic colors. Replace repeated hard-coded styles in shared controls with token-based helpers. | Open each theme preset and confirm labels, buttons, sliders, cards, dividers, hover, focus, and disabled states remain readable and consistent. |
+| 2. Menu bar hierarchy | `winbar/bar_window.py`, `winbar/config.py`, Settings → Menu Bar | Tune default density, icon spacing, active app truncation, media title truncation, and overflow behavior. Make high-frequency controls easy to scan and low-frequency tools easy to discover in Overflow. Keep layout preview and undo visible while applying presets. | Test 1366×768 and 1920×1080 at 100%, 150%, and 200% scaling with long app and track names. Every active item and Overflow remain reachable without overlap. |
+| 3. Popup consistency | `winbar/popups/base.py`, `winbar/popups/items.py`, `winbar/popups/extras.py`, `winbar/ui/media_popup.py` | Standardize popup width, header alignment, section spacing, empty/loading/error feedback, action row height, dismissal, and opening animation. Keep primary actions visually distinct and avoid oversized fixed layouts. | Compare Control Center, Wi-Fi, Bluetooth, Clipboard, Notes, Timer, and Media popups side by side in light and dark themes. Their structure and feedback feel related and fit the available screen. |
+| 4. Settings polish | `winbar/settings_window.py` | Improve page hierarchy, row alignment, descriptions, grouping, widget list scanning, save/error feedback, and dangerous or persistent setting explanations. Ensure theme changes update all controls in an open Settings window. | Navigate every page using mouse and keyboard. No clipped labels at supported scale. Save failures and taskbar side effects are easy to understand. |
+| 5. Spotlight refinement | `winbar/ui/spotlight_popup.py` | Refine search field prominence, result selection, category grouping, preview fallback, keyboard hints, and narrow-screen layout. Clearly distinguish actionable results from status rows. | Search apps, files, clipboard, conversions, and no-result queries at desktop and narrow widths. Focus remains visible and the selected action is clear. |
+| 6. Motion and state feedback | `winbar/ui/motion.py`, `winbar/popups/base.py`, `winbar/bar_window.py` | Use short, consistent transitions for open, close, selection, and status changes. Preserve reduced-motion behavior and avoid animation that delays access to controls. | With expressive, crisp, and reduced motion settings, all actions remain immediate and popups do not flash, jump, or stay stuck. |
+| 7. Accessibility and polish pass | All visible UI | Check contrast, focus visibility, accessible names, keyboard order, text scaling, and states. Add concise tooltips where icon meaning is not obvious. Avoid color-only status communication. | Complete a keyboard-only and Windows Narrator pass across the bar, Settings, Control Center, Media, and Spotlight. Record and fix any unreachable control or unclear announcement. |
+| 8. Release presentation | `README.md`, `assets/ss/` | Capture current, consistent screenshots for the bar, Settings, Spotlight, and key popups. Remove confusing duplicate screenshot names and document the tested scale/theme. | Screenshots match the current release UI and show readable, uncluttered states. |
+
+### Antigravity execution instructions
+
+1. Read this plan and inspect the current repository diff before each stage. The code may already contain work listed here. Verify the live implementation and mark finished items with evidence instead of duplicating them.
+2. Work in stage order. For each stage, first list the exact files and UI states affected. Make one cohesive stage change, then review it at the acceptance dimensions and themes above.
+3. Preserve current behavior unless a design item explicitly changes it. Use existing theme tokens and controls. Avoid adding a second styling system or repeating literal colors across widgets.
+4. Before changing a shared control or popup base, inspect every caller. Check for regressions in sizing, focus, animation, high DPI, and both theme modes.
+5. After each stage, run the existing regression suite from the repository root with `QT_QPA_PLATFORM=offscreen`. Add targeted tests only for changed behavior. For visual work, capture before and after at the same display size, scale, and theme.
+6. Update this file after every stage with `DONE`, `PARTIAL`, or `BLOCKED`, the changed files, the exact test result, and any live Windows checks still needed. Do not mark visual or OS integration work complete based only on mocked tests.
+7. Finish with the live Windows accessibility and DPI pass, refresh release screenshots, and report the remaining limitations in this file.
+
+### Current implementation status (updated 2026-12-24)
+
+| Stage | Status | Evidence / Remaining Live Checks |
+| --- | --- | --- |
+| 1. Shared visual rules | **DONE (code)** | `RADIUS_*`, `SPACE_*`, and `FONT_*` scales defined in `winbar/theme.py`; `SettingsWindow._btn_style()` uses active `MacThemeTokens`. |
+| 2. Menu bar hierarchy | **DONE (code)** | `Compact` quick layout, `Undo`, and 2×2 Menu Bar layout implemented. Live 1366×768 / 150–200% visual check still recommended. |
+| 3. Popup consistency | **DONE (code)** | Faint inner glass bevel + `MacPopup.smooth_adjust_size()` (`popups/base.py`); replaced remaining `adjustSize()` jumps in `popups/items.py`; styled `WifiPopup` Refresh button; added Control Center inline status strip and `MediaPopup` cached ambient glow. |
+| 4. Settings polish | **DONE (code)** | `fade_widget_in(cur, 140)` page transitions, theme-aware buttons, and taskbar persistent vs temporary section headers. |
+| 5. Spotlight refinement | **DONE (code)** | Width clamping to `availableGeometry()`, click-anchor `_prev_btn_down` fix, hairline footer divider, and symbol shortcut hints (`↑↓`, `↵`, `Ctrl+↵`, `Tab`, `Esc`). |
+| 6. Motion & state feedback | **DONE (code)** | All popup opens, height transitions, and page fades route through `scaled_ms()` so **Crisp** and **Reduced** modes stay responsive. |
+| 7. Accessibility & polish | **PARTIAL** | Added `setAccessibleName()` to primary Control Center & Bluetooth controls (`items.py`) plus inline radio/Wi-Fi error text. Live Windows Narrator walkthrough still pending. |
+| 8. Release presentation | **PENDING (manual)** | Refresh `assets/ss/` screenshots from the running build after live visual review. |

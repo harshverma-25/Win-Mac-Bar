@@ -27,13 +27,13 @@
 
 ---
 
-## Download (Latest Release — v2.0.2)
+## Download (Latest Release — v2.0.3)
 
 No Python installation required. Pick either option below:
 
 | Edition | Best For | Direct Download |
 | :--- | :--- | :--- |
-| **Windows Installer** | Most users (Start Menu shortcut, optional auto-start, uninstaller, in-app auto-updates) | [**Download WinBar-Setup-v2.0.2.exe**](https://github.com/harshverma-25/Win-Mac-Bar/releases/latest/download/WinBar-Setup-v2.0.2.exe) |
+| **Windows Installer** | Most users (Start Menu shortcut, optional auto-start, uninstaller, in-app auto-updates) | [**Download WinBar-Setup-v2.0.3.exe**](https://github.com/harshverma-25/Win-Mac-Bar/releases/latest/download/WinBar-Setup-v2.0.3.exe) |
 | **Portable `.exe`** | Running without installing (single executable) | [**Download WinBar-Portable.exe**](https://github.com/harshverma-25/Win-Mac-Bar/releases/latest/download/WinBar-Portable.exe) |
 | **All Releases** | Release notes & older versions | [**GitHub Releases**](https://github.com/harshverma-25/Win-Mac-Bar/releases/latest) |
 

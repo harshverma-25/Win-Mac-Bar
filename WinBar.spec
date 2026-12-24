@@ -16,6 +16,7 @@ HIDDEN_IMPORTS = [
     "winbar.services.local_player",
     "winbar.services.native_lifecycle",
     "winbar.services.native_wifi",
+    "winbar.services.radio_service",
     "winbar.services.spotlight_service",
     "winbar.services.taskbar_service",
     "winbar.services.update_job",

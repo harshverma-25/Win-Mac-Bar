@@ -8,7 +8,7 @@ import webbrowser
 
 from PyQt6 import sip
 from PyQt6.QtCore import QRectF, QSize, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QColor, QFont, QFontMetrics, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
+from PyQt6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen, QPixmap
 from PyQt6.QtWidgets import (
     QHBoxLayout,
     QLabel,
@@ -30,7 +30,7 @@ from winbar.services.system_info import (
     VK_MEDIA_PREV_TRACK,
     send_media_key,
 )
-from winbar.theme import MacThemeTokens, qcolor
+from winbar.theme import MacThemeTokens, extract_dominant_color
 from winbar.ui.controls import CapsuleSlider, EqualizerBars, GlassCard, IconBadge, SegmentedControl, ShimmerBar
 
 _THUMB_CACHE: dict[str, bytes] = {}
@@ -525,7 +525,6 @@ class MediaPopup(MacPopup):
         q = self._search_inp.text().strip()
         if not q or sip.isdeleted(self):
             return
-        from winbar.services.local_player import search_local_music
 
         seq = self._search_seq
         tracks = self._library.tracks
@@ -773,6 +772,7 @@ class MediaPopup(MacPopup):
         if sip.isdeleted(self):
             return
         if not state.has_session:
+            self.set_ambient_color(None)
             self._render_empty()
             return
 
@@ -804,6 +804,7 @@ class MediaPopup(MacPopup):
                 self._thumb_cache_key = state.track_key
                 self._thumb_cache_pm = render_album_art_pixmap(state.thumbnail_bytes, self.tokens.fg, size=68, radius=10, dpr=2.0)
                 self._art_lbl.setPixmap(self._thumb_cache_pm)
+                self.set_ambient_color(extract_dominant_color(state.thumbnail_bytes))
             if has_dur:
                 self._on_progress(state.position, state.duration)
             return
@@ -843,6 +844,7 @@ class MediaPopup(MacPopup):
         if self._thumb_cache_key != state.track_key or self._thumb_cache_pm is None:
             self._thumb_cache_key = state.track_key
             self._thumb_cache_pm = render_album_art_pixmap(state.thumbnail_bytes, self.tokens.fg, size=68, radius=10, dpr=2.0)
+            self.set_ambient_color(extract_dominant_color(state.thumbnail_bytes) if state.thumbnail_bytes else None)
 
         art_lbl = QLabel()
         art_lbl.setFixedSize(68, 68)

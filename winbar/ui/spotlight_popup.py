@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Callable
 
 from PyQt6 import sip
-from PyQt6.QtCore import QFileInfo, QPoint, QSize, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QFileInfo, QPoint, QRect, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QFont, QFontMetrics, QGuiApplication, QIcon, QImage, QPixmap
 from PyQt6.QtWidgets import (
     QFileIconProvider,
@@ -24,8 +24,8 @@ from PyQt6.QtWidgets import (
 )
 
 from winbar.appbar import apply_acrylic_blur, set_window_rounded_region
-from winbar.icons import render_svg_icon, render_svg_pixmap
-from winbar.popups.base import MacPopup
+from winbar.icons import render_svg_pixmap
+from winbar.popups.base import MacPopup, VK_LBUTTON, VK_RBUTTON, _user32
 from winbar.ui.motion import scaled_ms
 from winbar.services.spotlight_service import (
     SpotlightResult,
@@ -39,7 +39,7 @@ from winbar.services.spotlight_service import (
     search_user_files,
 )
 from winbar.theme import MacThemeTokens
-from winbar.ui.controls import GlassCard, IconBadge
+from winbar.ui.controls import IconBadge
 
 _ICON_CACHE: dict[str, QIcon] = {}
 _ICON_PROVIDER: QFileIconProvider | None = None
@@ -274,7 +274,11 @@ class SpotlightPopup(MacPopup):
         self.body.addWidget(self._split_wrap)
 
         # ---- Footer micro-hints ----
-        self._footer = _lbl("Enter Open   ·   Ctrl+Enter Reveal   ·   Tab Complete / Next   ·   Esc Clear", tokens.fg_muted, 11)
+        f_div = QWidget()
+        f_div.setFixedHeight(1)
+        f_div.setStyleSheet(f"background: {tokens.divider};")
+        self.body.addWidget(f_div)
+        self._footer = _lbl("↑↓ Navigate   ·   ↵ Open   ·   Ctrl+↵ Reveal   ·   Tab Complete   ·   Esc Clear", tokens.fg_muted, 10)
         self._footer.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.body.addWidget(self._footer)
 
@@ -287,9 +291,14 @@ class SpotlightPopup(MacPopup):
         self._enable_clipboard = False
         self._render_results()
 
-    def show_spotlight_centered(self) -> None:
+    def show_spotlight_centered(self, anchor: QWidget | None = None) -> None:
         """Show centered in the upper ~20% of the active monitor, matching macOS Spotlight."""
         from PyQt6.QtGui import QCursor
+
+        if anchor is not None and not sip.isdeleted(anchor):
+            self._anchor_rect = QRect(anchor.mapToGlobal(QPoint(0, 0)), anchor.size())
+        else:
+            self._anchor_rect = QRect()
 
         screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
         if screen is not None:
@@ -323,6 +332,9 @@ class SpotlightPopup(MacPopup):
             apply_acrylic_blur(hwnd, self.tokens.popup_bg_rgb, 0.56, 75)
         self.raise_()
         self.activateWindow()
+        self._prev_btn_down = bool(
+            (_user32.GetAsyncKeyState(VK_LBUTTON) & 0x8000) or (_user32.GetAsyncKeyState(VK_RBUTTON) & 0x8000)
+        )
         self._outside_timer.start()
         self._animate_open(start_pos, end_pos, open_ms=220)
         QTimer.singleShot(30, lambda: None if sip.isdeleted(self._inp) else self._inp.setFocus())

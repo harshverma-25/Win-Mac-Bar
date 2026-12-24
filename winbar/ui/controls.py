@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-from typing import Callable
 
 from PyQt6.QtCore import (
     QEasingCurve,
@@ -23,7 +22,7 @@ from PyQt6.QtGui import (
     QPainterPath,
     QPen,
 )
-from PyQt6.QtWidgets import QCheckBox, QFrame, QHBoxLayout, QSizePolicy, QSlider, QTabBar, QWidget
+from PyQt6.QtWidgets import QCheckBox, QFrame, QSlider, QTabBar, QWidget
 
 from winbar.icons import render_svg_pixmap
 from winbar.theme import MacThemeTokens, RADIUS_CARD, blend_colors, qcolor
@@ -539,7 +538,7 @@ class SegmentedControl(QTabBar):
         self.setExpanding(True)
         self.setDrawBase(False)
         self.setFixedHeight(height)
-        for key, label in options:
+        for _key, label in options:
             self.addTab(label)
         self.set_selected(selected_key)
         self.currentChanged.connect(lambda index: self.selectionChanged.emit(self.current_key()))

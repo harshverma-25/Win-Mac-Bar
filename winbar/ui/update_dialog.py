@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import webbrowser
 
-from PyQt6 import sip
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtGui import QFont, QGuiApplication
 from PyQt6.QtWidgets import (
@@ -23,7 +22,7 @@ from winbar.icons import app_logo_icon
 from winbar.services.update_service import (
     UpdateInfo,
     detect_install_mode,
-    download_update_asset,
+    download_update_asset,  # noqa: F401 - patched by tests
     has_matching_asset,
     set_skipped_version,
 )

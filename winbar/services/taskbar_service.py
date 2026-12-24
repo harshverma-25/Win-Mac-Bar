@@ -273,9 +273,9 @@ class TaskbarRegionClipper:
                     app_right = rr if app_right is None else max(app_right, rr)
                     app_bottom = rb if app_bottom is None else max(app_bottom, rb)
 
-            app_rect = (
+            app_rect: tuple[int, int, int, int] | None = (
                 (app_left, app_top, app_right, app_bottom)
-                if None not in (app_left, app_top, app_right, app_bottom)
+                if app_left is not None and app_top is not None and app_right is not None and app_bottom is not None
                 else None
             )
             return app_rect, tray_left, tb_rect

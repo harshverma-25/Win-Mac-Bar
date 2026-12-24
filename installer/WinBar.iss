@@ -1,6 +1,6 @@
 ; Inno Setup 6 Installer Script for WinBar
 #define MyAppName "WinBar"
-#define MyAppVersion "2.0.2"
+#define MyAppVersion "2.0.3"
 #define MyAppPublisher "Harsh Verma"
 #define MyAppURL "https://github.com/harshverma-25/Win-Mac-Bar"
 #define MyAppExeName "WinBar.exe"

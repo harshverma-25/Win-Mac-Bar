@@ -6,7 +6,7 @@ from PyQt6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen, QPixmap
 from PyQt6.QtWidgets import QHBoxLayout, QPushButton, QWidget
 
-from winbar.icons import render_album_art_pixmap, render_svg_icon, render_svg_pixmap
+from winbar.icons import render_album_art_pixmap, render_svg_icon
 from winbar.theme import MacThemeTokens, RADIUS_PILL
 from winbar.ui.controls import EqualizerBars
 

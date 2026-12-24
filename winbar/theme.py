@@ -20,6 +20,18 @@ RADIUS_TILE = 11
 RADIUS_BUTTON = 9
 RADIUS_PILL = 7
 
+# Unified spacing & typography pixel scales
+SPACE_XS = 4
+SPACE_SM = 8
+SPACE_MD = 12
+SPACE_LG = 16
+
+FONT_CAPTION = 10
+FONT_SMALL = 11
+FONT_BODY = 12
+FONT_TITLE = 13
+FONT_HEADING = 16
+
 
 @dataclass(frozen=True)
 class MacThemeTokens:
@@ -432,8 +444,9 @@ def get_vibrancy_noise_tile() -> QPixmap:
             v = rng.randint(110, 255)
             a = rng.randint(3, 8)
             img.setPixelColor(x, y, QColor(v, v, v, a))
-    _NOISE_TILE = QPixmap.fromImage(img)
-    return _NOISE_TILE
+    tile = QPixmap.fromImage(img)
+    _NOISE_TILE = tile
+    return tile
 
 
 def resolve_ui_font_family(preferred: str = "SF Pro Text") -> str:

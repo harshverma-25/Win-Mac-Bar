@@ -6,12 +6,10 @@ import ctypes
 
 from PyQt6.QtCore import QEasingCurve, QEvent, QParallelAnimationGroup, QPoint, QPointF, QPropertyAnimation, QRect, QRectF, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (
-    QBrush,
     QColor,
     QCursor,
     QFont,
     QGuiApplication,
-    QLinearGradient,
     QPainter,
     QPainterPath,
     QPen,
@@ -20,8 +18,8 @@ from PyQt6.QtGui import (
 from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
 from winbar.appbar import apply_acrylic_blur, set_window_rounded_region
-from winbar.theme import MacThemeTokens, RADIUS_POPUP, get_vibrancy_noise_tile
-from winbar.ui.motion import scaled_ms
+from winbar.theme import MacThemeTokens, RADIUS_POPUP
+from winbar.ui.motion import animate_height, scaled_ms
 
 _user32 = ctypes.windll.user32
 _user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
@@ -164,11 +162,25 @@ class MacPopup(QWidget):
             p.fillRect(card, rg)
             p.restore()
 
-        # Subtle crisp macOS border (no fake bright white neon top line)
-        outer_border = QColor(255, 255, 255, 30) if t.is_dark else QColor(0, 0, 0, 24)
+        # Outer crisp border + faint inner glass specular bevel (zero neon look)
+        outer_border = QColor(255, 255, 255, 32) if t.is_dark else QColor(0, 0, 0, 26)
         p.setPen(QPen(outer_border, 1.0))
         p.drawPath(path)
+        inner = QPainterPath()
+        inner.addRoundedRect(card.adjusted(1.0, 1.0, -1.0, -1.0), max(2.0, self._radius - 1.0), max(2.0, self._radius - 1.0))
+        bevel = QColor(255, 255, 255, 16) if t.is_dark else QColor(255, 255, 255, 115)
+        p.setPen(QPen(bevel, 1.0))
+        p.drawPath(inner)
         p.end()
+
+    def smooth_adjust_size(self, duration_ms: int = 150) -> None:
+        """Smoothly animate popup height when async content arrives (respects reduced motion)."""
+        self.layout().activate() if self.layout() is not None else None
+        target_h = max(self.minimumHeight(), self.sizeHint().height())
+        if not self.isVisible() or abs(self.height() - target_h) < 4 or scaled_ms(duration_ms) <= 0:
+            self.adjustSize()
+            return
+        animate_height(self, target_h, duration_ms=duration_ms)
 
     def _stop_anims(self) -> None:
         if self._anim_group is not None:

@@ -10,6 +10,7 @@ import re
 import socket
 import subprocess
 import time
+import winreg
 from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
@@ -333,18 +334,35 @@ def list_wifi_networks() -> list[tuple[str, int]]:
     return WifiNetworks(result.networks, result.message if result.status in ("permission", "unavailable") else "")
 
 
-def connect_wifi(ssid: str) -> None:
-    if not ssid:
-        return
+def connect_wifi(ssid: str) -> tuple[bool, str]:
+    """Connect to a saved Wi-Fi network via netsh and return (ok, message)."""
+    clean = (ssid or "").strip()
+    if not clean:
+        return False, "No network selected."
     try:
-        subprocess.Popen(
-            ["netsh", "wlan", "connect", f"name={ssid}"],
+        res = subprocess.run(
+            ["netsh", "wlan", "connect", f"name={clean}"],
             creationflags=CREATE_NO_WINDOW,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=6.0,
         )
-    except Exception:
-        pass
+        output = " ".join(part.strip() for part in (res.stdout or "", res.stderr or "") if part and part.strip())
+        if res.returncode == 0:
+            return True, f"Connecting to {clean}…"
+        low = output.lower()
+        if "no profile" in low or ("profile" in low and ("not found" in low or "missing" in low or "cannot" in low)):
+            return False, f"No saved profile for '{clean}'. Connect once in Windows Network Settings."
+        if "access is denied" in low or "permission" in low or "elevation" in low:
+            return False, "Windows denied Wi-Fi connection access."
+        logging.warning("connect_wifi(%r) failed rc=%s output=%s", clean, res.returncode, output[:240])
+        return False, output[:140] or f"Could not connect to '{clean}'."
+    except subprocess.TimeoutExpired:
+        logging.warning("connect_wifi(%r) timed out", clean)
+        return False, f"Connection request to '{clean}' timed out."
+    except OSError as exc:
+        logging.warning("connect_wifi(%r) OS error: %s", clean, exc)
+        return False, str(exc)
 
 
 # ---------------------------------------------------------------------------
@@ -367,8 +385,8 @@ def get_input_language() -> str:
         if kernel32.GetLocaleInfoW(lang_id, LOCALE_SISO639LANGNAME, buf, 16):
             code = buf.value.upper()
             return "A" if code == "EN" else (code[:2] or "A")
-    except Exception:
-        pass
+    except (OSError, ValueError, TypeError) as exc:
+        logging.debug("get_input_language failed: %s", exc)
     return "A"
 
 
@@ -377,7 +395,8 @@ def get_installed_layout_count() -> int:
         user32.GetKeyboardLayoutList.argtypes = [ctypes.c_int, ctypes.c_void_p]
         user32.GetKeyboardLayoutList.restype = ctypes.c_int
         return max(0, int(user32.GetKeyboardLayoutList(0, None)))
-    except Exception:
+    except (OSError, ValueError) as exc:
+        logging.debug("get_installed_layout_count failed: %s", exc)
         return 1
 
 
@@ -390,8 +409,8 @@ def cycle_input_language() -> bool:
         if hwnd:
             user32.PostMessageW(hwnd, WM_INPUTLANGCHANGEREQUEST, INPUTLANGCHANGE_FORWARD, 0)
             return True
-    except Exception:
-        pass
+    except (OSError, ValueError) as exc:
+        logging.debug("cycle_input_language failed: %s", exc)
     return False
 
 
@@ -1199,162 +1218,25 @@ def launch_snip(mode: str = "region") -> None:
             subprocess.Popen(["SnippingTool.exe"], creationflags=CREATE_NO_WINDOW)
         elif mode == "projection":
             subprocess.Popen(["DisplaySwitch.exe"], creationflags=CREATE_NO_WINDOW)
-    except Exception:
-        pass
+    except OSError as exc:
+        logging.debug("launch_snip(%s) failed: %s", mode, exc)
 
 
 # ---------------------------------------------------------------------------
-# Bluetooth (Win32 bthprops.cpl enumeration + WinRT Radio toggle)
+# Bluetooth & Radio (re-exported from winbar.services.radio_service)
 # ---------------------------------------------------------------------------
-@dataclass(frozen=True)
-class BluetoothDevice:
-    name: str
-    address: int
-    connected: bool
-    kind: str  # "audio" | "phone" | "input" | "device"
-
-
-@dataclass(frozen=True)
-class BluetoothStatus:
-    radio_on: bool = False
-    devices: tuple[BluetoothDevice, ...] = ()
-
-    @property
-    def connected_names(self) -> list[str]:
-        return [d.name for d in self.devices if d.connected]
-
-
-def _bt_kind_from_cod(cod: int) -> str:
-    major = (cod >> 8) & 0x1F
-    if major == 4:  # Audio/Video
-        return "audio"
-    if major == 2:  # Phone
-        return "phone"
-    if major == 5:  # Peripheral (mouse/keyboard)
-        return "input"
-    return "device"
-
-
-def get_bluetooth_status() -> BluetoothStatus:
-    """Fast (~1-3ms) Win32 Bluetooth radio & paired device query via bthprops.cpl."""
-    try:
-        bth = ctypes.windll.LoadLibrary("bthprops.cpl")
-
-        class _SYSTEMTIME(ctypes.Structure):
-            _fields_ = [
-                ("wYear", wintypes.WORD), ("wMonth", wintypes.WORD),
-                ("wDayOfWeek", wintypes.WORD), ("wDay", wintypes.WORD),
-                ("wHour", wintypes.WORD), ("wMinute", wintypes.WORD),
-                ("wSecond", wintypes.WORD), ("wMilliseconds", wintypes.WORD),
-            ]
-
-        class _FIND_RADIO_PARAMS(ctypes.Structure):
-            _fields_ = [("dwSize", wintypes.DWORD)]
-
-        class _DEVICE_SEARCH_PARAMS(ctypes.Structure):
-            _fields_ = [
-                ("dwSize", wintypes.DWORD),
-                ("fReturnAuthenticated", wintypes.BOOL),
-                ("fReturnRemembered", wintypes.BOOL),
-                ("fReturnUnknown", wintypes.BOOL),
-                ("fReturnConnected", wintypes.BOOL),
-                ("fIssueInquiry", wintypes.BOOL),
-                ("cTimeoutMultiplier", ctypes.c_ubyte),
-                ("hRadio", wintypes.HANDLE),
-            ]
-
-        class _DEVICE_INFO(ctypes.Structure):
-            _fields_ = [
-                ("dwSize", wintypes.DWORD),
-                ("Address", ctypes.c_uint64),
-                ("ulClassofDevice", ctypes.c_ulong),
-                ("fConnected", wintypes.BOOL),
-                ("fRemembered", wintypes.BOOL),
-                ("fAuthenticated", wintypes.BOOL),
-                ("stLastSeen", _SYSTEMTIME),
-                ("stLastUsed", _SYSTEMTIME),
-                ("szName", wintypes.WCHAR * 248),
-            ]
-
-        bth.BluetoothFindFirstRadio.argtypes = [ctypes.POINTER(_FIND_RADIO_PARAMS), ctypes.POINTER(wintypes.HANDLE)]
-        bth.BluetoothFindFirstRadio.restype = wintypes.HANDLE
-        bth.BluetoothFindRadioClose.argtypes = [wintypes.HANDLE]
-        bth.BluetoothFindRadioClose.restype = wintypes.BOOL
-        bth.BluetoothFindFirstDevice.argtypes = [ctypes.POINTER(_DEVICE_SEARCH_PARAMS), ctypes.POINTER(_DEVICE_INFO)]
-        bth.BluetoothFindFirstDevice.restype = wintypes.HANDLE
-        bth.BluetoothFindNextDevice.argtypes = [wintypes.HANDLE, ctypes.POINTER(_DEVICE_INFO)]
-        bth.BluetoothFindNextDevice.restype = wintypes.BOOL
-        bth.BluetoothFindDeviceClose.argtypes = [wintypes.HANDLE]
-        bth.BluetoothFindDeviceClose.restype = wintypes.BOOL
-
-        rp = _FIND_RADIO_PARAMS(ctypes.sizeof(_FIND_RADIO_PARAMS))
-        h_rad = wintypes.HANDLE()
-        h_find_r = bth.BluetoothFindFirstRadio(ctypes.byref(rp), ctypes.byref(h_rad))
-        radio_on = bool(h_find_r)
-        if h_find_r:
-            if h_rad:
-                kernel32.CloseHandle(h_rad)
-            bth.BluetoothFindRadioClose(h_find_r)
-
-        sp = _DEVICE_SEARCH_PARAMS(
-            dwSize=ctypes.sizeof(_DEVICE_SEARCH_PARAMS),
-            fReturnAuthenticated=True,
-            fReturnRemembered=True,
-            fReturnUnknown=False,
-            fReturnConnected=True,
-            fIssueInquiry=False,
-            cTimeoutMultiplier=0,
-            hRadio=None,
-        )
-        di = _DEVICE_INFO(dwSize=ctypes.sizeof(_DEVICE_INFO))
-        hf = bth.BluetoothFindFirstDevice(ctypes.byref(sp), ctypes.byref(di))
-        devices: list[BluetoothDevice] = []
-        if hf:
-            try:
-                while True:
-                    name = (di.szName or "").strip()
-                    if name:
-                        devices.append(
-                            BluetoothDevice(
-                                name=name,
-                                address=int(di.Address),
-                                connected=bool(di.fConnected),
-                                kind=_bt_kind_from_cod(int(di.ulClassofDevice)),
-                            )
-                        )
-                    if not bth.BluetoothFindNextDevice(hf, ctypes.byref(di)):
-                        break
-            finally:
-                bth.BluetoothFindDeviceClose(hf)
-
-        devices.sort(key=lambda d: (not d.connected, d.name.lower()))
-        return BluetoothStatus(radio_on=radio_on, devices=tuple(devices))
-    except Exception as exc:
-        logging.debug("get_bluetooth_status failed: %s", exc)
-        return BluetoothStatus(radio_on=False, devices=())
-
-
-def set_bluetooth_enabled(enabled: bool) -> bool:
-    """Toggle Windows Bluetooth radio via WinRT Radio.SetStateAsync."""
-    target = "On" if enabled else "Off"
-    ps = (
-        "[Windows.Devices.Radios.Radio, Windows.System.Devices, ContentType=WindowsRuntime] | Out-Null; "
-        "$op = [Windows.Devices.Radios.Radio]::GetRadiosAsync(); "
-        "while ($op.Status -eq 'Started') { Start-Sleep -Milliseconds 15 }; "
-        "$radios = $op.GetResults(); "
-        "$bt = $radios | Where-Object { $_.Kind -eq 'Bluetooth' } | Select-Object -First 1; "
-        f"if ($bt) {{ $s = $bt.SetStateAsync('{target}'); while ($s.Status -eq 'Started') {{ Start-Sleep -Milliseconds 15 }}; exit 0 }} else {{ exit 1 }}"
-    )
-    try:
-        res = subprocess.run(
-            ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps],
-            creationflags=CREATE_NO_WINDOW,
-            timeout=6.0,
-        )
-        return res.returncode == 0
-    except Exception as exc:
-        logging.warning("set_bluetooth_enabled(%s) failed: %s", enabled, exc)
-        return False
+from winbar.services.radio_service import (  # noqa: E402, F401
+    BluetoothDevice,
+    BluetoothStatus,
+    RadioResult,
+    _RADIO_LOCKS,
+    _bt_kind_from_cod,
+    get_bluetooth_status,
+    set_bluetooth_enabled,
+    set_radio_enabled,
+    set_wifi_enabled,
+    toggle_radio,
+)
 
 
 def get_night_light_state() -> bool | None:
@@ -1373,9 +1255,7 @@ def get_night_light_state() -> bool | None:
                 return True
             if data[18] == 0x13:
                 return False
-    except OSError:
-        pass
-    except Exception as exc:
+    except (OSError, ValueError, TypeError) as exc:
         logging.debug("get_night_light_state failed: %s", exc)
     return None
 

@@ -68,7 +68,6 @@ from winbar.icons import (
     render_bar_icon_pixmap,
     render_battery_pixmap,
     render_language_badge,
-    render_svg_icon,
 )
 from winbar.popups.items import (
     BatteryPopup,
@@ -110,7 +109,6 @@ from winbar.services.system_info import (
 )
 from winbar.theme import (
     DARK_TOKENS,
-    LIGHT_TOKENS,
     MacThemeTokens,
     RADIUS_PILL,
     ThemeWatcher,
@@ -1928,7 +1926,7 @@ class WinBarWindow(QWidget):
                     rad = int(self.config.get("taskbar_pill_radius", 10))
                     pad = int(self.config.get("taskbar_pill_padding", 10))
                     clipper.apply(mode, corner_radius=rad, pad_x=pad,
-                                  commit=lambda operation: self._tb_clip_gate.commit(generation, operation))
+                                  commit=lambda operation, gen=generation: self._tb_clip_gate.commit(gen, operation))
                 except Exception:
                     pass
         except Exception:
@@ -1978,7 +1976,7 @@ class WinBarWindow(QWidget):
 
         threading.Thread(target=_search_and_play, name="WinBar-SpotlightPlay", daemon=True).start()
 
-    def _build_spotlight_commands(self) -> list[tuple[str, str, str, str, Callable[[], None]]]:
+    def _build_spotlight_commands(self) -> list[tuple[str, str, str, str, Callable[[], object]]]:
         from winbar.services.system_info import (
             empty_recycle_bin,
             lock_workstation,
@@ -2246,7 +2244,7 @@ class WinBarWindow(QWidget):
                 popup.closed.connect(_cleanup)  # type: ignore[attr-defined]
 
             if wid == "search":
-                popup.show_spotlight_centered()  # type: ignore[attr-defined]
+                popup.show_spotlight_centered(anchor_widget)  # type: ignore[attr-defined]
             else:
                 popup.show_below(anchor_widget)  # type: ignore[attr-defined]
 

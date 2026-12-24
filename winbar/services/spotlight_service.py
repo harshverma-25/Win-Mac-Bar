@@ -13,7 +13,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 from PyQt6.QtCore import QCoreApplication, QObject, pyqtSignal
