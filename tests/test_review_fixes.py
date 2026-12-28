@@ -200,14 +200,15 @@ class PersistenceTests(unittest.TestCase):
 
 class ConfigApplicationTests(unittest.TestCase):
     def test_layout_does_not_skip_other_dirty_keys(self):
-        names = ("_rebuild_widgets", "_reposition_and_blur", "_refresh_all_visuals", "_poll_weather_async", "_register_spotlight_hotkey", "_apply_taskbar_overrides", "update")
-        bar = SimpleNamespace(**{name: Mock() for name in names}, config={"weather_unit": "F"},
+        names = ("_rebuild_widgets", "_refresh_all_visuals", "_poll_weather_async", "_register_spotlight_hotkey", "_apply_taskbar_overrides", "update")
+        bar = SimpleNamespace(**{name: Mock() for name in names}, _reposition_and_blur=Mock(), config={"weather_unit": "F"},
                               theme_watcher=SimpleNamespace(tokens=DARK_TOKENS), winId=lambda: 1,
                               _settings_is_alive=lambda: False)
         with patch("winbar.bar_window.load_cached_weather", return_value=("70°", "Clear")):
             WinBarWindow._on_keys_changed(bar, {}, {"layout", "weather_unit", "spotlight_hotkey", "taskbar_pill_mode"})
         for name in names:
             getattr(bar, name).assert_called_once()
+        bar._reposition_and_blur.assert_not_called()
         self.assertEqual(bar._weather_temp, "70°")
 
 

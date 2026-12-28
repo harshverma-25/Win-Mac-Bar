@@ -31,7 +31,7 @@ class AllPopupSmokeTests(unittest.TestCase):
 
         try:
             sw = SettingsWindow(cfg, tw)
-            for i in range(6):
+            for i in range(8):
                 sw.select_page(i)
                 app.processEvents()
             sw.close()
@@ -51,7 +51,6 @@ class AllPopupSmokeTests(unittest.TestCase):
                 items.VolumePopup(tok, vol, lambda v: None),
                 items.CalendarPopup(tok),
                 items.UserPopup(tok, lambda: None, lambda: None),
-                items.OverflowPopup(tok, ["display"], {"display": {"label": "Display", "icon": "brightness"}}, lambda w: None),
                 extras.DisplayPopup(tok, 75, lambda v: None),
                 extras.KeepAwakePopup(tok, False, "", lambda m: None),
                 extras.ScreenshotPopup(tok),

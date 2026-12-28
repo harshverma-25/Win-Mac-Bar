@@ -25,8 +25,17 @@ from PyQt6.QtGui import (
 from PyQt6.QtWidgets import QCheckBox, QFrame, QSlider, QTabBar, QWidget
 
 from winbar.icons import render_svg_pixmap
-from winbar.theme import MacThemeTokens, RADIUS_CARD, blend_colors, qcolor
+from winbar.theme import MacThemeTokens, RADIUS_CARD, RADIUS_CONTROL, RADIUS_PILL, blend_colors, qcolor
 from winbar.ui.motion import scaled_ms
+
+
+def _draw_focus_ring(p: QPainter, widget: QWidget, tokens: MacThemeTokens | None, radius: float = 5.0) -> None:
+    if not widget.hasFocus():
+        return
+    ring_color = qcolor(tokens.focus_ring) if tokens else QColor("#0A84FF")
+    p.setPen(QPen(ring_color, 2.0))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawRoundedRect(QRectF(widget.rect()).adjusted(1.0, 1.0, -1.0, -1.0), radius, radius)
 
 
 def _accent_gradient(rect: QRectF, tokens: MacThemeTokens, horizontal: bool = True) -> QLinearGradient:
@@ -67,20 +76,13 @@ class GlassCard(QFrame):
         path = QPainterPath()
         path.addRoundedRect(rect, self._radius, self._radius)
 
-        if t.is_dark:
-            fill = QColor(255, 255, 255, 16 if self._elevated else 12)
-            border = QColor(255, 255, 255, 18 if self._elevated else 14)
-        else:
-            fill = QColor(255, 255, 255, 235 if self._elevated else 210)
-            border = QColor(0, 0, 0, 18)
+        fill = qcolor(t.surface_card_elevated if self._elevated else t.surface_card)
+        border = qcolor(t.border_strong if self._elevated else t.border_subtle)
 
         p.fillPath(path, fill)
         p.setPen(QPen(border, 1.0))
         p.drawPath(path)
-        if self.hasFocus():
-            p.setPen(QPen(QColor("#0A84FF"), 2.0))
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 4, 4)
+        _draw_focus_ring(p, self, t, radius=min(self._radius, RADIUS_CONTROL))
         p.end()
 
 
@@ -145,10 +147,7 @@ class IconBadge(QWidget):
         isz = int(round(self._size * 0.52))
         pm = render_svg_pixmap(self._icon, icon_col, isz, 2.0)
         p.drawPixmap(int((self.width() - isz) / 2), int((self.height() - isz) / 2), isz, isz, pm)
-        if self.hasFocus():
-            p.setPen(QPen(QColor("#0A84FF"), 2.0))
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 4, 4)
+        _draw_focus_ring(p, self, t)
         p.end()
 
 
@@ -254,16 +253,14 @@ class ToggleSwitch(QCheckBox):
 
         p.setBrush(QColor("#FFFFFF"))
         p.drawRoundedRect(QRectF(kx, ky, knob_w, base_d), base_d / 2.0, base_d / 2.0)
-        if self.hasFocus():
-            p.setPen(QPen(QColor("#0A84FF"), 2.0))
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 4, 4)
+        _draw_focus_ring(p, self, self._tokens, radius=6.0)
         p.end()
 
 
 class CapsuleSlider(QSlider):
     """Authentic macOS Control Center pill slider with embedded icon & zero CSS clipping."""
 
+    icon_clicked = pyqtSignal()
 
     def __init__(
         self,
@@ -273,6 +270,8 @@ class CapsuleSlider(QSlider):
         tokens: MacThemeTokens,
         icon_name: str | None = None,
         height: int = 28,
+        flat_pill: bool = False,
+        clickable_icon: bool = False,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(Qt.Orientation.Horizontal, parent)
@@ -284,6 +283,8 @@ class CapsuleSlider(QSlider):
         self.setAccessibleName("Brightness" if icon_name == "brightness" else "Volume")
         self._tokens = tokens
         self._icon = icon_name
+        self._flat_pill = flat_pill
+        self._clickable_icon = clickable_icon
         self._dragging = False
         self._hovered = False
         self.setFixedHeight(height)
@@ -333,6 +334,10 @@ class CapsuleSlider(QSlider):
 
     def mousePressEvent(self, event) -> None:  # type: ignore[override]
         if event.button() == Qt.MouseButton.LeftButton:
+            if self._clickable_icon and self._icon and event.position().x() <= self.height() + 4:
+                self.icon_clicked.emit()
+                event.accept()
+                return
             self.setFocus(Qt.FocusReason.MouseFocusReason)
             self._dragging = True
             nv = self._val_from_x(event.position().x())
@@ -363,8 +368,8 @@ class CapsuleSlider(QSlider):
         clip = QPainterPath()
         clip.addRoundedRect(rect, rad, rad)
 
-        # Exact macOS Control Center slider: dark grey track + solid WHITE pill fill + white circular thumb
-        track_bg = QColor("#4A4A4D") if t.is_dark else QColor(0, 0, 0, 30)
+        # Flat pill track matching Control Center reference or classic macOS slider
+        track_bg = QColor(255, 255, 255, 22) if (t.is_dark and self._flat_pill) else (QColor("#4A4A4D") if t.is_dark else QColor(0, 0, 0, 30))
         p.fillPath(clip, track_bg)
 
         ratio = (self._val - self._min) / float(self._max - self._min)
@@ -373,38 +378,43 @@ class CapsuleSlider(QSlider):
 
         p.save()
         p.setClipPath(clip)
-        if ratio > 0.0:
+        if ratio > 0.0 or (self._flat_pill and self._icon):
             fw = min(rect.width(), (tip_cx - rect.left()) + rad)
+            if self._flat_pill and self._icon:
+                fw = max(fw, rect.height())
             fill_rect = QRectF(rect.left(), rect.top(), fw, rect.height())
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor("#E5E5EA") if t.is_dark else QColor("#FFFFFF"))
+            p.setBrush(QColor("#F2F3F7") if (t.is_dark and self._flat_pill) else (QColor("#E5E5EA") if t.is_dark else QColor("#FFFFFF")))
             p.drawRoundedRect(fill_rect, rad, rad)
         p.restore()
 
-        p.setPen(QPen(QColor(255, 255, 255, 20) if t.is_dark else QColor(0, 0, 0, 22), 1.0))
+        p.setPen(QPen(QColor(255, 255, 255, 18) if t.is_dark else QColor(0, 0, 0, 22), 1.0))
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawPath(clip)
 
-        # Always-visible crisp white circular thumb (exact macOS Control Center look)
-        d = rect.height() - 1.0
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(0, 0, 0, 56))
-        p.drawEllipse(QRectF(tip_cx - d / 2.0 - 0.5, (self.height() - d) / 2.0 + 0.5, d, d))
-        p.setPen(QPen(QColor(0, 0, 0, 28), 0.7))
-        p.setBrush(QColor("#FFFFFF"))
-        p.drawEllipse(QRectF(tip_cx - d / 2.0, (self.height() - d) / 2.0, d, d))
+        # Classic thumb only when not flat_pill (reference Control Center uses clean pure pill bars)
+        if not self._flat_pill:
+            d = rect.height() - 1.0
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(0, 0, 0, 56))
+            p.drawEllipse(QRectF(tip_cx - d / 2.0 - 0.5, (self.height() - d) / 2.0 + 0.5, d, d))
+            p.setPen(QPen(QColor(0, 0, 0, 28), 0.7))
+            p.setBrush(QColor("#FFFFFF"))
+            p.drawEllipse(QRectF(tip_cx - d / 2.0, (self.height() - d) / 2.0, d, d))
 
-        # Embedded dark-grey icon inside the left end of the white pill
+        # Embedded icon inside the left end of the pill
         if self._icon:
-            isz = max(12, int(rect.height() * 0.52))
-            ic_color = "#6E6E73" if ratio > 0.08 else ("#FFFFFF" if t.is_dark else "#6E6E73")
+            isz = max(13, int(rect.height() * 0.50))
+            if self._flat_pill:
+                ic_color = "#1C1C22"
+                ix = int(rect.left() + (rect.height() - isz) / 2.0)
+            else:
+                ic_color = "#6E6E73" if ratio > 0.08 else ("#FFFFFF" if t.is_dark else "#6E6E73")
+                ix = int(rect.left() + 7)
             pm = render_svg_pixmap(self._icon, ic_color, isz, 2.0)
-            p.drawPixmap(int(rect.left() + 7), int((self.height() - isz) / 2), isz, isz, pm)
+            p.drawPixmap(ix, int((self.height() - isz) / 2), isz, isz, pm)
 
-        if self.hasFocus():
-            p.setPen(QPen(QColor("#0A84FF"), 2.0))
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 4, 4)
+        _draw_focus_ring(p, self, t, radius=6.0)
         p.end()
 
 
@@ -471,6 +481,10 @@ class PrecisionSlider(QSlider):
 
     def mousePressEvent(self, event) -> None:  # type: ignore[override]
         if event.button() == Qt.MouseButton.LeftButton:
+            if self._clickable_icon and self._icon and event.position().x() <= self.height() + 4:
+                self.icon_clicked.emit()
+                event.accept()
+                return
             self.setFocus(Qt.FocusReason.MouseFocusReason)
             self._dragging = True
             nv = self._val_from_x(event.position().x())
@@ -517,10 +531,7 @@ class PrecisionSlider(QSlider):
         p.drawEllipse(QPointF(kx, cy + 0.8), kr, kr)
         p.setBrush(QColor(t.accent_blue))
         p.drawEllipse(QPointF(kx, cy), kr, kr)
-        if self.hasFocus():
-            p.setPen(QPen(QColor("#0A84FF"), 2.0))
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 4, 4)
+        _draw_focus_ring(p, self, t, radius=5.0)
         p.end()
 
 
@@ -558,12 +569,14 @@ class SegmentedControl(QTabBar):
 
     def set_tokens(self, tokens: MacThemeTokens) -> None:
         self._tokens = tokens
-        selected = "#525255" if tokens.is_dark else "#FFFFFF"
+        selected = "rgba(255, 255, 255, 0.22)" if tokens.is_dark else "#FFFFFF"
         self.setStyleSheet(
-            f"QTabBar {{ background: {tokens.tile_bg}; border-radius: 7px; }}"
-            f"QTabBar::tab {{ color: {tokens.fg_muted}; background: transparent; padding: 4px 10px; border-radius: 6px; }}"
+            f"QTabBar {{ background: {tokens.tile_bg}; border-radius: {RADIUS_CONTROL}px; padding: 2px; }}"
+            f"QTabBar::tab {{ color: {tokens.fg_muted}; background: transparent; padding: 4px 10px; border-radius: {RADIUS_PILL}px; }}"
+            f"QTabBar::tab:hover:!selected {{ background: {tokens.pill_hover}; color: {tokens.fg}; }}"
             f"QTabBar::tab:selected {{ background: {selected}; color: {tokens.fg}; }}"
-            f"QTabBar::tab:focus {{ border: 2px solid {tokens.accent_blue}; }}"
+            f"QTabBar::tab:focus {{ border: 2px solid {tokens.focus_ring}; }}"
+            f"QTabBar::tab:disabled {{ color: {tokens.text_disabled}; }}"
         )
 
 
@@ -637,10 +650,7 @@ class EqualizerBars(QWidget):
             x = i * (bw + gap)
             y = (self.height() - bh) / 2.0 if not self._playing else (self.height() - 1.0 - bh)
             p.drawRoundedRect(QRectF(x, y, bw, bh), bw / 2.0, bw / 2.0)
-        if self.hasFocus():
-            p.setPen(QPen(QColor("#0A84FF"), 2.0))
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 4, 4)
+        _draw_focus_ring(p, self, self._tokens)
         p.end()
 
 
@@ -710,20 +720,19 @@ class RingGauge(QWidget):
         f = QFont()
         f.setPixelSize(13)
         f.setWeight(QFont.Weight.DemiBold)
+        f.setHintingPreference(QFont.HintingPreference.PreferDefaultHinting)
         p.setFont(f)
         p.setPen(QColor(t.fg))
         p.drawText(ring_rect, Qt.AlignmentFlag.AlignCenter, f"{int(round(self._shown))}%")
 
         f2 = QFont()
-        f2.setPixelSize(10)
+        f2.setPixelSize(11)
         f2.setWeight(QFont.Weight.Medium)
+        f2.setHintingPreference(QFont.HintingPreference.PreferDefaultHinting)
         p.setFont(f2)
         p.setPen(qcolor(t.fg_muted))
         p.drawText(QRectF(0, self.height() - 18, self.width(), 16), Qt.AlignmentFlag.AlignCenter, self._label)
-        if self.hasFocus():
-            p.setPen(QPen(QColor("#0A84FF"), 2.0))
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 4, 4)
+        _draw_focus_ring(p, self, t)
         p.end()
 
 
@@ -781,10 +790,7 @@ class SparklineChart(QWidget):
         p.setPen(QPen(self._color, 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawPath(line_path)
-        if self.hasFocus():
-            p.setPen(QPen(QColor("#0A84FF"), 2.0))
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 4, 4)
+        _draw_focus_ring(p, self, self._tokens)
         p.end()
 
 
@@ -838,8 +844,5 @@ class ShimmerBar(QWidget):
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(g)
         p.drawRoundedRect(rect, r, r)
-        if self.hasFocus():
-            p.setPen(QPen(QColor("#0A84FF"), 2.0))
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 4, 4)
+        _draw_focus_ring(p, self, self._tokens)
         p.end()

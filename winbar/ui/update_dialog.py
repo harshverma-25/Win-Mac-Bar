@@ -26,7 +26,7 @@ from winbar.services.update_service import (
     has_matching_asset,
     set_skipped_version,
 )
-from winbar.theme import MacThemeTokens
+from winbar.theme import MacThemeTokens, RADIUS_CONTROL
 
 
 class UpdateDialog(QWidget):
@@ -63,23 +63,23 @@ class UpdateDialog(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
 
         bg = tokens.window_bg
-        card = tokens.card_bg_hex
-        border = tokens.divider
         fg = tokens.fg
         muted = tokens.fg_muted
         accent = tokens.accent_blue
 
         self.setStyleSheet(
             f"QWidget#updRoot {{ background: {bg}; color: {fg}; }}"
-            f"QPushButton#secondary {{ background: {card}; color: {fg}; border: 1px solid {border};"
-            f" border-radius: 7px; padding: 6px 14px; font-size: 12px; }}"
-            f"QPushButton#secondary:hover {{ border-color: {accent}; }}"
-            f"QPushButton#primary {{ background: {accent}; color: #FFFFFF; border: none;"
-            f" border-radius: 7px; padding: 6px 16px; font-size: 12px; font-weight: 600; }}"
-            f"QPushButton#primary:disabled {{ opacity: 0.6; }}"
+            f"QPushButton#secondary {{ background: {tokens.surface_card}; color: {fg}; border: 1px solid {tokens.border_subtle};"
+            f" border-radius: {RADIUS_CONTROL}px; padding: 6px 14px; font-size: 12px; }}"
+            f"QPushButton#secondary:hover {{ background: {tokens.pill_hover}; border-color: {tokens.border_strong}; }}"
+            f"QPushButton#secondary:focus {{ border: 2px solid {tokens.focus_ring}; }}"
+            f"QPushButton#primary {{ background: {accent}; color: {tokens.tile_active_fg}; border: none;"
+            f" border-radius: {RADIUS_CONTROL}px; padding: 6px 16px; font-size: 12px; font-weight: 600; }}"
+            f"QPushButton#primary:focus {{ border: 2px solid {tokens.focus_ring}; }}"
+            f"QPushButton#primary:disabled {{ color: {tokens.text_disabled}; }}"
             f"QPushButton#link {{ background: transparent; color: {muted}; border: none; font-size: 11px; padding: 4px 2px; }}"
             f"QPushButton#link:hover {{ color: {fg}; }}"
-            f"QProgressBar {{ background: {card}; border: none; border-radius: 3px; height: 6px; }}"
+            f"QProgressBar {{ background: {tokens.surface_card}; border: none; border-radius: 3px; height: 6px; }}"
             f"QProgressBar::chunk {{ background: {accent}; border-radius: 3px; }}"
         )
         self.setObjectName("updRoot")
@@ -118,7 +118,7 @@ class UpdateDialog(QWidget):
         scroll.setWidgetResizable(True)
         scroll.setFixedHeight(110)
         scroll.setStyleSheet(
-            f"QScrollArea {{ background: {card}; border: 1px solid {border}; border-radius: 9px; }}"
+            f"QScrollArea {{ background: {tokens.surface_card}; border: 1px solid {tokens.border_subtle}; border-radius: {RADIUS_CONTROL}px; }}"
         )
         notes_lbl = QLabel(notes_text)
         notes_lbl.setWordWrap(True)

@@ -1,8 +1,10 @@
 # -*- mode: python ; coding: utf-8 -*-
 
+import os
 from pathlib import Path
 
 ROOT = Path(SPECPATH)
+PORTABLE = os.environ.get("WINBAR_PORTABLE", "").strip().lower() in ("1", "true", "yes")
 
 HIDDEN_IMPORTS = [
     "winbar.settings_window",
@@ -11,6 +13,7 @@ HIDDEN_IMPORTS = [
     "winbar.services.clip_gate",
     "winbar.services.clipboard_history",
     "winbar.services.countdown",
+    "winbar.services.diagnostics",
     "winbar.services.known_folders",
     "winbar.services.media_service",
     "winbar.services.local_player",
@@ -27,6 +30,7 @@ HIDDEN_IMPORTS = [
     "winbar.ui.media_bar",
     "winbar.ui.controls",
     "winbar.ui.motion",
+    "winbar.ui.styles",
 ]
 
 a = Analysis(
@@ -44,30 +48,53 @@ a = Analysis(
 )
 pyz = PYZ(a.pure)
 
-exe = EXE(
-    pyz,
-    a.scripts,
-    [],
-    exclude_binaries=True,
-    name="WinBar",
-    debug=False,
-    bootloader_ignore_signals=False,
-    strip=False,
-    upx=True,
-    console=False,
-    disable_windowed_traceback=False,
-    argv_emulation=False,
-    target_arch=None,
-    codesign_identity=None,
-    entitlements_file=None,
-    icon=[str(ROOT / "assets" / "winbar.ico")],
-)
-coll = COLLECT(
-    exe,
-    a.binaries,
-    a.datas,
-    strip=False,
-    upx=True,
-    upx_exclude=[],
-    name="WinBar",
-)
+if PORTABLE:
+    exe = EXE(
+        pyz,
+        a.scripts,
+        a.binaries,
+        a.datas,
+        [],
+        name="WinBar-Portable",
+        debug=False,
+        bootloader_ignore_signals=False,
+        strip=False,
+        upx=True,
+        upx_exclude=[],
+        runtime_tmpdir=None,
+        console=False,
+        disable_windowed_traceback=False,
+        argv_emulation=False,
+        target_arch=None,
+        codesign_identity=None,
+        entitlements_file=None,
+        icon=[str(ROOT / "assets" / "winbar.ico")],
+    )
+else:
+    exe = EXE(
+        pyz,
+        a.scripts,
+        [],
+        exclude_binaries=True,
+        name="WinBar",
+        debug=False,
+        bootloader_ignore_signals=False,
+        strip=False,
+        upx=True,
+        console=False,
+        disable_windowed_traceback=False,
+        argv_emulation=False,
+        target_arch=None,
+        codesign_identity=None,
+        entitlements_file=None,
+        icon=[str(ROOT / "assets" / "winbar.ico")],
+    )
+    coll = COLLECT(
+        exe,
+        a.binaries,
+        a.datas,
+        strip=False,
+        upx=True,
+        upx_exclude=[],
+        name="WinBar",
+    )

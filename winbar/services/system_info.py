@@ -9,6 +9,7 @@ import os
 import re
 import socket
 import subprocess
+import threading
 import time
 import winreg
 from ctypes import wintypes
@@ -16,8 +17,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 CREATE_NO_WINDOW = 0x08000000
-user32 = ctypes.windll.user32
-kernel32 = ctypes.windll.kernel32
+# Dedicated WinDLL handles prevent clobbering global ctypes.windll argtypes across modules.
+user32 = ctypes.WinDLL("user32")
+kernel32 = ctypes.WinDLL("kernel32")
 CACHE_DIR = Path.home() / ".winbar"
 WEATHER_CACHE_FILE = CACHE_DIR / "weather_cache.json"
 
@@ -91,7 +93,10 @@ def get_battery_status() -> BatteryStatus:
             plugged_in=(sps.ACLineStatus == 1),
             seconds_left=secs,
         )
-    except Exception:
+    except Exception as exc:
+        from winbar.services.diagnostics import log_warning_ratelimited
+
+        log_warning_ratelimited("battery_query", "Battery query failed: %s", exc, interval_s=120.0)
         return BatteryStatus(has_battery=False)
 
 
@@ -124,11 +129,31 @@ class VolumeController:
             from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume
 
             if not self._com_initialized:
+                from winbar.services.diagnostics import RPC_E_CHANGED_MODE, hresult_name, log_warning_ratelimited
+
                 try:
                     comtypes.CoInitialize()
-                except Exception:
-                    pass
-                self._com_initialized = True
+                    self._com_initialized = True
+                except OSError as exc:
+                    hr = getattr(exc, "winerror", None)
+                    if hr is None and exc.args and isinstance(exc.args[0], int):
+                        hr = exc.args[0]
+                    if isinstance(hr, int) and (hr & 0xFFFFFFFF) == RPC_E_CHANGED_MODE:
+                        # Already initialized in MTA on this thread; proceed using existing apartment.
+                        log_warning_ratelimited(
+                            "volume_com_mode",
+                            "VolumeController COM apartment already initialized in different mode: %s",
+                            hresult_name(hr),
+                            interval_s=300.0,
+                        )
+                        self._com_initialized = True
+                    else:
+                        log_warning_ratelimited(
+                            "volume_com_init",
+                            "VolumeController COM init failed: %s",
+                            hresult_name(exc) or exc,
+                            interval_s=120.0,
+                        )
 
             devices = AudioUtilities.GetSpeakers()
             if devices is None:
@@ -183,56 +208,137 @@ class VolumeController:
 
 
 # ---------------------------------------------------------------------------
-# Brightness (In-process WMI COM — ~8ms, zero PowerShell spawn!)
+# Brightness (Dedicated STA COM worker thread — eliminates RPC_E_WRONG_THREAD)
 # ---------------------------------------------------------------------------
 class _WmiBrightness:
-    """Persistent in-process WMI COM brightness controller with auto-recovery."""
+    """In-process WMI COM brightness controller pinned to a single dedicated thread.
 
-    def __init__(self) -> None:
+    Calling a cached STA WMI COM proxy across QThreadPool workers and the Qt main
+    thread triggers ``0x8001010E`` (RPC_E_WRONG_THREAD). Owning the COM apartment
+    and WMI proxies exclusively on one lazy daemon worker eliminates that fault.
+    """
+
+    def __init__(self, timeout_s: float = 2.5) -> None:
+        self._timeout_s = timeout_s
         self._svc = None
         self._method_obj = None
         self._in_params_proto = None
         self._com_init = False
+        self._lock = threading.Lock()
+        self._cv = threading.Condition(self._lock)
+        self._thread: threading.Thread | None = None
+        self._stopped = False
+        self._pending_set: int | None = None
+        self._get_waiters: list[tuple[threading.Event, list[int | None]]] = []
+        self._set_waiters: list[tuple[threading.Event, list[bool]]] = []
+        self._last_good: int | None = None
 
-    def _connect(self) -> bool:
-        if self._svc is not None:
-            return True
+    def _ensure_thread(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stopped = False
+        self._thread = threading.Thread(
+            target=self._run_loop,
+            name="WinBar-WmiBrightness",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def _init_com_on_worker(self) -> None:
+        if self._com_init:
+            return
+        from winbar.services.diagnostics import RPC_E_CHANGED_MODE, hresult_name, log_warning_ratelimited
+
         try:
             import comtypes
+
+            comtypes.CoInitialize()
+            self._com_init = True
+        except OSError as exc:
+            hr = getattr(exc, "winerror", None)
+            if hr is None and exc.args and isinstance(exc.args[0], int):
+                hr = exc.args[0]
+            if isinstance(hr, int) and (hr & 0xFFFFFFFF) == RPC_E_CHANGED_MODE:
+                # Thread apartment already initialized in a different mode (rare on fresh thread).
+                log_warning_ratelimited(
+                    "wmi_com_mode",
+                    "WMI brightness worker COM apartment mismatch: %s",
+                    hresult_name(hr),
+                )
+            else:
+                log_warning_ratelimited(
+                    "wmi_com_init",
+                    "WMI brightness COM init failed: %s",
+                    hresult_name(exc) or exc,
+                )
+
+    def _uninit_com_on_worker(self) -> None:
+        self._svc = None
+        self._method_obj = None
+        self._in_params_proto = None
+        if not self._com_init:
+            return
+        try:
+            import comtypes
+
+            comtypes.CoUninitialize()
+        except Exception:
+            pass
+        finally:
+            self._com_init = False
+
+    def _connect_on_worker(self) -> bool:
+        if self._svc is not None:
+            return True
+        from winbar.services.diagnostics import hresult_name, log_warning_ratelimited
+
+        try:
             import comtypes.client
 
-            if not self._com_init:
-                try:
-                    comtypes.CoInitialize()
-                except Exception:
-                    pass
-                self._com_init = True
-
+            self._init_com_on_worker()
             locator = comtypes.client.CreateObject("WbemScripting.SWbemLocator")
             self._svc = locator.ConnectServer(".", "root\\WMI")
             return True
         except Exception as exc:
-            logging.debug("WMI brightness connect failed: %s", exc)
+            log_warning_ratelimited(
+                "wmi_connect",
+                "WMI brightness connect failed: %s (%s)",
+                hresult_name(exc) or type(exc).__name__,
+                exc,
+                interval_s=120.0,
+            )
             self._svc = None
             return False
 
-    def get(self) -> int | None:
-        if not self._connect() or self._svc is None:
+    def _get_on_worker(self) -> int | None:
+        from winbar.services.diagnostics import hresult_name, log_warning_ratelimited
+
+        if not self._connect_on_worker() or self._svc is None:
             return None
         try:
             items = list(self._svc.ExecQuery("SELECT CurrentBrightness FROM WmiMonitorBrightness"))
             if not items:
                 return None
-            val = int(items[0].Properties_.Item("CurrentBrightness").Value)
-            return max(0, min(100, val))
-        except Exception:
+            val = max(0, min(100, int(items[0].Properties_.Item("CurrentBrightness").Value)))
+            self._last_good = val
+            return val
+        except Exception as exc:
+            log_warning_ratelimited(
+                "wmi_get",
+                "WMI brightness query failed: %s (%s)",
+                hresult_name(exc) or type(exc).__name__,
+                exc,
+                interval_s=120.0,
+            )
             self._svc = None
             self._method_obj = None
+            self._in_params_proto = None
             return None
 
-    def set(self, percent: int) -> bool:
-        val = max(0, min(100, int(percent)))
-        if not self._connect() or self._svc is None:
+    def _set_on_worker(self, val: int) -> bool:
+        from winbar.services.diagnostics import hresult_name, log_warning_ratelimited
+
+        if not self._connect_on_worker() or self._svc is None:
             return False
         try:
             if self._method_obj is None or self._in_params_proto is None:
@@ -246,13 +352,86 @@ class _WmiBrightness:
             params.Properties_.Item("Timeout").Value = 0
             params.Properties_.Item("Brightness").Value = val
             self._method_obj.ExecMethod_("WmiSetBrightness", params)
+            self._last_good = val
             return True
         except Exception as exc:
-            logging.debug("WMI set brightness failed: %s", exc)
+            log_warning_ratelimited(
+                "wmi_set",
+                "WMI set brightness failed: %s (%s)",
+                hresult_name(exc) or type(exc).__name__,
+                exc,
+                interval_s=60.0,
+            )
             self._svc = None
             self._method_obj = None
             self._in_params_proto = None
             return False
+
+    def _run_loop(self) -> None:
+        try:
+            while True:
+                with self._cv:
+                    while not self._stopped and self._pending_set is None and not self._get_waiters:
+                        self._cv.wait()
+                    if self._stopped and self._pending_set is None and not self._get_waiters:
+                        return
+                    target_set = self._pending_set
+                    self._pending_set = None
+                    set_waiters = self._set_waiters
+                    self._set_waiters = []
+                    get_waiters = self._get_waiters
+                    self._get_waiters = []
+
+                if target_set is not None:
+                    ok = self._set_on_worker(target_set)
+                    for ev, box in set_waiters:
+                        box.append(ok)
+                        ev.set()
+
+                if get_waiters:
+                    val = self._get_on_worker()
+                    for ev, box in get_waiters:
+                        box.append(val)
+                        ev.set()
+        finally:
+            self._uninit_com_on_worker()
+
+    def get(self) -> int | None:
+        ev = threading.Event()
+        box: list[int | None] = []
+        with self._cv:
+            if self._stopped:
+                return self._last_good
+            self._ensure_thread()
+            self._get_waiters.append((ev, box))
+            self._cv.notify()
+        if ev.wait(self._timeout_s) and box:
+            return box[0]
+        return self._last_good
+
+    def set(self, percent: int, wait: bool = False) -> bool:
+        val = max(0, min(100, int(percent)))
+        ev = threading.Event() if wait else None
+        box: list[bool] = []
+        with self._cv:
+            if self._stopped:
+                return False
+            self._ensure_thread()
+            self._pending_set = val
+            if ev is not None:
+                self._set_waiters.append((ev, box))
+            self._cv.notify()
+        if ev is not None:
+            return bool(ev.wait(self._timeout_s) and box and box[0])
+        return True
+
+    def shutdown(self, timeout_s: float = 1.0) -> None:
+        with self._cv:
+            self._stopped = True
+            t = self._thread
+            self._cv.notify_all()
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=timeout_s)
 
 
 _WMI_BRIGHTNESS = _WmiBrightness()
@@ -264,6 +443,10 @@ def get_brightness() -> int | None:
 
 def set_brightness(percent: int) -> None:
     _WMI_BRIGHTNESS.set(percent)
+
+
+def shutdown_brightness_worker() -> None:
+    _WMI_BRIGHTNESS.shutdown()
 
 
 # ---------------------------------------------------------------------------
@@ -334,35 +517,12 @@ def list_wifi_networks() -> list[tuple[str, int]]:
     return WifiNetworks(result.networks, result.message if result.status in ("permission", "unavailable") else "")
 
 
-def connect_wifi(ssid: str) -> tuple[bool, str]:
-    """Connect to a saved Wi-Fi network via netsh and return (ok, message)."""
-    clean = (ssid or "").strip()
-    if not clean:
-        return False, "No network selected."
-    try:
-        res = subprocess.run(
-            ["netsh", "wlan", "connect", f"name={clean}"],
-            creationflags=CREATE_NO_WINDOW,
-            capture_output=True,
-            text=True,
-            timeout=6.0,
-        )
-        output = " ".join(part.strip() for part in (res.stdout or "", res.stderr or "") if part and part.strip())
-        if res.returncode == 0:
-            return True, f"Connecting to {clean}…"
-        low = output.lower()
-        if "no profile" in low or ("profile" in low and ("not found" in low or "missing" in low or "cannot" in low)):
-            return False, f"No saved profile for '{clean}'. Connect once in Windows Network Settings."
-        if "access is denied" in low or "permission" in low or "elevation" in low:
-            return False, "Windows denied Wi-Fi connection access."
-        logging.warning("connect_wifi(%r) failed rc=%s output=%s", clean, res.returncode, output[:240])
-        return False, output[:140] or f"Could not connect to '{clean}'."
-    except subprocess.TimeoutExpired:
-        logging.warning("connect_wifi(%r) timed out", clean)
-        return False, f"Connection request to '{clean}' timed out."
-    except OSError as exc:
-        logging.warning("connect_wifi(%r) OS error: %s", clean, exc)
-        return False, str(exc)
+def connect_wifi(ssid: str, password: str | None = None) -> tuple[bool, str]:
+    """Connect to a Wi-Fi network via Win32 Native Wi-Fi (WlanConnect) and verify association."""
+    from winbar.services.native_wifi import connect_wifi_native
+
+    res = connect_wifi_native(ssid, password=password)
+    return res.ok, res.message
 
 
 # ---------------------------------------------------------------------------
@@ -1048,7 +1208,7 @@ class SHQUERYRBINFO(ctypes.Structure):
     ]
 
 
-_shell32 = ctypes.windll.shell32
+_shell32 = ctypes.WinDLL("shell32")
 _shell32.SHQueryRecycleBinW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(SHQUERYRBINFO)]
 _shell32.SHQueryRecycleBinW.restype = ctypes.c_long
 _shell32.SHEmptyRecycleBinW.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.DWORD]
@@ -1258,6 +1418,46 @@ def get_night_light_state() -> bool | None:
     except (OSError, ValueError, TypeError) as exc:
         logging.debug("get_night_light_state failed: %s", exc)
     return None
+
+
+def set_night_light_state(enable: bool) -> bool | None:
+    """Toggle Windows 10/11 Night Light directly via CloudStore registry bytes; returns verified state or None."""
+    key_path = (
+        r"Software\Microsoft\Windows\CurrentVersion\CloudStore\Store\DefaultAccount\Current"
+        r"\default$windows.data.bluelightreduction.bluelightreductionstate"
+        r"\windows.data.bluelightreduction.bluelightreductionstate"
+    )
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_READ | winreg.KEY_SET_VALUE) as k:
+            raw, reg_type = winreg.QueryValueEx(k, "Data")
+            if not isinstance(raw, (bytes, bytearray)) or len(raw) < 25:
+                return None
+            buf = bytearray(raw)
+            currently_on = buf[18] == 0x15
+            if currently_on == enable:
+                return enable
+            if enable:
+                buf[18] = 0x15
+                if buf[23:25] != b"\x10\x00":
+                    buf[23:23] = b"\x10\x00"
+            else:
+                buf[18] = 0x13
+                if buf[23:25] == b"\x10\x00":
+                    del buf[23:25]
+            # Increment timestamp nibble so Windows Shell picks up the change immediately.
+            buf[10] = (buf[10] + 1) & 0xFF
+            winreg.SetValueEx(k, "Data", 0, reg_type, bytes(buf))
+        return get_night_light_state()
+    except (OSError, ValueError, TypeError) as exc:
+        logging.warning("set_night_light_state(%s) failed: %s", enable, exc)
+        return None
+
+
+def toggle_night_light() -> bool | None:
+    cur = get_night_light_state()
+    if cur is None:
+        return None
+    return set_night_light_state(not cur)
 
 
 def list_audio_output_devices() -> list[tuple[str, bool]]:

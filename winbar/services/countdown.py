@@ -6,7 +6,8 @@ import sys
 import time
 
 if sys.platform == "win32":
-    _ticks = ctypes.windll.kernel32.GetTickCount64
+    _kernel32 = ctypes.WinDLL("kernel32")
+    _ticks = _kernel32.GetTickCount64
     _ticks.argtypes = []
     _ticks.restype = ctypes.c_ulonglong
 

@@ -12,25 +12,33 @@ from PyQt6.QtGui import QColor, QFont, QFontDatabase, QImage, QPixmap
 PERSONALIZE_KEY = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
 DWM_KEY = r"Software\Microsoft\Windows\DWM"
 
-# Unified corner-radius scale used across the whole app
-RADIUS_BAR = 10
-RADIUS_POPUP = 16
-RADIUS_CARD = 12
-RADIUS_TILE = 11
-RADIUS_BUTTON = 9
-RADIUS_PILL = 7
+# Unified Windows 11 Fluent 2 corner-radius & spacing scale used across the whole app
+RADIUS_SHELL = 16
+RADIUS_BAR = 8
+RADIUS_POPUP = RADIUS_SHELL
+RADIUS_CARD = 8
+RADIUS_TILE = 8
+RADIUS_CONTROL = 6
+RADIUS_BUTTON = RADIUS_CONTROL
+RADIUS_PILL = 6
 
-# Unified spacing & typography pixel scales
+POPUP_PADDING = 12
+POPUP_GAP = 8
+ROW_HEIGHT = 36
+ICON_SIZE_LIST = 16
+ICON_SIZE_BAR = 14
+
 SPACE_XS = 4
 SPACE_SM = 8
 SPACE_MD = 12
 SPACE_LG = 16
 
-FONT_CAPTION = 10
+FONT_CAPTION = 11
 FONT_SMALL = 11
 FONT_BODY = 12
-FONT_TITLE = 13
-FONT_HEADING = 16
+FONT_SUBHEAD = 13
+FONT_TITLE = 14
+FONT_HEADING = 18
 
 
 @dataclass(frozen=True)
@@ -69,78 +77,103 @@ class MacThemeTokens:
     sidebar_bg: str = "#191920"
     card_bg_hex: str = "#22222B"
     shadow_alpha: int = 24
+    # Phase 1 & 2 shared glass material, border, focus & disabled tokens
+    popup_blur_alpha: float = 0.54
+    popup_surface_alpha_blur: float = 0.72
+    surface_card: str = "rgba(255, 255, 255, 0.065)"
+    surface_card_elevated: str = "rgba(255, 255, 255, 0.095)"
+    border_subtle: str = "rgba(255, 255, 255, 0.08)"
+    border_strong: str = "rgba(255, 255, 255, 0.16)"
+    focus_ring: str = "#0A84FF"
+    text_disabled: str = "rgba(235, 235, 245, 0.34)"
 
 
 DARK_TOKENS = MacThemeTokens(
     is_dark=True,
-    bar_bg_rgb=(28, 28, 30),
-    bar_border="rgba(255, 255, 255, 0.10)",
+    bar_bg_rgb=(10, 12, 20),
+    bar_border="rgba(255, 255, 255, 0.06)",
     fg="#FFFFFF",
-    fg_muted="rgba(235, 235, 245, 0.56)",
-    pill_hover="rgba(255, 255, 255, 0.12)",
-    pill_active="rgba(255, 255, 255, 0.20)",
-    popup_bg="rgba(40, 40, 42, 0.94)",
-    popup_border="rgba(255, 255, 255, 0.12)",
-    tile_bg="rgba(255, 255, 255, 0.08)",
-    tile_bg_hover="rgba(255, 255, 255, 0.13)",
+    fg_muted="rgba(255, 255, 255, 0.62)",
+    pill_hover="rgba(255, 255, 255, 0.09)",
+    pill_active="rgba(255, 255, 255, 0.15)",
+    popup_bg="rgba(10, 12, 20, 0.92)",
+    popup_border="rgba(255, 255, 255, 0.06)",
+    tile_bg="rgba(255, 255, 255, 0.065)",
+    tile_bg_hover="rgba(255, 255, 255, 0.115)",
     tile_active_bg="#0A84FF",
     tile_active_fg="#FFFFFF",
     accent_blue="#0A84FF",
     accent_green="#30D158",
     accent_purple="#5E5CE6",
     accent_red="#FF453A",
-    divider="rgba(255, 255, 255, 0.09)",
+    divider="rgba(255, 255, 255, 0.07)",
     slider_track="rgba(255, 255, 255, 0.16)",
     slider_fill="#FFFFFF",
     preset_id="adaptive_glass",
-    preset_name="macOS Dark",
+    preset_name="Windows Glass",
     accent_secondary="#0A84FF",
-    popup_bg_rgb=(40, 40, 42),
-    popup_alpha=0.94,
+    popup_bg_rgb=(10, 12, 20),
+    popup_alpha=0.92,
     card_bg_rgb=(255, 255, 255),
-    card_alpha=0.06,
-    specular_top="rgba(255, 255, 255, 0.12)",
+    card_alpha=0.05,
+    specular_top="rgba(255, 255, 255, 0.07)",
     ambient_glow="",
-    window_bg="#1E1E1E",
-    sidebar_bg="#262626",
-    card_bg_hex="#262626",
+    window_bg="#0D0F17",
+    sidebar_bg="#11131D",
+    card_bg_hex="#181B26",
     shadow_alpha=24,
+    popup_blur_alpha=0.38,
+    popup_surface_alpha_blur=0.10,
+    surface_card="rgba(255, 255, 255, 0.055)",
+    surface_card_elevated="rgba(255, 255, 255, 0.085)",
+    border_subtle="rgba(255, 255, 255, 0.04)",
+    border_strong="rgba(255, 255, 255, 0.08)",
+    focus_ring="#0A84FF",
+    text_disabled="rgba(255, 255, 255, 0.36)",
 )
 
 LIGHT_TOKENS = MacThemeTokens(
     is_dark=False,
-    bar_bg_rgb=(245, 245, 247),
-    bar_border="rgba(0, 0, 0, 0.09)",
-    fg="#1D1D1F",
-    fg_muted="rgba(29, 29, 31, 0.56)",
-    pill_hover="rgba(0, 0, 0, 0.07)",
-    pill_active="rgba(0, 0, 0, 0.12)",
-    popup_bg="rgba(246, 246, 248, 0.94)",
-    popup_border="rgba(0, 0, 0, 0.11)",
-    tile_bg="rgba(0, 0, 0, 0.05)",
-    tile_bg_hover="rgba(0, 0, 0, 0.085)",
-    tile_active_bg="#007AFF",
+    bar_bg_rgb=(243, 243, 243),
+    bar_border="rgba(0, 0, 0, 0.08)",
+    fg="#1B1B1B",
+    fg_muted="rgba(27, 27, 27, 0.62)",
+    pill_hover="rgba(0, 0, 0, 0.05)",
+    pill_active="rgba(0, 0, 0, 0.09)",
+    popup_bg="rgba(243, 243, 243, 0.94)",
+    popup_border="rgba(0, 0, 0, 0.10)",
+    tile_bg="rgba(0, 0, 0, 0.04)",
+    tile_bg_hover="rgba(0, 0, 0, 0.075)",
+    tile_active_bg="#0067C0",
     tile_active_fg="#FFFFFF",
-    accent_blue="#007AFF",
-    accent_green="#34C759",
+    accent_blue="#0067C0",
+    accent_green="#107C10",
     accent_purple="#5856D6",
-    accent_red="#FF3B30",
-    divider="rgba(0, 0, 0, 0.09)",
-    slider_track="rgba(0, 0, 0, 0.12)",
+    accent_red="#C42B1C",
+    divider="rgba(0, 0, 0, 0.08)",
+    slider_track="rgba(0, 0, 0, 0.14)",
     slider_fill="#FFFFFF",
     preset_id="adaptive_glass",
-    preset_name="macOS Light",
-    accent_secondary="#007AFF",
-    popup_bg_rgb=(246, 246, 248),
+    preset_name="Windows Glass",
+    accent_secondary="#0067C0",
+    popup_bg_rgb=(243, 243, 243),
     popup_alpha=0.95,
     card_bg_rgb=(255, 255, 255),
-    card_alpha=0.80,
+    card_alpha=0.72,
     specular_top="rgba(255, 255, 255, 0.85)",
     ambient_glow="",
-    window_bg="#ECECEC",
-    sidebar_bg="#E5E5E7",
+    window_bg="#F3F3F3",
+    sidebar_bg="#EDEDED",
     card_bg_hex="#FFFFFF",
     shadow_alpha=14,
+    popup_blur_alpha=0.60,
+    popup_surface_alpha_blur=0.72,
+    surface_card="rgba(255, 255, 255, 0.70)",
+    surface_card_elevated="rgba(255, 255, 255, 0.86)",
+    border_subtle="rgba(0, 0, 0, 0.07)",
+    border_strong="rgba(0, 0, 0, 0.12)",
+    focus_ring="#0067C0",
+    text_disabled="rgba(27, 27, 27, 0.36)",
 )
 
 
@@ -359,6 +392,55 @@ def extract_dominant_color(raw_bytes: bytes | None) -> str | None:
         return None
 
 
+_WALLPAPER_CACHE: tuple[str, int, tuple[int, int, int] | None] = ("", 0, None)
+
+
+def read_windows_wallpaper_rgb() -> tuple[int, int, int] | None:
+    """Sample average RGB from the active Windows wallpaper (cached by path + mtime)."""
+    global _WALLPAPER_CACHE
+    try:
+        from pathlib import Path
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Control Panel\Desktop") as key:
+            wp_path, _ = winreg.QueryValueEx(key, "WallPaper")
+        wp_str = str(wp_path or "").strip()
+        if not wp_str:
+            return None
+        p = Path(wp_str)
+        if not p.exists():
+            return None
+        mtime = p.stat().st_mtime_ns
+        if _WALLPAPER_CACHE[0] == wp_str and _WALLPAPER_CACHE[1] == mtime:
+            return _WALLPAPER_CACHE[2]
+        img = QImage(wp_str)
+        if img.isNull():
+            _WALLPAPER_CACHE = (wp_str, mtime, None)
+            return None
+        small = img.scaled(24, 24, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.FastTransformation)
+        rs = gs = bs = n = 0
+        for y in range(small.height()):
+            for x in range(small.width()):
+                c = small.pixelColor(x, y)
+                rs += c.red()
+                gs += c.green()
+                bs += c.blue()
+                n += 1
+        rgb = (rs // n, gs // n, bs // n) if n > 0 else None
+        _WALLPAPER_CACHE = (wp_str, mtime, rgb)
+        return rgb
+    except Exception:
+        return None
+
+
+def _blend_rgb(base: tuple[int, int, int], tint: tuple[int, int, int], weight: float) -> tuple[int, int, int]:
+    w = max(0.0, min(1.0, weight))
+    return (
+        int(round(base[0] * (1.0 - w) + tint[0] * w)),
+        int(round(base[1] * (1.0 - w) + tint[1] * w)),
+        int(round(base[2] * (1.0 - w) + tint[2] * w)),
+    )
+
+
 def tokens_with_accent(tokens: MacThemeTokens, accent_pref: str = "system") -> MacThemeTokens:
     """Apply either the Windows DWM accent color or a manual hex override."""
     chosen: str | None = None
@@ -370,7 +452,14 @@ def tokens_with_accent(tokens: MacThemeTokens, accent_pref: str = "system") -> M
         return tokens
     sec = chosen if tokens.preset_id == "adaptive_glass" else derive_secondary_accent(chosen)
     glow = "" if tokens.preset_id == "adaptive_glass" else chosen
-    return replace(tokens, accent_blue=chosen, tile_active_bg=chosen, accent_secondary=sec, ambient_glow=glow)
+    return replace(
+        tokens,
+        accent_blue=chosen,
+        tile_active_bg=chosen,
+        accent_secondary=sec,
+        ambient_glow=glow,
+        focus_ring=chosen,
+    )
 
 
 def tokens_with_media_tint(tokens: MacThemeTokens, media_hex: str | None) -> MacThemeTokens:
@@ -405,7 +494,22 @@ def build_tokens(preset_id: str = "adaptive_glass", theme_mode: str = "auto", ac
     base = DARK_TOKENS if is_dark else LIGHT_TOKENS
     tokens = replace(base, preset_id=preset_id, preset_name=str(spec["name"]))
 
-    if preset_id != "adaptive_glass":
+    if preset_id == "adaptive_glass":
+        wp_rgb = read_windows_wallpaper_rgb()
+        if wp_rgb is not None:
+            # Subtle deep-obsidian wallpaper tint shared across Bar, Popups & Settings
+            w = 0.22 if is_dark else 0.10
+            tinted = _blend_rgb(tokens.bar_bg_rgb, wp_rgb, w)
+            r, g, b = tinted
+            tokens = replace(
+                tokens,
+                bar_bg_rgb=tinted,
+                popup_bg_rgb=tinted,
+                popup_bg=f"rgba({r}, {g}, {b}, {tokens.popup_alpha:.2f})",
+                window_bg=f"#{r:02X}{g:02X}{b:02X}",
+                sidebar_bg=f"#{max(0, r - 6):02X}{max(0, g - 6):02X}{max(0, b - 6):02X}",
+            )
+    else:
         if is_dark == bool(preset_is_dark):
             if spec.get("bar_bg_rgb"):
                 tokens = replace(tokens, bar_bg_rgb=spec["bar_bg_rgb"])  # type: ignore[arg-type]
@@ -449,18 +553,17 @@ def get_vibrancy_noise_tile() -> QPixmap:
     return tile
 
 
-def resolve_ui_font_family(preferred: str = "SF Pro Text") -> str:
-    """Prefer SF Pro Text/Display, then Inter, then Segoe UI Variable Text."""
+def resolve_ui_font_family(preferred: str = "Segoe UI Variable Text") -> str:
+    """Prefer native Windows 11 Segoe UI Variable, then Inter, then SF Pro Text."""
     families = set(QFontDatabase.families())
     candidates = [
         preferred,
-        "SF Pro Text",
-        "SF Pro Display",
-        "SF Pro",
-        "Inter",
         "Segoe UI Variable Text",
         "Segoe UI Variable Display",
         "Segoe UI",
+        "Inter",
+        "SF Pro Text",
+        "SF Pro Display",
     ]
     for name in candidates:
         if name in families:
@@ -468,13 +571,46 @@ def resolve_ui_font_family(preferred: str = "SF Pro Text") -> str:
     return QFont().defaultFamily()
 
 
-def make_bar_font(family: str, size: float = 12.5, weight: QFont.Weight = QFont.Weight.Medium) -> QFont:
+def make_bar_font(family: str, size: float = 12.0, weight: QFont.Weight = QFont.Weight.Medium) -> QFont:
     font = QFont(family)
-    font.setPointSizeF(size * 72.0 / 96.0)
+    px = max(11.0, float(round(size)))
+    font.setPointSizeF(px * 72.0 / 96.0)
     font.setWeight(weight)
-    font.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
+    font.setHintingPreference(QFont.HintingPreference.PreferDefaultHinting)
     font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
     return font
+
+
+def make_ui_font(family: str | None, px: float = FONT_BODY, weight: QFont.Weight = QFont.Weight.Normal) -> QFont:
+    font = QFont(family) if family else QFont()
+    font.setPixelSize(max(11, int(round(px))))
+    font.setWeight(weight)
+    font.setHintingPreference(QFont.HintingPreference.PreferDefaultHinting)
+    font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
+    return font
+
+
+def acrylic_tint_alpha(opacity: float, blur_strength: int, is_dark: bool = True) -> float:
+    """Single WCA Acrylic tint formula shared by Bar, Islands, Popups & Spotlight."""
+    if blur_strength <= 0:
+        return 0.0
+    op = max(0.0, min(1.0, float(opacity)))
+    b_scale = max(0.0, min(1.0, float(blur_strength) / 100.0))
+    if is_dark:
+        base = max(0.28, min(0.62, op * 0.42 + 0.24))
+    else:
+        base = max(0.30, min(0.68, op * 0.46 + 0.24))
+    return base * b_scale
+
+
+def glass_scrim_alpha(opacity: float, blur_strength: int, is_dark: bool = True) -> float:
+    """Single painted overlay alpha kept minimal when blur is active so WCA Acrylic shines through."""
+    op = max(0.0, min(1.0, float(opacity)))
+    if blur_strength <= 0:
+        return max(0.84, min(0.96, op + 0.28))
+    if is_dark:
+        return max(0.04, min(0.24, 0.04 + op * 0.18))
+    return max(0.14, min(0.40, 0.12 + op * 0.26))
 
 
 def bar_rgba_css(tokens: MacThemeTokens, opacity: float) -> str:
@@ -507,6 +643,7 @@ class ThemeWatcher(QObject):
         self._preset_id = preset_id if preset_id in THEME_PRESETS else "adaptive_glass"
         self._accent_pref = accent_pref
         self._accent = read_windows_accent_color()
+        self._wp_rgb = read_windows_wallpaper_rgb()
         self._timer = QTimer(self)
         self._timer.setInterval(1500)
         self._timer.timeout.connect(self._check)
@@ -546,7 +683,9 @@ class ThemeWatcher(QObject):
     def _check(self) -> None:
         sys_dark = read_windows_is_dark()
         acc = read_windows_accent_color()
-        if sys_dark != self._sys_is_dark or acc != self._accent:
+        wp = read_windows_wallpaper_rgb()
+        if sys_dark != self._sys_is_dark or acc != self._accent or wp != self._wp_rgb:
             self._sys_is_dark = sys_dark
             self._accent = acc
+            self._wp_rgb = wp
             self.theme_changed.emit(self.tokens)

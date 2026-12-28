@@ -11,7 +11,7 @@ from typing import Callable
 
 from PyQt6 import sip
 from PyQt6.QtCore import QFileInfo, QPoint, QRect, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QColor, QFont, QFontMetrics, QGuiApplication, QIcon, QImage, QPixmap
+from PyQt6.QtGui import QFont, QFontMetrics, QGuiApplication, QIcon, QImage, QPixmap
 from PyQt6.QtWidgets import (
     QFileIconProvider,
     QHBoxLayout,
@@ -23,7 +23,6 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from winbar.appbar import apply_acrylic_blur, set_window_rounded_region
 from winbar.icons import render_svg_pixmap
 from winbar.popups.base import MacPopup, VK_LBUTTON, VK_RBUTTON, _user32
 from winbar.ui.motion import scaled_ms
@@ -38,7 +37,7 @@ from winbar.services.spotlight_service import (
     search_apps,
     search_user_files,
 )
-from winbar.theme import MacThemeTokens
+from winbar.theme import MacThemeTokens, qcolor
 from winbar.ui.controls import IconBadge
 
 _ICON_CACHE: dict[str, QIcon] = {}
@@ -71,20 +70,20 @@ def _get_native_icon(path: str) -> QIcon | None:
 
 
 def _lbl(text: str, color: str, size: int = 12, bold: bool = False) -> QLabel:
+    from winbar.theme import make_ui_font
+
     l = QLabel(text)
-    f = QFont()
-    f.setPixelSize(int(size))
-    f.setWeight(QFont.Weight.DemiBold if bold else QFont.Weight.Normal)
-    l.setFont(f)
+    l.setFont(make_ui_font(None, size, QFont.Weight.DemiBold if bold else QFont.Weight.Normal))
     l.setStyleSheet(f"color: {color}; background: transparent;")
     return l
 
 
 def _elide(text: str, max_px: int, size: int = 12, bold: bool = False) -> str:
-    f = QFont()
-    f.setPixelSize(size)
-    f.setWeight(QFont.Weight.DemiBold if bold else QFont.Weight.Normal)
-    return QFontMetrics(f).elidedText(text, Qt.TextElideMode.ElideRight, max_px)
+    from winbar.theme import make_ui_font
+
+    return QFontMetrics(make_ui_font(None, size, QFont.Weight.DemiBold if bold else QFont.Weight.Normal)).elidedText(
+        text, Qt.TextElideMode.ElideRight, max_px
+    )
 
 
 def _clear_lay(lay) -> None:
@@ -148,7 +147,7 @@ class _SpotlightInput(QLineEdit):
         cr = self.contentsRect()
         x = cr.left() + cur_w + 2
         y = cr.top() + (cr.height() + fm.ascent() - fm.descent()) // 2
-        p.setPen(QColor(235, 235, 245, 85) if self._tokens.is_dark else QColor(0, 0, 0, 75))
+        p.setPen(qcolor(self._tokens.text_disabled))
         p.drawText(x, y, suffix)
         p.end()
 
@@ -314,29 +313,26 @@ class SpotlightPopup(MacPopup):
             x = geo.left() + (geo.width() - self.width()) // 2
             y = geo.top() + int(geo.height() * 0.20)
             end_pos = QPoint(x, y)
-        start_pos = QPoint(end_pos.x(), end_pos.y() - 14)
+        start_pos = QPoint(end_pos.x(), end_pos.y() - (8 if self._enable_blur else 14))
 
         self._stop_anims()
         self._closing = False
         self._animating_out = False
         self._allow_immediate_close = False
 
-        dur_open = scaled_ms(220)
+        dur_open = scaled_ms(165)
         self.move(start_pos if dur_open > 0 else end_pos)
-        self.setWindowOpacity(0.0 if dur_open > 0 else 1.0)
+        if not self._enable_blur:
+            self.setWindowOpacity(0.0 if dur_open > 0 else 1.0)
+        self._apply_backdrop(screen)
         self.show()
-        if self._enable_blur:
-            hwnd = int(self.winId())
-            dpr = float(screen.devicePixelRatio()) if screen is not None else 1.0
-            set_window_rounded_region(hwnd, self.width(), self.height(), self._radius, dpr)
-            apply_acrylic_blur(hwnd, self.tokens.popup_bg_rgb, 0.56, 75)
         self.raise_()
         self.activateWindow()
         self._prev_btn_down = bool(
             (_user32.GetAsyncKeyState(VK_LBUTTON) & 0x8000) or (_user32.GetAsyncKeyState(VK_RBUTTON) & 0x8000)
         )
         self._outside_timer.start()
-        self._animate_open(start_pos, end_pos, open_ms=220)
+        self._animate_open(start_pos, end_pos, open_ms=165)
         QTimer.singleShot(30, lambda: None if sip.isdeleted(self._inp) else self._inp.setFocus())
 
     # ------------------------------------------------------------------

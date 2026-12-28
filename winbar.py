@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import atexit
-import ctypes
+import faulthandler
 import logging
 import signal
 import subprocess
@@ -27,7 +27,7 @@ if __name__ == "__main__" and len(sys.argv) >= 3 and sys.argv[1] == "--restore-w
     try:
         raise SystemExit(_run_restore_watchdog(int(sys.argv[2])))
     except ValueError:
-        raise SystemExit(1)
+        raise SystemExit(1) from None
 
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QFontDatabase, QGuiApplication
@@ -54,7 +54,11 @@ def _suppress_child_console_windows() -> None:
     subprocess.Popen = _SilentPopen  # type: ignore[misc]
 
 
+_CRASH_LOG_FH = None
+
+
 def _setup_logging() -> None:
+    global _CRASH_LOG_FH
     try:
         from logging.handlers import RotatingFileHandler
 
@@ -62,14 +66,23 @@ def _setup_logging() -> None:
         handler = RotatingFileHandler(
             str(CONFIG_DIR / "winbar.log"),
             maxBytes=2 * 1024 * 1024,
-            backupCount=2,
+            backupCount=3,
             encoding="utf-8",
         )
         logging.basicConfig(
             handlers=[handler],
             level=logging.INFO,
-            format="%(asctime)s [%(levelname)s] %(message)s",
+            format="%(asctime)s [%(levelname)s] [%(threadName)s] %(message)s",
         )
+        crash_path = CONFIG_DIR / "crash.log"
+        if crash_path.exists() and crash_path.stat().st_size > 2 * 1024 * 1024:
+            backup = CONFIG_DIR / "crash.log.1"
+            try:
+                crash_path.replace(backup)
+            except OSError:
+                pass
+        _CRASH_LOG_FH = crash_path.open("a", encoding="utf-8")
+        faulthandler.enable(file=_CRASH_LOG_FH, all_threads=True)
     except Exception:
         pass
 

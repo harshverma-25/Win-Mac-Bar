@@ -44,9 +44,9 @@ No Python installation required. Pick either option below:
 ## What's Included
 
 - **macOS Look & Feel:** 7 frosted glass presets (`Adaptive Glass`, `Liquid Obsidian`, `Aurora Frost`, `Midnight Indigo`, `Warm Graphite`, `Daylight Pearl`, `Sakura Glass`), Windows 11 DWM Acrylic blur, `Docked`, `Floating`, and `Split Islands` bar styles, and automatic light/dark contrast.
-- **25+ Customizable Widgets:** Organize widgets across **Left**, **Right**, **Overflow (`•••`)**, and **Off**:
-  - **System & Status:** Active App menu, Control Center, Wi-Fi / Ethernet, Bluetooth (paired devices + radio toggle), Battery (charging bolt + `%`), Sound / Volume (scroll + per-app mixer), Focus / DND, Display & Brightness, Privacy Dots (mic & camera), Input Source, Power Plan, System Stats (CPU / RAM / Disk), Network Traffic.
-  - **Daily Utilities:** Date & Time + Calendar, Spotlight Search (`Alt+Space` / `Ctrl+Space`), User Profile & Power menu, Keep Awake (Caffeine), Screenshot, Clipboard History, Timer / Pomodoro, Quick Notes, Weather, Recycle Bin.
+- **12 Customizable Widgets** across **Left**, **Right** (with Date & Time always dead-center), and **Off**, plus 5 layout presets (`Win11 Tray`, `Compact`, `Minimal`, `Work`, `Media`):
+  - **System & Status:** Active App menu, Control Center (unified Wi-Fi, Bluetooth, Battery, Display/Brightness, Sound & per-app mixer, Focus/DND, Keep Awake, Night Light, Project, and Now Playing card), System Stats (CPU / RAM / Disk).
+  - **Daily Utilities:** Date & Time + Calendar, Spotlight Search (`Alt+Space` / `Ctrl+Space`), User Profile & Power menu, Now Playing media player, Screenshot, Clipboard History, Timer / Pomodoro, Quick Notes, Weather.
 - **Built-in Music Player:** Controls Spotify, browsers, local music, and YouTube playback directly from the menu bar with 4 compact/full display modes, album art, queue, and Bluetooth audio switching.
 - **Spotlight Launcher (`Alt+Space`):** Fast app launcher, inline math/unit/currency converter, file search, clipboard search, and quick commands (`lock`, `sleep`, `play <song>`).
 - **Windows 11 Taskbar Controls:** Center/Left alignment, Small/Normal size, Auto-hide, Hide right-side tray, or Floating Pill mode via UI Automation — with a one-click **Restore Windows Defaults** button.

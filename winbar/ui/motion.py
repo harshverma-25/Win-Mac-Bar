@@ -33,6 +33,12 @@ def scaled_ms(base_ms: int) -> int:
 
 def fade_widget_in(widget: QWidget, duration_ms: int = 180) -> None:
     """Smoothly fade a widget in via QGraphicsOpacityEffect, auto-cleaning up on finish."""
+    prev = getattr(widget, "_winbar_fade_anim", None)
+    if prev is not None:
+        try:
+            prev.stop()
+        except RuntimeError:
+            pass
     dur = scaled_ms(duration_ms)
     if dur <= 0:
         widget.setGraphicsEffect(None)
@@ -59,6 +65,12 @@ def fade_widget_in(widget: QWidget, duration_ms: int = 180) -> None:
 
 def animate_height(widget: QWidget, target_h: int, duration_ms: int = 150) -> None:
     """Smoothly interpolate fixed/maximum height when async content loads."""
+    prev = getattr(widget, "_winbar_size_anim", None)
+    if prev is not None:
+        try:
+            prev.stop()
+        except RuntimeError:
+            pass
     dur = scaled_ms(duration_ms)
     if dur <= 0:
         widget.resize(widget.width(), target_h)

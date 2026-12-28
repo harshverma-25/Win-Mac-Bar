@@ -286,19 +286,28 @@ def apply_acrylic_blur(hwnd: int, rgb: tuple[int, int, int], alpha: float, blur_
                 pass
         return
 
-    # Hint Windows 11 DWM Acrylic backdrop (best quality where supported)
+    # Prefer direct WCA Acrylic with low tint alpha so wallpaper colors glow softly through the blur.
+    # Only hint DWMSBT_TRANSIENTWINDOW when SetWindowCompositionAttribute is unavailable, because
+    # combining both causes Windows 11 DWM to override WCA with a thick opaque grey tint.
+    if _set_wca is None:
+        try:
+            backdrop = ctypes.c_int(DWMSBT_TRANSIENTWINDOW)
+            dwmapi.DwmSetWindowAttribute(h, DWMWA_SYSTEMBACKDROP_TYPE, ctypes.byref(backdrop), ctypes.sizeof(backdrop))
+        except Exception:
+            pass
+        return
+
     try:
-        backdrop = ctypes.c_int(DWMSBT_TRANSIENTWINDOW)
-        dwmapi.DwmSetWindowAttribute(h, DWMWA_SYSTEMBACKDROP_TYPE, ctypes.byref(backdrop), ctypes.sizeof(backdrop))
+        none_bd = ctypes.c_int(DWMSBT_NONE)
+        dwmapi.DwmSetWindowAttribute(h, DWMWA_SYSTEMBACKDROP_TYPE, ctypes.byref(none_bd), ctypes.sizeof(none_bd))
     except Exception:
         pass
 
-    if _set_wca is None:
-        return
-
     r, g, b = rgb
-    # Keep Acrylic tint low so real wallpaper blurs through visibly (never flat opaque)
-    eff_alpha = max(0.06, min(0.88, alpha * (blur_strength / 100.0)))
+    from winbar.theme import acrylic_tint_alpha
+
+    is_dark = (0.299 * r + 0.587 * g + 0.114 * b) < 128
+    eff_alpha = acrylic_tint_alpha(alpha, blur_strength, is_dark=is_dark)
     a = max(0, min(255, int(round(eff_alpha * 255))))
     gradient = (a << 24) | (b << 16) | (g << 8) | r
 

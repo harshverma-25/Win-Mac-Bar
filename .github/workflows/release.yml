@@ -48,34 +48,11 @@ jobs:
           pyinstaller --noconfirm --clean WinBar.spec
 
       - name: Build portable single-file WinBar.exe
+        shell: pwsh
+        env:
+          WINBAR_PORTABLE: "1"
         run: |
-          pyinstaller --noconfirm --clean --onefile --windowed --name WinBar-Portable `
-            --icon assets/winbar.ico `
-            --add-data "assets;assets" `
-            --exclude-module PIL `
-            --exclude-module Pillow `
-            --hidden-import winbar.settings_window `
-            --hidden-import winbar.storage `
-            --hidden-import winbar.popups.extras `
-            --hidden-import winbar.services.clip_gate `
-            --hidden-import winbar.services.clipboard_history `
-            --hidden-import winbar.services.countdown `
-            --hidden-import winbar.services.known_folders `
-            --hidden-import winbar.services.media_service `
-            --hidden-import winbar.services.local_player `
-            --hidden-import winbar.services.native_lifecycle `
-            --hidden-import winbar.services.native_wifi `
-            --hidden-import winbar.services.spotlight_service `
-            --hidden-import winbar.services.taskbar_service `
-            --hidden-import winbar.services.update_job `
-            --hidden-import winbar.services.update_service `
-            --hidden-import winbar.ui.update_dialog `
-            --hidden-import winbar.ui.spotlight_popup `
-            --hidden-import winbar.ui.media_popup `
-            --hidden-import winbar.ui.media_bar `
-            --hidden-import winbar.ui.controls `
-            --hidden-import winbar.ui.motion `
-            winbar.py
+          pyinstaller --noconfirm --clean WinBar.spec
 
       - name: Build Inno Setup installer
         shell: pwsh

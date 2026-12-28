@@ -372,7 +372,15 @@ SVG_ICONS: dict[str, str] = {
 def render_svg_pixmap(name: str, color: str, size: int = 16, dpr: float = 2.0) -> QPixmap:
     """Render an SVG icon into a square pixmap (for popups & Settings)."""
     raw = SVG_ICONS.get(name, SVG_ICONS["overflow"])
-    svg_data = raw.replace("CURRENT", color).encode("utf-8")
+    opacity = 1.0
+    svg_color = color
+    if color.strip().lower().startswith("rgba("):
+        from winbar.theme import qcolor
+
+        qc = qcolor(color)
+        svg_color = qc.name(QColor.NameFormat.HexRgb)
+        opacity = qc.alphaF()
+    svg_data = raw.replace("CURRENT", svg_color).encode("utf-8")
     renderer = QSvgRenderer(QByteArray(svg_data))
     px = max(1, int(round(size * dpr)))
     pixmap = QPixmap(px, px)
@@ -380,6 +388,8 @@ def render_svg_pixmap(name: str, color: str, size: int = 16, dpr: float = 2.0) -
     p = QPainter(pixmap)
     p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
     p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+    if opacity < 0.999:
+        p.setOpacity(opacity)
     renderer.render(p, QRectF(0, 0, px, px))
     p.end()
     pixmap.setDevicePixelRatio(dpr)

@@ -1,9 +1,24 @@
-"""Locale-independent WLAN status and IPv4 Ethernet detection via Win32 APIs."""
+"""Locale-independent WLAN status, native connect/profile setup, and IPv4 Ethernet detection."""
 import ctypes as C
 from ctypes import wintypes as W
 from dataclasses import dataclass, field
 import socket
+import time
+from xml.sax.saxutils import escape as xml_escape
+
+from winbar.services.diagnostics import log_operation
 from winbar.services.known_folders import GUID
+
+
+class WLANConnectionParameters(C.Structure):
+    _fields_ = [
+        ("wlanConnectionMode", W.DWORD),
+        ("strProfile", W.LPCWSTR),
+        ("pDot11Ssid", C.c_void_p),
+        ("pDesiredBssidList", C.c_void_p),
+        ("dot11BssType", W.DWORD),
+        ("dwFlags", W.DWORD),
+    ]
 
 
 class SSID(C.Structure):
@@ -36,6 +51,19 @@ class AvailableNetwork(C.Structure):
                 ("cipher", W.DWORD), ("flags", W.DWORD), ("reserved", W.DWORD)]
 
 
+class ProfileInfo(C.Structure):
+    _fields_ = [("name", W.WCHAR * 256), ("flags", W.DWORD)]
+
+
+@dataclass
+class WifiConnectResult:
+    ok: bool
+    status: str  # "connected" | "needs_password" | "auth_failed" | "permission" | "unavailable" | "timeout" | "error"
+    ssid: str = ""
+    message: str = ""
+    error_code: int = 0
+
+
 @dataclass
 class WifiSnapshot:
     connected: bool = False
@@ -62,6 +90,9 @@ def _api():
         "WlanEnumInterfaces": [W.HANDLE, C.c_void_p, C.POINTER(C.c_void_p)],
         "WlanQueryInterface": [W.HANDLE, C.POINTER(GUID), W.DWORD, C.c_void_p, C.POINTER(W.DWORD), C.POINTER(C.c_void_p), C.POINTER(W.DWORD)],
         "WlanGetAvailableNetworkList": [W.HANDLE, C.POINTER(GUID), W.DWORD, C.c_void_p, C.POINTER(C.c_void_p)],
+        "WlanGetProfileList": [W.HANDLE, C.POINTER(GUID), C.c_void_p, C.POINTER(C.c_void_p)],
+        "WlanSetProfile": [W.HANDLE, C.POINTER(GUID), W.DWORD, W.LPCWSTR, W.LPCWSTR, W.BOOL, C.c_void_p, C.POINTER(W.DWORD)],
+        "WlanConnect": [W.HANDLE, C.POINTER(GUID), C.c_void_p, C.c_void_p],
         "WlanScan": [W.HANDLE, C.POINTER(GUID), C.c_void_p, C.c_void_p, C.c_void_p],
     }.items():
         fn = getattr(api, name)
@@ -141,6 +172,155 @@ def query_wifi(include_networks=False, api=None):
     except (OSError, ValueError):
         result.status, result.message = "unavailable", "Could not read Windows Wi-Fi information."
         return result
+    finally:
+        api.WlanCloseHandle(handle, None)
+
+
+def _build_personal_profile_xml(ssid: str, password: str, auth: str = "WPA2PSK") -> str:
+    """Build a minimal Windows WLAN profile XML (never logged)."""
+    safe_name = xml_escape(ssid)
+    safe_hex = ssid.encode("utf-8").hex().upper()
+    safe_key = xml_escape(password)
+    auth_mode = auth if auth in ("WPA2PSK", "WPA3SAE") else "WPA2PSK"
+    return (
+        '<?xml version="1.0"?>'
+        '<WLANProfile xmlns="http://www.microsoft.com/networking/WLAN/profile/v1">'
+        f"<name>{safe_name}</name>"
+        "<SSIDConfig><SSID>"
+        f"<hex>{safe_hex}</hex><name>{safe_name}</name>"
+        "</SSID></SSIDConfig>"
+        "<connectionType>ESS</connectionType>"
+        "<connectionMode>auto</connectionMode>"
+        "<MSM><security><authEncryption>"
+        f"<authentication>{auth_mode}</authentication>"
+        "<encryption>AES</encryption>"
+        "<useOneX>false</useOneX>"
+        "</authEncryption><sharedKey>"
+        "<keyType>passPhrase</keyType>"
+        "<protected>false</protected>"
+        f"<keyMaterial>{safe_key}</keyMaterial>"
+        "</sharedKey></security></MSM>"
+        "</WLANProfile>"
+    )
+
+
+def _has_saved_profile(api, handle, guid, ssid: str) -> bool:
+    data = C.c_void_p()
+    err = api.WlanGetProfileList(handle, C.byref(guid), None, C.byref(data))
+    if err or not data.value:
+        return False
+    try:
+        for prof in _records(data, ProfileInfo):
+            if prof.name == ssid:
+                return True
+    finally:
+        api.WlanFreeMemory(data)
+    return False
+
+
+def connect_wifi_native(
+    ssid: str,
+    password: str | None = None,
+    timeout_s: float = 12.0,
+    api=None,
+) -> WifiConnectResult:
+    """Connect using Win32 WlanConnect (+ WlanSetProfile if password supplied) and verify state."""
+    t0 = time.perf_counter()
+    clean = (ssid or "").strip()
+    if not clean:
+        return WifiConnectResult(False, "error", message="No network selected.")
+    try:
+        api = api or _api()
+    except OSError:
+        log_operation("wifi_connect", (time.perf_counter() - t0) * 1000, False, detail="wlanapi unavailable")
+        return WifiConnectResult(False, "unavailable", clean, "Windows Wi-Fi API is unavailable.")
+
+    handle, version = W.HANDLE(), W.DWORD()
+    err = api.WlanOpenHandle(2, None, C.byref(version), C.byref(handle))
+    if err:
+        st, msg = _error(err)
+        log_operation("wifi_connect", (time.perf_counter() - t0) * 1000, False, err, msg)
+        return WifiConnectResult(False, st, clean, msg, err)
+
+    try:
+        ptr = C.c_void_p()
+        err = api.WlanEnumInterfaces(handle, None, C.byref(ptr))
+        if err:
+            st, msg = _error(err)
+            log_operation("wifi_connect", (time.perf_counter() - t0) * 1000, False, err, msg)
+            return WifiConnectResult(False, st, clean, msg, err)
+        try:
+            interfaces = _records(ptr, Interface) if ptr.value else []
+        finally:
+            if ptr.value:
+                api.WlanFreeMemory(ptr)
+        if not interfaces:
+            log_operation("wifi_connect", (time.perf_counter() - t0) * 1000, False, detail="no adapter")
+            return WifiConnectResult(False, "unavailable", clean, "No Wi-Fi adapter is available.")
+
+        iface = interfaces[0]
+        if password is not None:
+            if len(password) < 8 or len(password) > 63:
+                return WifiConnectResult(False, "auth_failed", clean, "Password must be 8–63 characters.")
+            reason = W.DWORD(0)
+            xml = _build_personal_profile_xml(clean, password, "WPA2PSK")
+            err = api.WlanSetProfile(handle, C.byref(iface.guid), 0, xml, None, True, None, C.byref(reason))
+            if err:
+                st = "permission" if err == 5 else "error"
+                msg = f"Could not save network profile (Windows error {err}, reason {reason.value})."
+                log_operation("wifi_set_profile", (time.perf_counter() - t0) * 1000, False, err, f"reason={reason.value}")
+                return WifiConnectResult(False, st, clean, msg, err)
+        elif not _has_saved_profile(api, handle, iface.guid, clean):
+            return WifiConnectResult(
+                False,
+                "needs_password",
+                clean,
+                f"Enter the password for '{clean}' to connect.",
+            )
+
+        params = WLANConnectionParameters()
+        params.wlanConnectionMode = 0  # wlan_connection_mode_profile
+        params.strProfile = clean
+        params.pDot11Ssid = None
+        params.pDesiredBssidList = None
+        params.dot11BssType = 1  # dot11_BSS_type_infrastructure
+        params.dwFlags = 0
+
+        err = api.WlanConnect(handle, C.byref(iface.guid), C.byref(params), None)
+        if err:
+            st, msg = _error(err) if err in (5, 1062) else ("error", f"Windows rejected connection (error {err}).")
+            log_operation("wifi_connect", (time.perf_counter() - t0) * 1000, False, err, msg)
+            return WifiConnectResult(False, st, clean, msg, err)
+
+        # Verify actual active association before reporting success.
+        deadline = time.monotonic() + max(0.5, timeout_s)
+        while time.monotonic() < deadline:
+            data, size, opcode_type = C.c_void_p(), W.DWORD(), W.DWORD()
+            qerr = api.WlanQueryInterface(handle, C.byref(iface.guid), 7, None, C.byref(size), C.byref(data), C.byref(opcode_type))
+            try:
+                if not qerr and data.value and size.value >= C.sizeof(Connection):
+                    conn = C.cast(data, C.POINTER(Connection)).contents
+                    if conn.state == 1 and conn.association.ssid.text() == clean:
+                        elapsed = (time.perf_counter() - t0) * 1000
+                        log_operation("wifi_connect", elapsed, True, detail=f"connected={clean}")
+                        return WifiConnectResult(True, "connected", clean, f"Connected to {clean}.")
+            finally:
+                if data.value:
+                    api.WlanFreeMemory(data)
+            time.sleep(0.35)
+
+        elapsed = (time.perf_counter() - t0) * 1000
+        status = "auth_failed" if password is not None else "timeout"
+        msg = (
+            f"Could not connect to '{clean}'. Check the password and try again."
+            if password is not None
+            else f"Timed out waiting to connect to '{clean}'."
+        )
+        log_operation("wifi_connect", elapsed, False, detail=status)
+        return WifiConnectResult(False, status, clean, msg)
+    except (OSError, ValueError) as exc:
+        log_operation("wifi_connect", (time.perf_counter() - t0) * 1000, False, detail=type(exc).__name__)
+        return WifiConnectResult(False, "error", clean, f"Wi-Fi connection error: {exc}")
     finally:
         api.WlanCloseHandle(handle, None)
 

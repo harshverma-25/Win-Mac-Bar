@@ -3,18 +3,21 @@
 from __future__ import annotations
 
 import re
+import threading
+from collections import deque
 from typing import Callable
 
-from PyQt6.QtCore import Qt, QTimer
-from PyQt6.QtGui import QGuiApplication
+from PyQt6 import sip
+from PyQt6.QtCore import QRectF, QSize, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QColor, QGuiApplication, QLinearGradient, QPainter, QPainterPath, QPen
 from PyQt6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
+    QLineEdit,
     QMessageBox,
     QPlainTextEdit,
-    QScrollArea,
-    QLineEdit,
     QPushButton,
+    QScrollArea,
     QVBoxLayout,
     QWidget,
 )
@@ -41,11 +44,123 @@ from winbar.services.system_info import (
     window_is_topmost,
 )
 from winbar.theme import MacThemeTokens
-from winbar.ui.controls import CapsuleSlider, GlassCard, IconBadge, RingGauge, SparklineChart
+from winbar.ui.controls import CapsuleSlider, GlassCard, IconBadge, SparklineChart
 
 NOTES_FILE = CONFIG_DIR / "notes.md"
 _NET_HISTORY_DOWN: list[float] = [0.0, 0.0]
 _NET_HISTORY_UP: list[float] = [0.0, 0.0]
+_CPU_HISTORY: deque[float] = deque([22.0, 24.0, 21.0, 25.0, 23.0, 24.0, 26.0, 24.0], maxlen=18)
+
+
+def _format_disk_toggle(desc: str, show_used: bool) -> str:
+    m = re.search(r"(\d+(?:\.\d+)?)\s*GB\s+free\s+of\s+(\d+(?:\.\d+)?)\s*GB", desc or "", re.IGNORECASE)
+    if not m:
+        return desc
+    free_gb, total_gb = float(m.group(1)), float(m.group(2))
+    if show_used:
+        used_gb = max(0.0, total_gb - free_gb)
+        return f"{used_gb:.1f} GB used of {total_gb:.0f} GB"
+    return f"{free_gb:.1f} GB free of {total_gb:.0f} GB"
+
+
+def _parse_ram_subtext(ram_text: str) -> str:
+    m = re.search(r"(\d+(?:\.\d+)?)\s*/\s*(\d+(?:\.\d+)?)\s*GB", ram_text or "", re.IGNORECASE)
+    if m:
+        return f"{float(m.group(1)):.1f} / {float(m.group(2)):.1f} GB"
+    return ram_text or ""
+
+
+class _BentoSparkline(QWidget):
+    """Smooth cubic-bezier sparkline with gradient fill & live endpoint dot (Bento style)."""
+
+    def __init__(self, values: list[float], stroke_hex: str, height: int = 36, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._values = list(values) if len(values) >= 2 else [0.0, 0.0]
+        self._color = QColor(stroke_hex)
+        self.setFixedHeight(height)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+
+    def set_data(self, values: list[float], stroke_hex: str) -> None:
+        self._values = list(values) if len(values) >= 2 else [0.0, 0.0]
+        self._color = QColor(stroke_hex)
+        self.update()
+
+    def paintEvent(self, _ev) -> None:  # type: ignore[override]
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        w = float(self.width())
+        h = float(self.height())
+        pad_y = 4.0
+        usable_h = max(4.0, h - pad_y * 2.0)
+        n = len(self._values)
+        step_x = (w - 4.0) / max(1, n - 1)
+        pts = [
+            (2.0 + i * step_x, pad_y + usable_h - (max(0.0, min(100.0, float(v))) / 100.0) * usable_h)
+            for i, v in enumerate(self._values)
+        ]
+
+        line = QPainterPath()
+        line.moveTo(pts[0][0], pts[0][1])
+        for i in range(n - 1):
+            x0, y0 = pts[i]
+            x1, y1 = pts[i + 1]
+            mx = (x0 + x1) / 2.0
+            line.cubicTo(mx, y0, mx, y1, x1, y1)
+
+        area = QPainterPath(line)
+        area.lineTo(pts[-1][0], h)
+        area.lineTo(pts[0][0], h)
+        area.closeSubpath()
+
+        grad = QLinearGradient(0, 0, 0, h)
+        top_c = QColor(self._color)
+        top_c.setAlpha(68)
+        bot_c = QColor(self._color)
+        bot_c.setAlpha(0)
+        grad.setColorAt(0.0, top_c)
+        grad.setColorAt(1.0, bot_c)
+        p.fillPath(area, grad)
+
+        p.setPen(QPen(self._color, 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPath(line)
+
+        lx, ly = pts[-1]
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(self._color)
+        p.drawEllipse(QRectF(lx - 2.6, ly - 2.6, 5.2, 5.2))
+        p.end()
+
+
+class _ThinMeter(QWidget):
+    """Crisp pill-rounded linear usage bar (Memory / Disk)."""
+
+    def __init__(self, pct: float, color_hex: str, is_dark: bool, height: int = 5, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._pct = max(0.0, min(100.0, float(pct)))
+        self._color = QColor(color_hex)
+        self._is_dark = is_dark
+        self.setFixedHeight(height)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+
+    def set_state(self, pct: float, color_hex: str) -> None:
+        self._pct = max(0.0, min(100.0, float(pct)))
+        self._color = QColor(color_hex)
+        self.update()
+
+    def paintEvent(self, _ev) -> None:  # type: ignore[override]
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        r = QRectF(self.rect())
+        rad = r.height() / 2.0
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(255, 255, 255, 22) if self._is_dark else QColor(0, 0, 0, 22))
+        p.drawRoundedRect(r, rad, rad)
+        if self._pct > 0.0:
+            fw = max(r.height(), r.width() * (self._pct / 100.0))
+            p.setBrush(self._color)
+            p.drawRoundedRect(QRectF(r.left(), r.top(), fw, r.height()), rad, rad)
+        p.end()
 
 
 def _parse_pct(text: str) -> float:
@@ -214,13 +329,13 @@ class ClipboardPopup(MacPopup):
             pause = QPushButton("Pause capture" if capture_enabled else "Resume capture")
             pause.clicked.connect(lambda: (on_capture_changed(not capture_enabled), self.close()))
             self.body.addWidget(pause)
-        self.body.addWidget(_label("In memory only · last 20 items · 64 KB per item", tokens.fg_muted, 10))
+        self.body.addWidget(_label("In memory only · last 20 items · 64 KB per item", tokens.fg_muted, 11))
         if history:
             clr = QPushButton("Clear")
             clr.setCursor(Qt.CursorShape.PointingHandCursor)
             clr.setStyleSheet(
                 f"QPushButton {{ background: {tokens.tile_bg}; color: {tokens.accent_red}; border: none;"
-                f" border-radius: 6px; padding: 2px 8px; font-size: 10px; font-weight: 600; }}"
+                f" border-radius: 6px; padding: 2px 8px; font-size: 11px; font-weight: 600; }}"
                 f"QPushButton:hover {{ background: {tokens.tile_bg_hover}; }}"
             )
             clr.clicked.connect(lambda: (on_clear(), self.close()))
@@ -546,46 +661,264 @@ class ActiveAppPopup(MacPopup):
 
 
 class SystemStatsPopup(MacPopup):
+    """Bento Telemetry System Monitor popover matching system_monitor_ui_design_studio.html (1. Bento)."""
+
+    _stats_ready = pyqtSignal(dict)
+
     def __init__(self, tokens: MacThemeTokens, enable_blur: bool = False, parent: QWidget | None = None) -> None:
-        super().__init__(tokens, width=292, parent=parent, enable_blur=enable_blur)
+        super().__init__(tokens, width=340, parent=parent, enable_blur=enable_blur)
+        self._closed = False
+        self._disk_show_used: dict[str, bool] = {}
+        self.body.setSpacing(10)
+
         d = get_system_stats_detail()
-        self.add_header("System Monitor", f"{d['procs']} procs")
-
-        gauges = GlassCard(tokens, radius=13, elevated=True)
-        gl = QHBoxLayout(gauges)
-        gl.setContentsMargins(10, 10, 10, 8)
-        gl.setSpacing(6)
-        gl.addWidget(RingGauge("CPU", _parse_pct(d["cpu"]), tokens.accent_blue, tokens, size=68))
-        gl.addWidget(RingGauge("Memory", _parse_pct(d["ram"]), tokens.accent_purple, tokens, size=68))
+        cpu_pct = _parse_pct(d["cpu"])
+        mem_pct = _parse_pct(d["ram"])
         disk_pct = float(d.get("disk_pct", _parse_pct(d["disk"])))
-        gl.addWidget(RingGauge("Storage", disk_pct, tokens.accent_green, tokens, size=68))
-        self.body.addWidget(gauges)
+        _CPU_HISTORY.append(cpu_pct)
 
-        detail_card = GlassCard(tokens, radius=12)
-        dl = QVBoxLayout(detail_card)
-        dl.setContentsMargins(12, 8, 12, 8)
-        dl.setSpacing(4)
-        rows: list[tuple[str, str]] = [("CPU", d["cpu"]), ("Memory", d["ram"])]
-        drives = d.get("drives") or []
-        if drives:
-            for drv, desc, pct in drives[:4]:
-                rows.append((f"Disk {drv}", f"{int(round(pct))}% · {desc}"))
-        else:
-            rows.append(("Disk", d["disk"]))
-        for k, v in rows:
-            row = QHBoxLayout()
-            row.addWidget(_label(k, tokens.fg_muted, 11))
-            row.addStretch()
-            row.addWidget(_label(v, tokens.fg, 11, bold=True))
-            dl.addLayout(row)
-        self.body.addWidget(detail_card)
+        # ---- Header: Live pulse dot + title + procs pill badge ----
+        hdr = QHBoxLayout()
+        hdr.setContentsMargins(2, 0, 2, 2)
+        hdr.setSpacing(8)
+        self._status_dot = QWidget()
+        self._status_dot.setFixedSize(8, 8)
+        self._status_dot.setStyleSheet(
+            f"background: {'#FB7185' if (cpu_pct >= 80 or mem_pct >= 85) else '#34D399'}; border-radius: 4px;"
+        )
+        hdr.addWidget(self._status_dot, alignment=Qt.AlignmentFlag.AlignVCenter)
+        hdr.addWidget(_label("System Monitor", tokens.fg, 14, bold=True))
+        hdr.addStretch()
+        self._procs_lbl = _label(f"{d['procs']} procs", tokens.fg_muted, 11)
+        self._procs_lbl.setStyleSheet(
+            f"color: {tokens.fg_muted}; background: {tokens.surface_card};"
+            f" border: 1px solid {tokens.border_subtle}; border-radius: 9px; padding: 2px 8px;"
+        )
+        hdr.addWidget(self._procs_lbl)
+        self.body.addLayout(hdr)
 
-        tm_btn = QPushButton("  Open Task Manager")
-        tm_btn.setIcon(render_svg_icon("activity", tokens.fg, 14))
-        tm_btn.setStyleSheet(_action_row_style(tokens))
+        # ---- 2-Column Bento Row: CPU Sparkline + Memory Bar ----
+        bento = QHBoxLayout()
+        bento.setContentsMargins(0, 0, 0, 0)
+        bento.setSpacing(10)
+
+        cpu_warn = cpu_pct >= 80.0
+        cpu_col = "#FB7185" if cpu_warn else "#38BDF8"
+        cpu_card = GlassCard(tokens, radius=12)
+        cl = QVBoxLayout(cpu_card)
+        cl.setContentsMargins(12, 10, 12, 10)
+        cl.setSpacing(4)
+        ch = QHBoxLayout()
+        ch.addWidget(_label("CPU", tokens.fg_muted, 12))
+        ch.addStretch()
+        self._cpu_tag = _label("High" if cpu_warn else "Live", cpu_col if cpu_warn else tokens.fg_muted, 11)
+        ch.addWidget(self._cpu_tag)
+        cl.addLayout(ch)
+        cv = QHBoxLayout()
+        cv.setSpacing(2)
+        self._cpu_val = _label(f"{int(round(cpu_pct))}", tokens.fg, 22, bold=True)
+        cv.addWidget(self._cpu_val, alignment=Qt.AlignmentFlag.AlignBaseline)
+        cv.addWidget(_label("%", tokens.fg_muted, 13), alignment=Qt.AlignmentFlag.AlignBaseline)
+        cv.addStretch()
+        cl.addLayout(cv)
+        cl.addSpacing(4)
+        self._cpu_spark = _BentoSparkline(list(_CPU_HISTORY), cpu_col, height=34)
+        cl.addWidget(self._cpu_spark)
+        bento.addWidget(cpu_card, 1)
+
+        mem_warn = mem_pct >= 85.0
+        mem_col = "#FB7185" if mem_warn else "#818CF8"
+        mem_card = GlassCard(tokens, radius=12)
+        ml = QVBoxLayout(mem_card)
+        ml.setContentsMargins(12, 10, 12, 10)
+        ml.setSpacing(4)
+        mh = QHBoxLayout()
+        mh.addWidget(_label("Memory", tokens.fg_muted, 12))
+        mh.addStretch()
+        self._mem_tag = _label("High" if mem_warn else "RAM", mem_col if mem_warn else tokens.fg_muted, 11)
+        mh.addWidget(self._mem_tag)
+        ml.addLayout(mh)
+        mv = QHBoxLayout()
+        mv.setSpacing(2)
+        self._mem_val = _label(f"{int(round(mem_pct))}", tokens.fg, 22, bold=True)
+        mv.addWidget(self._mem_val, alignment=Qt.AlignmentFlag.AlignBaseline)
+        mv.addWidget(_label("%", tokens.fg_muted, 13), alignment=Qt.AlignmentFlag.AlignBaseline)
+        mv.addStretch()
+        ml.addLayout(mv)
+        ml.addStretch()
+        self._mem_bar = _ThinMeter(mem_pct, mem_col, tokens.is_dark, height=5)
+        ml.addWidget(self._mem_bar)
+        ml.addSpacing(2)
+        self._mem_sub = _label(_parse_ram_subtext(d["ram"]), tokens.fg_muted, 11)
+        ml.addWidget(self._mem_sub)
+        bento.addWidget(mem_card, 1)
+        self.body.addLayout(bento)
+
+        # ---- Dedicated Storage Card (click any drive row to toggle Free / Used) ----
+        storage_card = GlassCard(tokens, radius=12)
+        sl = QVBoxLayout(storage_card)
+        sl.setContentsMargins(12, 10, 12, 10)
+        sl.setSpacing(6)
+        sh = QHBoxLayout()
+        sh.addWidget(_label("Storage", tokens.fg_muted, 12))
+        sh.addStretch()
+        self._disk_overall = _label(f"{int(round(disk_pct))}% used", tokens.fg, 11, bold=True)
+        sh.addWidget(self._disk_overall)
+        sl.addLayout(sh)
+
+        self._drives_box = QVBoxLayout()
+        self._drives_box.setContentsMargins(0, 0, 0, 0)
+        self._drives_box.setSpacing(4)
+        sl.addLayout(self._drives_box)
+        self._last_drives = list(d.get("drives") or [])
+        if not self._last_drives:
+            self._last_drives = [("C:", d.get("disk", ""), disk_pct)]
+        self._render_drives(self._last_drives)
+        self.body.addWidget(storage_card)
+
+        # ---- Refined Elevated Footer Button ----
+        tm_btn = QPushButton()
+        tm_btn.setFixedHeight(40)
         tm_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        tm_btn.setAccessibleName("Open Task Manager")
+        tm_btn.setStyleSheet(
+            f"QPushButton {{ background: {tokens.surface_card_elevated}; color: {tokens.fg};"
+            f" border: 1px solid {tokens.border_subtle}; border-radius: 11px; }}"
+            f"QPushButton:hover {{ background: {tokens.tile_bg_hover}; border: 1px solid {tokens.border_strong}; }}"
+            f"QPushButton:focus {{ border: 1.5px solid {tokens.focus_ring}; }}"
+        )
+        tl = QHBoxLayout(tm_btn)
+        tl.setContentsMargins(12, 0, 12, 0)
+        tl.setSpacing(8)
+        ic_l = QPushButton()
+        ic_l.setIcon(render_svg_icon("activity", tokens.fg_muted, 15))
+        ic_l.setIconSize(QSize(15, 15))
+        ic_l.setFixedSize(18, 18)
+        ic_l.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        ic_l.setStyleSheet("background: transparent; border: none;")
+        tl.addWidget(ic_l)
+        lbl_tm = _label("Open Task Manager", tokens.fg, 12, bold=True)
+        lbl_tm.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        tl.addWidget(lbl_tm)
+        tl.addStretch()
+        chev = QPushButton()
+        chev.setIcon(render_svg_icon("chevron_right", tokens.fg_muted, 14))
+        chev.setIconSize(QSize(14, 14))
+        chev.setFixedSize(16, 16)
+        chev.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        chev.setStyleSheet("background: transparent; border: none;")
+        tl.addWidget(chev)
         tm_btn.clicked.connect(lambda: (self.close(), open_task_manager()))
         self.body.addWidget(tm_btn)
+
+        # Lightweight live background telemetry refresh while open
+        self._stats_ready.connect(self._apply_live_stats)
+        self._live_timer = QTimer(self)
+        self._live_timer.setInterval(1500)
+        self._live_timer.timeout.connect(self._poll_live)
+        self._live_timer.start()
+
+    def closeEvent(self, event) -> None:  # type: ignore[override]
+        self._closed = True
+        self._live_timer.stop()
+        super().closeEvent(event)
+
+    def _poll_live(self) -> None:
+        if self._closed or sip.isdeleted(self):
+            return
+
+        def _worker() -> None:
+            data = get_system_stats_detail()
+            if not self._closed and not sip.isdeleted(self):
+                try:
+                    self._stats_ready.emit(data)
+                except RuntimeError:
+                    pass
+
+        threading.Thread(target=_worker, name="WinBar-SysMon-Poll", daemon=True).start()
+
+    def _apply_live_stats(self, d: dict) -> None:
+        if self._closed or sip.isdeleted(self):
+            return
+        cpu_pct = _parse_pct(d["cpu"])
+        mem_pct = _parse_pct(d["ram"])
+        disk_pct = float(d.get("disk_pct", _parse_pct(d["disk"])))
+        _CPU_HISTORY.append(cpu_pct)
+
+        cpu_warn = cpu_pct >= 80.0
+        mem_warn = mem_pct >= 85.0
+        cpu_col = "#FB7185" if cpu_warn else "#38BDF8"
+        mem_col = "#FB7185" if mem_warn else "#818CF8"
+        self._status_dot.setStyleSheet(
+            f"background: {'#FB7185' if (cpu_warn or mem_warn) else '#34D399'}; border-radius: 4px;"
+        )
+        self._procs_lbl.setText(f"{d['procs']} procs")
+        self._cpu_val.setText(f"{int(round(cpu_pct))}")
+        self._cpu_tag.setText("High" if cpu_warn else "Live")
+        self._cpu_tag.setStyleSheet(f"color: {cpu_col if cpu_warn else self.tokens.fg_muted}; background: transparent;")
+        self._cpu_spark.set_data(list(_CPU_HISTORY), cpu_col)
+
+        self._mem_val.setText(f"{int(round(mem_pct))}")
+        self._mem_tag.setText("High" if mem_warn else "RAM")
+        self._mem_tag.setStyleSheet(f"color: {mem_col if mem_warn else self.tokens.fg_muted}; background: transparent;")
+        self._mem_bar.set_state(mem_pct, mem_col)
+        self._mem_sub.setText(_parse_ram_subtext(d["ram"]))
+
+        self._disk_overall.setText(f"{int(round(disk_pct))}% used")
+        drives = list(d.get("drives") or [])
+        if drives:
+            self._last_drives = drives
+            self._render_drives(drives)
+
+    def _render_drives(self, drives: list) -> None:
+        while self._drives_box.count():
+            it = self._drives_box.takeAt(0)
+            w = it.widget()
+            if w is not None and not sip.isdeleted(w):
+                w.hide()
+                w.deleteLater()
+        t = self.tokens
+        for drv, desc, pct in drives[:4]:
+            show_used = self._disk_show_used.get(drv, False)
+            bar_col = "#F59E0B" if float(pct) >= 75.0 else "#34D399"
+            row_btn = QPushButton()
+            row_btn.setFixedHeight(56)
+            row_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            row_btn.setToolTip("Click to toggle Free / Used space")
+            row_btn.setStyleSheet(
+                f"QPushButton {{ background: transparent; border: none; border-radius: 9px; }}"
+                f"QPushButton:hover {{ background: {t.pill_hover}; }}"
+            )
+            rl = QVBoxLayout(row_btn)
+            rl.setContentsMargins(6, 5, 6, 5)
+            rl.setSpacing(4)
+            top = QHBoxLayout()
+            top.setContentsMargins(0, 0, 0, 0)
+            top.setSpacing(6)
+            d_lbl = _label(f"Disk {drv}", t.fg, 12, bold=True)
+            d_lbl.setFixedHeight(16)
+            d_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            p_lbl = _label(f"{int(round(float(pct)))}%", t.fg, 12, bold=True)
+            p_lbl.setFixedHeight(16)
+            p_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            top.addWidget(d_lbl)
+            top.addStretch()
+            top.addWidget(p_lbl)
+            rl.addLayout(top)
+            meter = _ThinMeter(float(pct), bar_col, t.is_dark, height=4)
+            meter.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            rl.addWidget(meter)
+            sub_lbl = _label(_format_disk_toggle(desc, show_used), t.fg_muted, 11)
+            sub_lbl.setFixedHeight(16)
+            sub_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            rl.addWidget(sub_lbl)
+
+            def _toggle(_c=False, key=drv) -> None:
+                self._disk_show_used[key] = not self._disk_show_used.get(key, False)
+                self._render_drives(self._last_drives)
+
+            row_btn.clicked.connect(_toggle)
+            self._drives_box.addWidget(row_btn)
 
 
 class NetTrafficPopup(MacPopup):

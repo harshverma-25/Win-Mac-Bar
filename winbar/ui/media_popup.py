@@ -22,7 +22,7 @@ from PyQt6.QtWidgets import (
 )
 
 from winbar.icons import render_album_art_pixmap, render_svg_icon, render_svg_pixmap
-from winbar.popups.base import MacPopup
+from winbar.popups.base import MacPopup, style_popup_menu
 from winbar.services.media_service import format_duration, open_music_folder, open_spotify
 from winbar.services.system_info import (
     VK_MEDIA_NEXT_TRACK,
@@ -30,28 +30,29 @@ from winbar.services.system_info import (
     VK_MEDIA_PREV_TRACK,
     send_media_key,
 )
-from winbar.theme import MacThemeTokens, extract_dominant_color
+from winbar.theme import MacThemeTokens, RADIUS_CONTROL, RADIUS_PILL, extract_dominant_color
 from winbar.ui.controls import CapsuleSlider, EqualizerBars, GlassCard, IconBadge, SegmentedControl, ShimmerBar
+from winbar.ui.motion import fade_widget_in
 
 _THUMB_CACHE: dict[str, bytes] = {}
 _THUMB_LOCK = threading.Lock()
 
 
 def _lbl(text: str, color: str, size: int = 12, bold: bool = False) -> QLabel:
+    from winbar.theme import make_ui_font
+
     l = QLabel(text)
-    f = QFont()
-    f.setPixelSize(int(size))
-    f.setWeight(QFont.Weight.DemiBold if bold else QFont.Weight.Normal)
-    l.setFont(f)
+    l.setFont(make_ui_font(None, size, QFont.Weight.DemiBold if bold else QFont.Weight.Normal))
     l.setStyleSheet(f"color: {color}; background: transparent;")
     return l
 
 
 def _elide(text: str, max_px: int, size: int = 12, bold: bool = False) -> str:
-    f = QFont()
-    f.setPixelSize(size)
-    f.setWeight(QFont.Weight.DemiBold if bold else QFont.Weight.Normal)
-    return QFontMetrics(f).elidedText(text, Qt.TextElideMode.ElideRight, max_px)
+    from winbar.theme import make_ui_font
+
+    return QFontMetrics(make_ui_font(None, size, QFont.Weight.DemiBold if bold else QFont.Weight.Normal)).elidedText(
+        text, Qt.TextElideMode.ElideRight, max_px
+    )
 
 
 def _clear_box(lay) -> None:
@@ -174,16 +175,17 @@ class _SeekBar(QSlider):
     def paintEvent(self, event) -> None:  # type: ignore[override]
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        h = 5.0 if (self._hovered or self._dragging or self.hasFocus()) else 3.5
+        h = 5.0 if (self._hovered or self._dragging or self.hasFocus()) else 3.0
         y = (self.height() - h) / 2.0
-        track = QColor(255, 255, 255, 42) if self._tokens.is_dark else QColor(0, 0, 0, 32)
+        track = QColor(255, 255, 255, 34) if self._tokens.is_dark else QColor(0, 0, 0, 26)
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(track)
         p.drawRoundedRect(QRectF(0, y, self.width(), h), h / 2.0, h / 2.0)
 
         fw = self.width() * self._ratio
         if fw > 0:
-            p.setBrush(QColor("#FFFFFF") if self._tokens.is_dark else QColor("#1D1D1F"))
+            fill = QColor(255, 255, 255, 212) if self._tokens.is_dark else QColor("#1D1D1F")
+            p.setBrush(fill)
             p.drawRoundedRect(QRectF(0, y, fw, h), h / 2.0, h / 2.0)
         if self._hovered and not self._dragging:
             hx = self.width() * self._hover_ratio
@@ -194,7 +196,7 @@ class _SeekBar(QSlider):
             p.setBrush(QColor("#FFFFFF") if self._tokens.is_dark else QColor("#1D1D1F"))
             p.drawEllipse(QRectF(kx - 4.5, self.height() / 2.0 - 4.5, 9.0, 9.0))
         if self.hasFocus():
-            p.setPen(QPen(QColor(self._tokens.accent_blue), 1.5))
+            p.setPen(QPen(QColor(self._tokens.focus_ring), 1.5))
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 3, 3)
         p.end()
@@ -213,11 +215,14 @@ class MediaPopup(MacPopup):
         enable_blur: bool = False,
         on_dismiss=None,
         parent: QWidget | None = None,
+        *,
+        reactive_tint: bool = False,
     ) -> None:
         super().__init__(tokens, width=360, parent=parent, enable_blur=enable_blur)
         self._svc = media_service
         self._local = local_player
         self._on_dismiss = on_dismiss
+        self._reactive_tint = reactive_tint
         self._thumb_cache_key: tuple[str, str, str] | None = None
         self._thumb_cache_pm: QPixmap | None = None
         self._search_results: list = []
@@ -227,8 +232,11 @@ class MediaPopup(MacPopup):
         self._cur_duration = 0.0
         self._cur_position = 0.0
 
-        # Search input card with clickable Search button
-        s_card = GlassCard(tokens, radius=10)
+        # Search input pill (softer borderless surface to reduce stacked-box density)
+        s_card = QWidget()
+        s_card.setStyleSheet(
+            f"QWidget {{ background: {tokens.tile_bg}; border-radius: {RADIUS_CONTROL + 2}px; }}"
+        )
         s_row = QHBoxLayout(s_card)
         s_row.setContentsMargins(10, 4, 5, 4)
         s_row.setSpacing(6)
@@ -247,8 +255,9 @@ class MediaPopup(MacPopup):
         s_btn.setToolTip("Search YouTube")
         s_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         s_btn.setStyleSheet(
-            f"QPushButton {{ background: {tokens.tile_bg}; border: none; border-radius: 7px; }}"
-            f"QPushButton:hover {{ background: {tokens.tile_bg_hover}; }}"
+            f"QPushButton {{ background: transparent; border: none; border-radius: {RADIUS_PILL}px; }}"
+            f"QPushButton:hover {{ background: {tokens.pill_hover}; }}"
+            f"QPushButton:focus {{ border: 2px solid {tokens.focus_ring}; }}"
         )
         s_btn.clicked.connect(self._run_youtube_search)
         s_row.addWidget(self._search_inp, 1)
@@ -299,6 +308,7 @@ class MediaPopup(MacPopup):
         self._play_btn: QPushButton | None = None
         self._art_lbl: QLabel | None = None
         self._sub_lbl: QLabel | None = None
+        self._src_badge: QLabel | None = None
         self._eq_bars: EqualizerBars | None = None
         self._error_box: QWidget | None = None
         self._rendered_mode = ""
@@ -356,18 +366,55 @@ class MediaPopup(MacPopup):
             return self._local
         return self._svc
 
+    def _sync_popup_height(self) -> None:
+        """Snap popup and QStackedWidget height strictly to the active page's current content."""
+        if sip.isdeleted(self):
+            return
+        self._results_box.invalidate()
+        self._results_box.activate()
+        cur_w = self._stack.currentWidget()
+        if cur_w is not None:
+            if isinstance(cur_w, QScrollArea):
+                inner = cur_w.widget()
+                if inner is not None:
+                    il = inner.layout()
+                    if il is not None:
+                        il.invalidate()
+                        il.activate()
+                    target_h = min(245, max(80, inner.sizeHint().height() + 6))
+                else:
+                    target_h = 160
+            else:
+                cur_lay = cur_w.layout()
+                if cur_lay is not None:
+                    cur_lay.invalidate()
+                    cur_lay.activate()
+                cur_w.updateGeometry()
+                target_h = cur_w.sizeHint().height()
+            self._stack.setFixedHeight(max(0, target_h))
+        self._stack.updateGeometry()
+        self.body.invalidate()
+        self.body.activate()
+        hint_h = max(self.body.sizeHint().height(), self.minimumSizeHint().height())
+        if hint_h > 0:
+            self.resize(self.width(), hint_h)
+
     def _play_music_track(self, track, queue: list | None = None) -> None:
         """Pause any active external SMTC media (e.g. browser video) and start local/YT music."""
         if self._local is None:
             return
         if self._svc is not None and self._svc.state.is_playing:
             self._svc.pause()
-        self._local.play_track(track, queue=queue if queue is not None else [track])
+        # Clear search & return to Player tab BEFORE play_track emits synchronous state_changed.
+        self._local_search_timer.stop()
         self._search_inp.clear()
         _clear_box(self._results_box)
         self._result_thumb_labels.clear()
-        self._tabs.set_selected("player", animate=True)
+        self._tabs.set_selected("player", animate=False)
         self._stack.setCurrentIndex(0)
+        self._local.play_track(track, queue=queue if queue is not None else [track])
+        self._sync_popup_height()
+        QTimer.singleShot(0, self._sync_popup_height)
 
     def _add_recently_played(
         self,
@@ -381,7 +428,7 @@ class MediaPopup(MacPopup):
             return
         hdr = QHBoxLayout()
         hdr.setContentsMargins(2, 2, 2, 0)
-        hdr.addWidget(_lbl(header_text, self.tokens.fg_muted, 9, bold=True))
+        hdr.addWidget(_lbl(header_text, self.tokens.fg_muted, 11, bold=True))
         hdr.addStretch()
         if external_playing and self._svc is not None:
             stop_lbl = f"Pause {external_app}" if external_app else "Pause"
@@ -389,7 +436,7 @@ class MediaPopup(MacPopup):
             stop_btn.setCursor(Qt.CursorShape.PointingHandCursor)
             stop_btn.setStyleSheet(
                 f"QPushButton {{ background: {self.tokens.tile_bg}; color: {self.tokens.fg}; border: none;"
-                f" border-radius: 6px; padding: 2px 8px; font-size: 9px; font-weight: 600; }}"
+                f" border-radius: 6px; padding: 2px 8px; font-size: 11px; font-weight: 600; }}"
                 f"QPushButton:hover {{ background: {self.tokens.tile_bg_hover}; }}"
             )
             stop_btn.clicked.connect(self._svc.pause)
@@ -462,7 +509,8 @@ class MediaPopup(MacPopup):
         else:
             self._populate_local_tab()
             self._stack.setCurrentIndex(2)
-        self.adjustSize()
+        self._sync_popup_height()
+        QTimer.singleShot(0, self._sync_popup_height)
 
     def _on_queue_changed(self) -> None:
         if sip.isdeleted(self):
@@ -478,7 +526,7 @@ class MediaPopup(MacPopup):
             self._search_inp.clear()
             _clear_box(self._results_box)
             self._result_thumb_labels.clear()
-            self.adjustSize()
+            self._sync_popup_height()
             event.accept()
             return
         if not self._search_inp.hasFocus():
@@ -516,7 +564,7 @@ class MediaPopup(MacPopup):
             self._local_search_timer.stop()
             _clear_box(self._results_box)
             self._result_thumb_labels.clear()
-            self.adjustSize()
+            self._sync_popup_height()
             return
         # Debounced local match preview while typing (YouTube runs on Enter)
         self._local_search_timer.start()
@@ -715,6 +763,7 @@ class MediaPopup(MacPopup):
         self._play_btn = None
         self._art_lbl = None
         self._sub_lbl = None
+        self._src_badge = None
         self._eq_bars = None
         self._error_box = None
         self._rendered_track_key = None
@@ -766,7 +815,42 @@ class MediaPopup(MacPopup):
 
         # Recently Played quick resume
         self._add_recently_played(max_items=4, header_text="RECENTLY PLAYED")
-        self.adjustSize()
+        self._sync_popup_height()
+        QTimer.singleShot(0, self._sync_popup_height)
+
+    @staticmethod
+    def _source_badge_text(state) -> str:
+        raw_src = state.app_name or ""
+        if state.app_id == "winbar_yt" and ("loading" in raw_src.lower() or "buffering" in raw_src.lower()):
+            return "YouTube"
+        return raw_src.split()[0][:12] if raw_src else ""
+
+    def _patch_active_state(self, state, has_dur: bool) -> None:
+        if self._sub_lbl is not None and not sip.isdeleted(self._sub_lbl):
+            sub_txt = state.artist or state.app_name or "Media"
+            self._sub_lbl.setText(_elide(sub_txt, 146, 11))
+            self._sub_lbl.setToolTip(f"{state.artist} · {state.app_name}" if state.artist else sub_txt)
+        if self._src_badge is not None and not sip.isdeleted(self._src_badge):
+            src_txt = self._source_badge_text(state)
+            self._src_badge.setText(src_txt)
+            self._src_badge.setVisible(bool(src_txt))
+        if self._eq_bars is not None and not sip.isdeleted(self._eq_bars):
+            self._eq_bars.set_playing(state.is_playing)
+        if self._play_btn is not None and not sip.isdeleted(self._play_btn):
+            play_fg = "#09090B" if self.tokens.is_dark else "#FFFFFF"
+            self._play_btn.setIcon(render_svg_icon("transport_pause" if state.is_playing else "transport_play", play_fg, 20))
+        if state.thumbnail_bytes and self._art_lbl is not None and not sip.isdeleted(self._art_lbl):
+            art_changed = self._thumb_cache_key != state.track_key
+            self._thumb_cache_key = state.track_key
+            self._thumb_cache_pm = render_album_art_pixmap(state.thumbnail_bytes, self.tokens.fg, size=60, radius=10, dpr=2.0)
+            self._art_lbl.setPixmap(self._thumb_cache_pm)
+            if art_changed:
+                fade_widget_in(self._art_lbl, 160)
+            if art_changed and self._reactive_tint:
+                self.set_ambient_color(extract_dominant_color(state.thumbnail_bytes))
+        if has_dur:
+            self._on_progress(state.position, state.duration)
+        self._sync_popup_height()
 
     def _on_state(self, state) -> None:
         if sip.isdeleted(self):
@@ -793,20 +877,7 @@ class MediaPopup(MacPopup):
             and self._rendered_err == is_err
             and self._rendered_ext_history == has_ext_history
         ):
-            if self._sub_lbl is not None and not sip.isdeleted(self._sub_lbl):
-                sub_txt = f"{state.artist} · {state.app_name}" if state.artist else (state.app_name or "Media")
-                self._sub_lbl.setText(_elide(sub_txt, 215, 11))
-            if self._eq_bars is not None and not sip.isdeleted(self._eq_bars):
-                self._eq_bars.set_playing(state.is_playing)
-            if self._play_btn is not None and not sip.isdeleted(self._play_btn):
-                self._play_btn.setIcon(render_svg_icon("transport_pause" if state.is_playing else "transport_play", self.tokens.fg, 24))
-            if state.thumbnail_bytes and self._art_lbl is not None and not sip.isdeleted(self._art_lbl):
-                self._thumb_cache_key = state.track_key
-                self._thumb_cache_pm = render_album_art_pixmap(state.thumbnail_bytes, self.tokens.fg, size=68, radius=10, dpr=2.0)
-                self._art_lbl.setPixmap(self._thumb_cache_pm)
-                self.set_ambient_color(extract_dominant_color(state.thumbnail_bytes))
-            if has_dur:
-                self._on_progress(state.position, state.duration)
+            self._patch_active_state(state, has_dur)
             return
 
         self._reset_player_refs()
@@ -828,44 +899,71 @@ class MediaPopup(MacPopup):
                 pill.setStyleSheet(
                     f"QPushButton {{ background: {'#3E3E41' if active else self.tokens.tile_bg};"
                     f" color: {self.tokens.fg}; border: none; border-radius: 6px;"
-                    f" padding: 3px 9px; font-size: 10px; font-weight: {'600' if active else '400'}; }}"
+                    f" padding: 3px 9px; font-size: 11px; font-weight: {'600' if active else '400'}; }}"
                 )
                 pill.clicked.connect(lambda _, a=aid: self._svc.select_session(a) if self._svc else None)
                 sw.addWidget(pill)
             sw.addStretch()
             self._player_box.addLayout(sw)
 
-        # Hero Card: 68x68 art + bold title + artist/source + equalizer + open-in-browser
-        hero = GlassCard(self.tokens, radius=13)
+        # Elevated Hero Card: fixed compact height so it never stretches after empty/search views
+        hero = GlassCard(self.tokens, radius=14, elevated=True)
+        hero.setFixedHeight(86)
         hdr = QHBoxLayout(hero)
-        hdr.setContentsMargins(10, 10, 10, 10)
+        hdr.setContentsMargins(12, 12, 10, 12)
         hdr.setSpacing(12)
 
         if self._thumb_cache_key != state.track_key or self._thumb_cache_pm is None:
             self._thumb_cache_key = state.track_key
-            self._thumb_cache_pm = render_album_art_pixmap(state.thumbnail_bytes, self.tokens.fg, size=68, radius=10, dpr=2.0)
-            self.set_ambient_color(extract_dominant_color(state.thumbnail_bytes) if state.thumbnail_bytes else None)
+            self._thumb_cache_pm = render_album_art_pixmap(state.thumbnail_bytes, self.tokens.fg, size=60, radius=10, dpr=2.0)
+            self.set_ambient_color(
+                extract_dominant_color(state.thumbnail_bytes)
+                if self._reactive_tint and state.thumbnail_bytes else None
+            )
 
         art_lbl = QLabel()
-        art_lbl.setFixedSize(68, 68)
+        art_lbl.setFixedSize(60, 60)
         art_lbl.setPixmap(self._thumb_cache_pm)
         art_lbl.setStyleSheet("background: transparent;")
         self._art_lbl = art_lbl
         hdr.addWidget(art_lbl)
 
         meta = QVBoxLayout()
-        meta.setSpacing(3)
+        meta.setSpacing(4)
         meta.addStretch()
-        meta.addWidget(_lbl(_elide(state.title or "Unknown Title", 200, 13, bold=True), self.tokens.fg, 13, bold=True))
-        sub_txt = f"{state.artist} · {state.app_name}" if state.artist else (state.app_name or "Media")
-        sub_lbl = _lbl(_elide(sub_txt, 200, 11), self.tokens.fg_muted, 11)
+        full_title = state.title or "Unknown Title"
+        title_lbl = _lbl(_elide(full_title, 206, 13, bold=True), self.tokens.fg, 13, bold=True)
+        title_lbl.setToolTip(full_title)
+        meta.addWidget(title_lbl)
+
+        src_row = QHBoxLayout()
+        src_row.setContentsMargins(0, 0, 0, 0)
+        src_row.setSpacing(6)
+        sub_txt = state.artist or state.app_name or "Media"
+        sub_lbl = _lbl(_elide(sub_txt, 146, 11), self.tokens.fg_muted, 11)
+        sub_lbl.setToolTip(f"{state.artist} · {state.app_name}" if state.artist else sub_txt)
         self._sub_lbl = sub_lbl
-        meta.addWidget(sub_lbl)
+        src_row.addWidget(sub_lbl)
+        if state.app_name:
+            raw_src = state.app_name
+            if state.app_id == "winbar_yt" and ("loading" in raw_src.lower() or "buffering" in raw_src.lower()):
+                src_txt = "YouTube"
+            else:
+                src_txt = raw_src.split()[0][:12]
+            src_badge = _lbl(src_txt, self.tokens.fg_muted, 11)
+            src_badge.setStyleSheet(
+                f"color: {self.tokens.fg_muted}; background: {self.tokens.tile_bg};"
+                " border-radius: 5px; padding: 1px 6px;"
+            )
+            self._src_badge = src_badge
+            src_row.addWidget(src_badge)
+        src_row.addStretch()
+        meta.addLayout(src_row)
 
         status_row = QHBoxLayout()
-        status_row.setSpacing(6)
+        status_row.setSpacing(8)
         eq = EqualizerBars(self.tokens, bar_count=3, width=12, height=11)
-        eq.set_color(self.tokens.fg)
+        eq.set_color("#E4E4E7" if self.tokens.is_dark else "#1D1D1F")
         eq.set_playing(state.is_playing)
         self._eq_bars = eq
         status_row.addWidget(eq)
@@ -890,6 +988,7 @@ class MediaPopup(MacPopup):
         # Dismiss (×) button: clears current song from bar without touching Recently Played
         dismiss_col = QVBoxLayout()
         dismiss_col.setContentsMargins(0, 0, 0, 0)
+        dismiss_col.setSpacing(6)
         dismiss_btn = QPushButton()
         dismiss_col_hex = "#AEAEB2" if self.tokens.is_dark else "#6E6E73"
         dismiss_btn.setIcon(render_svg_icon("close_x", dismiss_col_hex, 12))
@@ -910,7 +1009,7 @@ class MediaPopup(MacPopup):
             self._reset_player_refs()
             self._rendered_mode = ""
             self._render_empty()
-            self.adjustSize()
+            self._sync_popup_height()
 
         dismiss_btn.clicked.connect(_do_dismiss)
         dismiss_col.addWidget(dismiss_btn)
@@ -921,7 +1020,7 @@ class MediaPopup(MacPopup):
             more_btn.setCursor(Qt.CursorShape.PointingHandCursor)
             more_btn.setStyleSheet(
                 f"QPushButton {{ background: transparent; color: {'#AEAEB2' if self.tokens.is_dark else '#6E6E73'};"
-                f" border: none; border-radius: 6px; font-size: 13px; }}"
+                f" border: none; border-radius: 6px; font-size: 13px; padding: 0px; }}"
                 f"QPushButton:hover {{ background: {self.tokens.pill_hover}; }}"
             )
 
@@ -941,6 +1040,8 @@ class MediaPopup(MacPopup):
                 slp_menu = menu.addMenu(f"Sleep Timer ({self._local.sleep_timer_label})")
                 for label, val in (("Off", 0), ("15 min", 15), ("30 min", 30), ("60 min", 60), ("End of track", "end")):
                     slp_menu.addAction(label, lambda v=val: self._local.set_sleep_timer(v))
+                for popup_menu in (menu, spd_menu, slp_menu):
+                    style_popup_menu(popup_menu, self.tokens)
                 menu.exec(more_btn.mapToGlobal(more_btn.rect().bottomLeft()))
 
             more_btn.clicked.connect(_open_more)
@@ -988,10 +1089,10 @@ class MediaPopup(MacPopup):
             self._player_box.addWidget(sb)
 
             tr = QHBoxLayout()
-            el = _lbl(format_duration(state.position), self.tokens.fg_muted, 10)
-            hv_lbl = _lbl("", self.tokens.fg, 10, bold=True)
+            el = _lbl(format_duration(state.position), self.tokens.fg_muted, 11)
+            hv_lbl = _lbl("", self.tokens.fg, 11, bold=True)
             hv_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            tot = _lbl(format_duration(state.duration), self.tokens.fg_muted, 10)
+            tot = _lbl(format_duration(state.duration), self.tokens.fg_muted, 11)
             sb.hover_time_changed.connect(hv_lbl.setText)
             self._elapsed_lbl = el
             self._hover_time_lbl = hv_lbl
@@ -1020,6 +1121,7 @@ class MediaPopup(MacPopup):
             b.setStyleSheet(
                 f"QPushButton {{ background: transparent; border: none; border-radius: {dim // 2}px; }}"
                 f"QPushButton:hover {{ background: {self.tokens.pill_hover}; }}"
+                f"QPushButton:focus {{ border: 2px solid {self.tokens.focus_ring}; }}"
             )
             b.clicked.connect(on_click)
             return b
@@ -1028,16 +1130,21 @@ class MediaPopup(MacPopup):
         shuf_on = self._local.is_shuffle if is_local else False
         rep_mode = self._local.repeat_mode if is_local else "off"
 
-        shuf_btn = _icon_btn("shuffle", 16, 32, lambda: self._toggle_shuffle(shuf_btn), active=shuf_on, tip="Shuffle")
-        prev_btn = _icon_btn("media_prev", 21, 38, lambda: ctrl_src.prev_track() if ctrl_src else send_media_key(VK_MEDIA_PREV_TRACK), tip="Previous")
-        play_btn = _icon_btn("transport_pause" if state.is_playing else "transport_play", 24, 46, lambda: ctrl_src.toggle_play_pause() if ctrl_src else send_media_key(VK_MEDIA_PLAY_PAUSE), tip="Play / Pause")
+        shuf_btn = _icon_btn("shuffle", 15, 32, lambda: self._toggle_shuffle(shuf_btn), active=shuf_on, tip="Shuffle")
+        prev_btn = _icon_btn("media_prev", 20, 36, lambda: ctrl_src.prev_track() if ctrl_src else send_media_key(VK_MEDIA_PREV_TRACK), tip="Previous")
+        play_fg = "#09090B" if self.tokens.is_dark else "#FFFFFF"
+        play_bg = "#FAFAFA" if self.tokens.is_dark else "#1D1D1F"
+        play_hv = "#E4E4E7" if self.tokens.is_dark else "#3A3A3C"
+        play_btn = _icon_btn("transport_pause" if state.is_playing else "transport_play", 20, 44, lambda: ctrl_src.toggle_play_pause() if ctrl_src else send_media_key(VK_MEDIA_PLAY_PAUSE), tip="Play / Pause")
+        play_btn.setIcon(render_svg_icon("transport_pause" if state.is_playing else "transport_play", play_fg, 20))
         play_btn.setStyleSheet(
-            f"QPushButton {{ background: {self.tokens.tile_bg}; border: none; border-radius: 23px; }}"
-            f"QPushButton:hover {{ background: {self.tokens.tile_bg_hover}; }}"
+            f"QPushButton {{ background: {play_bg}; border: none; border-radius: 22px; }}"
+            f"QPushButton:hover {{ background: {play_hv}; }}"
+            f"QPushButton:focus {{ border: 1.5px solid {self.tokens.fg_muted}; }}"
         )
-        next_btn = _icon_btn("media_next", 21, 38, lambda: ctrl_src.next_track() if ctrl_src else send_media_key(VK_MEDIA_NEXT_TRACK), tip="Next")
+        next_btn = _icon_btn("media_next", 20, 36, lambda: ctrl_src.next_track() if ctrl_src else send_media_key(VK_MEDIA_NEXT_TRACK), tip="Next")
         rep_ic = "repeat_one" if rep_mode == "one" else "repeat"
-        rep_btn = _icon_btn(rep_ic, 16, 32, lambda: self._cycle_repeat(rep_btn), active=(rep_mode != "off"), tip=f"Repeat: {rep_mode.title()}")
+        rep_btn = _icon_btn(rep_ic, 15, 32, lambda: self._cycle_repeat(rep_btn), active=(rep_mode != "off"), tip=f"Repeat: {rep_mode.title()}")
         self._play_btn = play_btn
 
         if is_local:
@@ -1050,16 +1157,33 @@ class MediaPopup(MacPopup):
         ctrl.addStretch()
         self._player_box.addLayout(ctrl)
 
-        # Compact independent Music Volume slider (only for BuiltInMusicPlayer)
+        # Sleek 26px Bento Volume Pill (only for BuiltInMusicPlayer)
         if is_local and self._local is not None:
             v_row = QHBoxLayout()
             v_row.setSpacing(8)
             cur_v = self._local.get_volume()
-            v_sl = CapsuleSlider(cur_v, 0, 100, self.tokens, icon_name="volume_mute" if cur_v == 0 else "volume_high", height=20)
-            v_lbl = _lbl(f"{cur_v}%", self.tokens.fg_muted, 10)
-            v_lbl.setFixedWidth(30)
+            mute_btn = QPushButton()
+            mute_btn.setFixedSize(28, 28)
+            mute_btn.setIcon(render_svg_icon("volume_mute" if cur_v == 0 else "volume_high", self.tokens.fg_muted, 14))
+            mute_btn.setIconSize(QSize(14, 14))
+            mute_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            mute_btn.setStyleSheet(
+                f"QPushButton {{ background: {self.tokens.surface_card}; border: 1px solid {self.tokens.border_subtle}; border-radius: 14px; }}"
+                f"QPushButton:hover {{ background: {self.tokens.tile_bg_hover}; }}"
+            )
+            v_sl = CapsuleSlider(cur_v, 0, 100, self.tokens, icon_name=None, height=26, flat_pill=True)
+            v_lbl = _lbl(f"{cur_v}%", self.tokens.fg_muted, 11)
+            v_lbl.setFixedWidth(34)
             v_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-            v_sl.valueChanged.connect(lambda v: (self._local.set_volume(v), v_lbl.setText(f"{v}%"), v_sl.set_icon("volume_mute" if v == 0 else "volume_high")))
+
+            def _apply_vol(v: int) -> None:
+                self._local.set_volume(v)
+                v_lbl.setText(f"{v}%")
+                mute_btn.setIcon(render_svg_icon("volume_mute" if v == 0 else "volume_high", self.tokens.fg_muted, 14))
+
+            v_sl.valueChanged.connect(_apply_vol)
+            mute_btn.clicked.connect(lambda: v_sl.setValue(0 if self._local.get_volume() > 0 else 80))
+            v_row.addWidget(mute_btn)
             v_row.addWidget(v_sl, 1)
             v_row.addWidget(v_lbl)
             self._player_box.addLayout(v_row)
@@ -1075,7 +1199,8 @@ class MediaPopup(MacPopup):
                 external_app=state.app_name or "",
             )
 
-        self.adjustSize()
+        self._sync_popup_height()
+        QTimer.singleShot(0, self._sync_popup_height)
 
     def _toggle_shuffle(self, btn: QPushButton) -> None:
         if self._local is None:
@@ -1103,12 +1228,12 @@ class MediaPopup(MacPopup):
             return
 
         hdr = QHBoxLayout()
-        hdr.addWidget(_lbl(f"UP NEXT  ({len(self._local.queue)})", self.tokens.fg_muted, 9, bold=True))
+        hdr.addWidget(_lbl(f"UP NEXT  ({len(self._local.queue)})", self.tokens.fg_muted, 11, bold=True))
         hdr.addStretch()
         clr = QPushButton("Clear")
         clr.setCursor(Qt.CursorShape.PointingHandCursor)
         clr.setStyleSheet(
-            f"QPushButton {{ background: transparent; color: {self.tokens.accent_red}; border: none; font-size: 10px; font-weight: 600; }}"
+            f"QPushButton {{ background: transparent; color: {self.tokens.accent_red}; border: none; font-size: 11px; font-weight: 600; }}"
         )
         clr.clicked.connect(lambda: (self._local.clear_queue(), self._populate_queue_tab()))
         hdr.addWidget(clr)
@@ -1168,14 +1293,14 @@ class MediaPopup(MacPopup):
             return
 
         hdr = QHBoxLayout()
-        hdr.addWidget(_lbl(f"LIBRARY  ({len(tracks)} of {len(all_tracks)})", self.tokens.fg_muted, 9, bold=True))
+        hdr.addWidget(_lbl(f"LIBRARY  ({len(tracks)} of {len(all_tracks)})", self.tokens.fg_muted, 11, bold=True))
         hdr.addStretch()
         shuf = QPushButton("  Shuffle All")
         shuf.setIcon(render_svg_icon("shuffle", self.tokens.fg, 11))
         shuf.setCursor(Qt.CursorShape.PointingHandCursor)
         shuf.setStyleSheet(
             f"QPushButton {{ background: {self.tokens.tile_bg}; color: {self.tokens.fg}; border: none;"
-            f" border-radius: 6px; padding: 3px 8px; font-size: 10px; font-weight: 600; }}"
+            f" border-radius: 6px; padding: 3px 8px; font-size: 11px; font-weight: 600; }}"
             f"QPushButton:hover {{ background: {self.tokens.tile_bg_hover}; }}"
         )
         shuf.clicked.connect(lambda: (self._svc.pause() if (self._svc is not None and self._svc.state.is_playing) else None, self._local.shuffle_play_list(all_tracks) if self._local else None, self._tabs.set_selected("player", animate=True), self._stack.setCurrentIndex(0)))

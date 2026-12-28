@@ -6,27 +6,58 @@ import ctypes
 
 from PyQt6.QtCore import QEasingCurve, QEvent, QParallelAnimationGroup, QPoint, QPointF, QPropertyAnimation, QRect, QRectF, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (
+    QBrush,
     QColor,
     QCursor,
     QFont,
     QGuiApplication,
+    QLinearGradient,
     QPainter,
     QPainterPath,
     QPen,
     QRadialGradient,
 )
-from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLabel, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLabel, QMenu, QVBoxLayout, QWidget
 
 from winbar.appbar import apply_acrylic_blur, set_window_rounded_region
-from winbar.theme import MacThemeTokens, RADIUS_POPUP
+from winbar.theme import (
+    MacThemeTokens,
+    POPUP_GAP,
+    POPUP_PADDING,
+    RADIUS_CONTROL,
+    RADIUS_POPUP,
+    glass_scrim_alpha,
+    qcolor,
+)
 from winbar.ui.motion import animate_height, scaled_ms
+from winbar.ui import styles as ui_styles
 
-_user32 = ctypes.windll.user32
+_user32 = ctypes.WinDLL("user32")
 _user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
 _user32.GetAsyncKeyState.restype = ctypes.c_short
 
 VK_LBUTTON = 0x01
 VK_RBUTTON = 0x02
+
+
+def style_popup_menu(menu: QMenu, tokens: MacThemeTokens) -> None:
+    """Use the popup palette for compact menus and their submenus."""
+    r, g, b = tokens.popup_bg_rgb
+    menu.setStyleSheet(f"""
+        QMenu {{
+            background: rgb({r}, {g}, {b});
+            color: {tokens.fg};
+            border: 1px solid {tokens.border_strong};
+            padding: 4px;
+        }}
+        QMenu::item {{
+            padding: 6px 24px;
+            border-radius: {RADIUS_CONTROL}px;
+        }}
+        QMenu::item:selected {{ background: {tokens.pill_hover}; }}
+        QMenu::item:disabled {{ color: {tokens.text_disabled}; }}
+        QMenu::separator {{ background: {tokens.divider}; height: 1px; margin: 4px 8px; }}
+    """)
 
 
 class MacPopup(QWidget):
@@ -45,6 +76,10 @@ class MacPopup(QWidget):
         self.tokens = theme_tokens
         self._radius = RADIUS_POPUP
         self._enable_blur = enable_blur
+        self._glass_opacity: float | None = None
+        self._glass_blur: int | None = None
+        self._rounded_applied = False
+        self._suspend_dismiss = False
         self._shadow_pad = 0 if enable_blur else 12
         self._ambient_hex: str | None = None
         self._anim_group: QParallelAnimationGroup | None = None
@@ -55,20 +90,23 @@ class MacPopup(QWidget):
         self._prev_btn_down = False
         self._end_pos = QPoint()
 
-        self.setWindowFlags(
+        flags = (
             Qt.WindowType.Tool
             | Qt.WindowType.FramelessWindowHint
-            | Qt.WindowType.NoDropShadowWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
         )
+        if not enable_blur:
+            flags |= Qt.WindowType.NoDropShadowWindowHint
+        self.setWindowFlags(flags)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self.setFixedWidth(width + self._shadow_pad * 2)
 
         sp = self._shadow_pad
         self._root_layout = QVBoxLayout(self)
-        self._root_layout.setContentsMargins(sp + 14, sp + 14, sp + 14, sp + 14)
-        self._root_layout.setSpacing(10)
+        self._root_layout.setContentsMargins(sp + POPUP_PADDING, sp + POPUP_PADDING, sp + POPUP_PADDING, sp + POPUP_PADDING)
+        self._root_layout.setSpacing(POPUP_GAP)
 
         self._outside_timer = QTimer(self)
         self._outside_timer.setInterval(30)
@@ -83,34 +121,42 @@ class MacPopup(QWidget):
             self._ambient_hex = hex_color
             self.update()
 
+    def set_glass_params(self, opacity: float, blur_strength: int) -> None:
+        """Match popup Acrylic tint & blur dynamically to the top bar settings."""
+        self._glass_opacity = max(0.05, min(1.0, float(opacity)))
+        self._glass_blur = max(0, min(100, int(blur_strength)))
+        if self._enable_blur and self.isVisible():
+            screen = QGuiApplication.screenAt(self.pos()) or QGuiApplication.primaryScreen()
+            self._apply_backdrop(screen)
+        self.update()
+
     def apply_theme(self, tokens: MacThemeTokens) -> None:
         self.tokens = tokens
+        if self._enable_blur and self.isVisible():
+            screen = QGuiApplication.screenAt(self.pos()) or QGuiApplication.primaryScreen()
+            self._apply_backdrop(screen)
         self.update()
 
     def add_divider(self) -> QFrame:
         line = QFrame()
         line.setFixedHeight(1)
-        line.setStyleSheet(f"background: {self.tokens.divider}; border: none;")
+        line.setStyleSheet(ui_styles.divider_style(self.tokens))
         self._root_layout.addWidget(line)
         return line
 
     def add_header(self, title: str, badge_text: str | None = None) -> QHBoxLayout:
+        from winbar.theme import FONT_CAPTION, FONT_TITLE, make_ui_font
+
         row = QHBoxLayout()
         row.setContentsMargins(0, 0, 0, 0)
         lbl = QLabel(title)
-        f = QFont()
-        f.setPixelSize(13)
-        f.setWeight(QFont.Weight.DemiBold)
-        lbl.setFont(f)
+        lbl.setFont(make_ui_font(None, FONT_TITLE, QFont.Weight.DemiBold))
         lbl.setStyleSheet(f"color: {self.tokens.fg}; background: transparent;")
         row.addWidget(lbl)
         row.addStretch()
         if badge_text:
             badge = QLabel(badge_text)
-            bf = QFont()
-            bf.setPixelSize(10)
-            bf.setWeight(QFont.Weight.DemiBold)
-            badge.setFont(bf)
+            badge.setFont(make_ui_font(None, FONT_CAPTION, QFont.Weight.DemiBold))
             badge.setStyleSheet(
                 f"color: {self.tokens.fg_muted}; background: {self.tokens.tile_bg};"
                 f" border-radius: 6px; padding: 2px 7px;"
@@ -143,11 +189,14 @@ class MacPopup(QWidget):
         path = QPainterPath()
         path.addRoundedRect(card, self._radius, self._radius)
 
-        # Neutral calm macOS dark/light surface (only draw ambient glow if explicitly requested)
+        # Minimal painted scrim so WCA Acrylic delivers pure deep obsidian frosted glass
         r, g, b = t.popup_bg_rgb
-        alpha_top = 0.78 if self._enable_blur else t.popup_alpha
+        blur_active = self._enable_blur and (self._glass_blur is None or self._glass_blur > 0)
+        eff_op = 0.18 if self._glass_opacity is None else self._glass_opacity
+        eff_blur = (100 if self._glass_blur is None else self._glass_blur) if blur_active else 0
+        alpha_base = glass_scrim_alpha(eff_op, eff_blur, is_dark=t.is_dark)
         bg = QColor(r, g, b)
-        bg.setAlphaF(alpha_top)
+        bg.setAlphaF(max(0.0, min(0.96, alpha_base)))
         p.fillPath(path, bg)
 
         glow_hex = self._ambient_hex or t.ambient_glow
@@ -162,22 +211,35 @@ class MacPopup(QWidget):
             p.fillRect(card, rg)
             p.restore()
 
-        # Outer crisp border + faint inner glass specular bevel (zero neon look)
-        outer_border = QColor(255, 255, 255, 32) if t.is_dark else QColor(0, 0, 0, 26)
+        # Almost-invisible edge rim matching deep obsidian frosted glass
+        outer_border = QColor(255, 255, 255, 11 if blur_active else 26) if t.is_dark else QColor(0, 0, 0, 14 if blur_active else 24)
         p.setPen(QPen(outer_border, 1.0))
         p.drawPath(path)
-        inner = QPainterPath()
-        inner.addRoundedRect(card.adjusted(1.0, 1.0, -1.0, -1.0), max(2.0, self._radius - 1.0), max(2.0, self._radius - 1.0))
-        bevel = QColor(255, 255, 255, 16) if t.is_dark else QColor(255, 255, 255, 115)
-        p.setPen(QPen(bevel, 1.0))
-        p.drawPath(inner)
+        if not blur_active:
+            inner = QPainterPath()
+            inner.addRoundedRect(card.adjusted(1.0, 1.0, -1.0, -1.0), max(2.0, self._radius - 1.0), max(2.0, self._radius - 1.0))
+            highlight = qcolor(t.specular_top)
+            highlight.setAlpha(28 if t.is_dark else 100)
+            clear = QColor(highlight)
+            clear.setAlpha(0)
+            rim = QLinearGradient(card.left(), card.top(), card.left(), card.bottom())
+            rim.setColorAt(0.0, highlight)
+            rim.setColorAt(0.55, clear)
+            p.setPen(QPen(QBrush(rim), 1.0))
+            p.drawPath(inner)
         p.end()
 
     def smooth_adjust_size(self, duration_ms: int = 150) -> None:
-        """Smoothly animate popup height when async content arrives (respects reduced motion)."""
-        self.layout().activate() if self.layout() is not None else None
+        """Resize cleanly when async content arrives (avoids DWM Acrylic swapchain stutter)."""
+        if self.layout() is not None:
+            self.layout().activate()
         target_h = max(self.minimumHeight(), self.sizeHint().height())
-        if not self.isVisible() or abs(self.height() - target_h) < 4 or scaled_ms(duration_ms) <= 0:
+        if (
+            self._enable_blur
+            or not self.isVisible()
+            or abs(self.height() - target_h) < 4
+            or scaled_ms(duration_ms) <= 0
+        ):
             self.adjustSize()
             return
         animate_height(self, target_h, duration_ms=duration_ms)
@@ -195,29 +257,30 @@ class MacPopup(QWidget):
                 pass
             self._anim_group = None
 
-    def _animate_open(self, start_pos: QPoint, end_pos: QPoint, open_ms: int = 220) -> None:
-        """Silky macOS-style synced glide + fade open animation (OutQuint momentum, zero bounce)."""
+    def _animate_open(self, start_pos: QPoint, end_pos: QPoint, open_ms: int = 165) -> None:
+        """Crisp zero-lag open transition (OutExpo momentum, zero bounce, zero Acrylic stall)."""
         self._stop_anims()
         dur_p = scaled_ms(open_ms)
-        dur_o = scaled_ms(int(open_ms * 0.78))
+        dur_o = scaled_ms(int(open_ms * 0.80))
         if dur_p <= 0 or dur_o <= 0:
             self.move(end_pos)
             self.setWindowOpacity(1.0)
             return
         group = QParallelAnimationGroup(self)
-        anim_o = QPropertyAnimation(self, b"windowOpacity", group)
-        anim_o.setDuration(dur_o)
-        anim_o.setStartValue(0.0)
-        anim_o.setEndValue(1.0)
-        anim_o.setEasingCurve(QEasingCurve.Type.OutCubic)
+        # On Windows 11, animating windowOpacity < 1.0 breaks DWM Acrylic (turns black).
+        if not self._enable_blur:
+            anim_o = QPropertyAnimation(self, b"windowOpacity", group)
+            anim_o.setDuration(dur_o)
+            anim_o.setStartValue(0.0)
+            anim_o.setEndValue(1.0)
+            anim_o.setEasingCurve(QEasingCurve.Type.OutCubic)
+            group.addAnimation(anim_o)
 
         anim_p = QPropertyAnimation(self, b"pos", group)
         anim_p.setDuration(dur_p)
         anim_p.setStartValue(start_pos)
         anim_p.setEndValue(end_pos)
-        anim_p.setEasingCurve(QEasingCurve.Type.OutQuint)
-
-        group.addAnimation(anim_o)
+        anim_p.setEasingCurve(QEasingCurve.Type.OutExpo)
         group.addAnimation(anim_p)
         self._anim_group = group
 
@@ -231,6 +294,8 @@ class MacPopup(QWidget):
     def _check_outside_click(self) -> None:
         if self._closing or not self.isVisible():
             self._outside_timer.stop()
+            return
+        if self._suspend_dismiss:
             return
         down = bool((_user32.GetAsyncKeyState(VK_LBUTTON) & 0x8000) or (_user32.GetAsyncKeyState(VK_RBUTTON) & 0x8000))
         if down and not self._prev_btn_down:
@@ -264,7 +329,7 @@ class MacPopup(QWidget):
             target_y = min(target_y, max_y)
         target_y = max(geo.top() + 2 - sp, target_y)
         end_pos = QPoint(target_x, target_y)
-        start_pos = QPoint(target_x, target_y - 12)
+        start_pos = QPoint(target_x, target_y - (8 if self._enable_blur else 12))
         self._end_pos = end_pos
 
         self._stop_anims()
@@ -272,15 +337,13 @@ class MacPopup(QWidget):
         self._animating_out = False
         self._allow_immediate_close = False
 
-        dur_open = scaled_ms(220)
+        dur_open = scaled_ms(165)
         self.move(start_pos if dur_open > 0 else end_pos)
-        self.setWindowOpacity(0.0 if dur_open > 0 else 1.0)
+        if not self._enable_blur:
+            self.setWindowOpacity(0.0 if dur_open > 0 else 1.0)
+        # Apply rounded corners + Acrylic before show() so frame 1 never flashes unblurred.
+        self._apply_backdrop(screen)
         self.show()
-        if self._enable_blur:
-            hwnd = int(self.winId())
-            dpr = float(screen.devicePixelRatio()) if screen else 1.0
-            set_window_rounded_region(hwnd, self.width(), self.height(), self._radius, dpr)
-            apply_acrylic_blur(hwnd, self.tokens.popup_bg_rgb, 0.56, 75)
         self.raise_()
         self.activateWindow()
 
@@ -288,7 +351,19 @@ class MacPopup(QWidget):
             (_user32.GetAsyncKeyState(VK_LBUTTON) & 0x8000) or (_user32.GetAsyncKeyState(VK_RBUTTON) & 0x8000)
         )
         self._outside_timer.start()
-        self._animate_open(start_pos, end_pos, open_ms=220)
+        self._animate_open(start_pos, end_pos, open_ms=165)
+
+    def _apply_backdrop(self, screen) -> None:
+        if not self._enable_blur:
+            return
+        hwnd = int(self.winId())
+        if not self._rounded_applied:
+            dpr = float(screen.devicePixelRatio()) if screen else 1.0
+            set_window_rounded_region(hwnd, self.width(), self.height(), self._radius, dpr)
+            self._rounded_applied = True
+        blur = 100 if self._glass_blur is None else self._glass_blur
+        tint = self.tokens.popup_blur_alpha if self._glass_opacity is None else self._glass_opacity
+        apply_acrylic_blur(hwnd, self.tokens.popup_bg_rgb, tint, blur)
 
     def keyPressEvent(self, event) -> None:  # type: ignore[override]
         if event.key() == Qt.Key.Key_Escape:
@@ -299,13 +374,21 @@ class MacPopup(QWidget):
 
     def resizeEvent(self, event) -> None:  # type: ignore[override]
         super().resizeEvent(event)
-        if self._enable_blur and self.isVisible():
+        # DWM DWMWCP_ROUND tracks window resizes automatically in hardware; avoid flushing SetWindowRgn per frame.
+        if self._enable_blur and self.isVisible() and not self._rounded_applied:
             screen = QGuiApplication.screenAt(self.pos()) or QGuiApplication.primaryScreen()
             dpr = float(screen.devicePixelRatio()) if screen else 1.0
             set_window_rounded_region(int(self.winId()), self.width(), self.height(), self._radius, dpr)
+            self._rounded_applied = True
 
     def changeEvent(self, event) -> None:  # type: ignore[override]
-        if event.type() == QEvent.Type.ActivationChange and not self.isActiveWindow() and self.isVisible() and not self._closing:
+        if (
+            event.type() == QEvent.Type.ActivationChange
+            and not self.isActiveWindow()
+            and self.isVisible()
+            and not self._closing
+            and not self._suspend_dismiss
+        ):
             if self._anchor_rect.contains(QCursor.pos()):
                 super().changeEvent(event)
                 return
@@ -342,22 +425,22 @@ class MacPopup(QWidget):
         self._stop_anims()
         event.ignore()
 
-        dur = scaled_ms(135)
+        dur = scaled_ms(105)
         group = QParallelAnimationGroup(self)
 
-        anim_o = QPropertyAnimation(self, b"windowOpacity", group)
-        anim_o.setDuration(dur)
-        anim_o.setStartValue(self.windowOpacity())
-        anim_o.setEndValue(0.0)
-        anim_o.setEasingCurve(QEasingCurve.Type.OutCubic)
+        if not self._enable_blur:
+            anim_o = QPropertyAnimation(self, b"windowOpacity", group)
+            anim_o.setDuration(dur)
+            anim_o.setStartValue(self.windowOpacity())
+            anim_o.setEndValue(0.0)
+            anim_o.setEasingCurve(QEasingCurve.Type.OutCubic)
+            group.addAnimation(anim_o)
 
         anim_p = QPropertyAnimation(self, b"pos", group)
         anim_p.setDuration(dur)
         anim_p.setStartValue(self.pos())
-        anim_p.setEndValue(QPoint(self.pos().x(), self.pos().y() - 8))
+        anim_p.setEndValue(QPoint(self.pos().x(), self.pos().y() - 6))
         anim_p.setEasingCurve(QEasingCurve.Type.OutCubic)
-
-        group.addAnimation(anim_o)
         group.addAnimation(anim_p)
         self._anim_group = group
 

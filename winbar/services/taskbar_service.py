@@ -43,7 +43,7 @@ class _APPBARDATA(ctypes.Structure):
 
 # Dedicated WinDLL handles prevent clobbering global ctypes.windll argtypes used by appbar.py.
 _user32 = ctypes.WinDLL("user32")
-_gdi32 = ctypes.windll.gdi32
+_gdi32 = ctypes.WinDLL("gdi32")
 _shell32 = ctypes.WinDLL("shell32")
 
 _user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
