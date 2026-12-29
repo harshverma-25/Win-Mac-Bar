@@ -25,10 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{HSTRING, PCWSTR};
 
-use crate::config::schema::{
-    BarStyle, ConfigThemeMode, MediaBarStyle, MediaWheelAction, MotionPref, SpotlightHotkey,
-    WeatherUnit, WinBarConfig,
-};
+use crate::config::schema::{ConfigThemeMode, MotionPref, WinBarConfig};
 use crate::config::storage::atomic_write_text;
 use crate::error::{Result, WinBarError};
 use crate::render::anim::MotionMode;

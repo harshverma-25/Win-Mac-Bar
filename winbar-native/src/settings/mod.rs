@@ -128,7 +128,9 @@ impl SettingsPage {
 
     pub fn search_keywords(self) -> &'static str {
         match self {
-            Self::MenuBar => "menu bar widgets layout preset left right off drag order",
+            Self::MenuBar => {
+                "menu bar widgets layout preset left right off drag order tools notifications bell"
+            }
             Self::Taskbar => {
                 "taskbar alignment size auto hide search combine trim pill radius padding"
             }
@@ -137,10 +139,10 @@ impl SettingsPage {
             }
             Self::DateTime => "date time clock 24h weekday seconds format preview",
             Self::Widgets => {
-                "widgets media now playing music album art equalizer scroll battery weather clipboard spotlight"
+                "widgets media now playing music album art equalizer scroll battery weather clipboard spotlight tools screenshot notes timer pomodoro notifications dnd toast banner privacy"
             }
             Self::General => {
-                "general reserve space appbar fullscreen autostart login export import backup"
+                "general reserve space appbar fullscreen autostart login export import backup shortcut hotkey"
             }
             Self::Updates => "updates github release version check automatic",
             Self::About => "about version diagnostics memory logs config folder restore defaults",

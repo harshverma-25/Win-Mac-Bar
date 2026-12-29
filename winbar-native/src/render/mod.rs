@@ -4,6 +4,7 @@
 pub mod anim;
 pub mod cache;
 pub mod compositor;
+pub mod d2d_helpers;
 pub mod device;
 pub mod glass;
 pub mod svg;

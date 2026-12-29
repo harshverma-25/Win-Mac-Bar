@@ -158,28 +158,39 @@ pub(super) fn draw_widgets_page(
 
     let mut ry = y + ROW_H_COMPACT;
     draw_divider(dc, cx, ry, cw, c)?;
-    let ms_lbl = match state.config.media_bar_style {
-        MediaBarStyle::Full => "Full Mini-Player (Art + Song + Controls)",
-        MediaBarStyle::Compact => "Song + Visualizer",
-        MediaBarStyle::Controls => "Controls Only (Prev / Play / Next)",
-        MediaBarStyle::DynamicIcon => "Dynamic Spinning Icon",
-    };
-    let (h1, hr1) = draw_v2_combo_row(
+    let h1 = draw_segmented_pill_row(
         dc,
         text,
         cx,
         ry,
         cw,
         "Menu bar style",
-        ms_lbl,
-        COMBO_W_WIDE,
-        hovered_action == Some(&SettingsAction::CycleMediaBarStyle),
+        &[
+            (
+                "Icon",
+                state.config.media_bar_style == MediaBarStyle::DynamicIcon,
+                SettingsAction::SetMediaBarStyle(MediaBarStyle::DynamicIcon),
+            ),
+            (
+                "Ctrls",
+                state.config.media_bar_style == MediaBarStyle::Controls,
+                SettingsAction::SetMediaBarStyle(MediaBarStyle::Controls),
+            ),
+            (
+                "Compact",
+                state.config.media_bar_style == MediaBarStyle::Compact,
+                SettingsAction::SetMediaBarStyle(MediaBarStyle::Compact),
+            ),
+            (
+                "Full",
+                state.config.media_bar_style == MediaBarStyle::Full,
+                SettingsAction::SetMediaBarStyle(MediaBarStyle::Full),
+            ),
+        ],
+        hovered_action,
         c,
+        hits,
     )?;
-    hits.push(SettingsHit {
-        rect: hr1,
-        action: SettingsAction::CycleMediaBarStyle,
-    });
     ry += h1;
     for (title, sub, on, act) in [
         (
@@ -210,26 +221,29 @@ pub(super) fn draw_widgets_page(
         ry += rh;
     }
     draw_divider(dc, cx, ry, cw, c)?;
-    let mw_lbl = match state.config.media_wheel_action {
-        MediaWheelAction::Volume => "Adjust Player Volume",
-        MediaWheelAction::Skip => "Skip Next / Previous",
-    };
-    let (_, hr_mw) = draw_v2_combo_row(
+    let _ = draw_segmented_pill_row(
         dc,
         text,
         cx,
         ry,
         cw,
         "Scroll wheel action",
-        mw_lbl,
-        COMBO_W,
-        hovered_action == Some(&SettingsAction::CycleMediaWheelAction),
+        &[
+            (
+                "Volume",
+                state.config.media_wheel_action == MediaWheelAction::Volume,
+                SettingsAction::SetMediaWheelAction(MediaWheelAction::Volume),
+            ),
+            (
+                "Skip",
+                state.config.media_wheel_action == MediaWheelAction::Skip,
+                SettingsAction::SetMediaWheelAction(MediaWheelAction::Skip),
+            ),
+        ],
+        hovered_action,
         c,
+        hits,
     )?;
-    hits.push(SettingsHit {
-        rect: hr_mw,
-        action: SettingsAction::CycleMediaWheelAction,
-    });
     y += media_h + 22.0;
 
     y = draw_section_label(dc, text, cx, y, cw, "STATUS MODULES", c)?;
@@ -377,26 +391,29 @@ pub(super) fn draw_widgets_page(
     y = draw_section_label(dc, text, cx, y, cw, "CLIPBOARD & SPOTLIGHT", c)?;
     let cs_h = ROW_H_COMPACT + ROW_H_SUB * 5.0;
     draw_card_frame(dc, Rect::new(cx, y, cw, cs_h), c)?;
-    let hk_lbl = match state.config.spotlight_hotkey {
-        SpotlightHotkey::AltSpace => "Alt + Space",
-        SpotlightHotkey::CtrlSpace => "Ctrl + Space",
-    };
-    let (h_hk, r_hk) = draw_v2_combo_row(
+    let h_hk = draw_segmented_pill_row(
         dc,
         text,
         cx,
         y,
         cw,
         "Spotlight shortcut",
-        hk_lbl,
-        COMBO_W,
-        hovered_action == Some(&SettingsAction::CycleSpotlightHotkey),
+        &[
+            (
+                "Alt+Space",
+                state.config.spotlight_hotkey == SpotlightHotkey::AltSpace,
+                SettingsAction::SetSpotlightHotkey(SpotlightHotkey::AltSpace),
+            ),
+            (
+                "Ctrl+Space",
+                state.config.spotlight_hotkey == SpotlightHotkey::CtrlSpace,
+                SettingsAction::SetSpotlightHotkey(SpotlightHotkey::CtrlSpace),
+            ),
+        ],
+        hovered_action,
         c,
+        hits,
     )?;
-    hits.push(SettingsHit {
-        rect: r_hk,
-        action: SettingsAction::CycleSpotlightHotkey,
-    });
     let mut sy = y + h_hk;
     for (title, sub, on, act) in [
         (

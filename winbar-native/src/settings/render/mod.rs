@@ -24,8 +24,7 @@ use crate::settings::{
 use crate::theme::icons::draw_catalog_icon;
 use crate::theme::tokens::{SemanticTokens, ThemePresetId, parse_hex_rgb, read_system_accent};
 use crate::theme::{
-    DEFAULT_FONT_FAMILY, FONT_BODY, FONT_CAPTION, FONT_SUBHEAD, FONT_TITLE, RADIUS_CARD,
-    RADIUS_CONTROL, SETTINGS_SIDEBAR_WIDTH,
+    DEFAULT_FONT_FAMILY, FONT_BODY, FONT_CAPTION, FONT_SUBHEAD, FONT_TITLE, SETTINGS_SIDEBAR_WIDTH,
 };
 use crate::ui::Rect;
 use crate::ui::controls::{as_brush, draw_toggle, fill_rr, make_brush, stroke_rr};
@@ -33,9 +32,9 @@ use crate::widgets::clock::{SimpleDate, day_of_week_sun0, month_short, weekday_s
 
 const COMBO_W: f32 = 196.0;
 const COMBO_W_WIDE: f32 = 264.0;
-const CARD_RADIUS: f32 = RADIUS_CARD;
-const CTRL_RADIUS: f32 = RADIUS_CONTROL;
-const ROW_H_COMPACT: f32 = 48.0;
+const CARD_RADIUS: f32 = 12.0;
+const CTRL_RADIUS: f32 = 8.0;
+const ROW_H_COMPACT: f32 = 50.0;
 const ROW_H_SUB: f32 = 60.0;
 
 /// Interactive slider identifiers for click-and-drag updates.
@@ -80,17 +79,15 @@ pub enum SettingsAction {
     RestoreDefaults,
     // Taskbar
     ToggleTaskbarRestore,
-    CycleTaskbarAlignment,
+    SetTaskbarAlignment(&'static str),
     CycleTaskbarSize,
     ToggleTaskbarAutoHide,
     CycleTaskbarSearch,
     CycleTaskbarCombine,
     CycleTaskbarTrimMode,
     // Appearance
-    CycleThemeMode,
     SetThemeMode(ConfigThemeMode),
     SetAccentColor(&'static str),
-    CycleBarStyle,
     SetBarStyle(BarStyle),
     CycleDisplayMonitor,
     TogglePopupBlur,
@@ -105,19 +102,18 @@ pub enum SettingsAction {
     ToggleClockDate,
     ToggleClockSeconds,
     // Widgets
-    CycleMediaBarStyle,
+    SetMediaBarStyle(MediaBarStyle),
     ToggleMediaShowArt,
     ToggleShowVisualizer,
     ToggleMediaScrollTitle,
-    CycleMediaWheelAction,
+    SetMediaWheelAction(MediaWheelAction),
     ToggleBatteryPercent,
-    CycleWeatherUnit,
     SetWeatherUnit(WeatherUnit),
     OpenWindowsUrl(&'static str),
     AddMusicFolder,
     RemoveMusicFolder(usize),
     ToggleClipboardCapture,
-    CycleSpotlightHotkey,
+    SetSpotlightHotkey(SpotlightHotkey),
     ToggleSpotlightFiles,
     ToggleSpotlightConversions,
     ToggleSpotlightClipboard,

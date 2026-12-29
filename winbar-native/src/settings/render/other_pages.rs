@@ -41,22 +41,29 @@ pub(super) fn draw_taskbar_page(
 
     let c1_h = ROW_H_COMPACT * 4.0 + ROW_H_SUB;
     draw_card_frame(dc, Rect::new(cx, y, cw, c1_h), c)?;
-    let (h1, hr1) = draw_v2_combo_row(
+    let h1 = draw_segmented_pill_row(
         dc,
         text,
         cx,
         y,
         cw,
         "Alignment",
-        &align_val,
-        COMBO_W,
-        hovered_action == Some(&SettingsAction::CycleTaskbarAlignment),
+        &[
+            (
+                "Left",
+                align_val == "Left",
+                SettingsAction::SetTaskbarAlignment("Left"),
+            ),
+            (
+                "Center",
+                align_val != "Left",
+                SettingsAction::SetTaskbarAlignment("Center"),
+            ),
+        ],
+        hovered_action,
         c,
+        hits,
     )?;
-    hits.push(SettingsHit {
-        rect: hr1,
-        action: SettingsAction::CycleTaskbarAlignment,
-    });
     let mut ry = y + h1;
     draw_divider(dc, cx, ry, cw, c)?;
     let (h2, hr2) = draw_v2_combo_row(
@@ -369,7 +376,64 @@ pub(super) fn draw_general_page(
         });
         bx += bw + 10.0;
     }
-    Ok(y + 74.0)
+    y += 84.0;
+    y = draw_section_label(dc, text, cx, y, cw, "KEYBOARD SHORTCUTS", c)?;
+    let shortcuts = [
+        ("Spotlight Search", "Alt + Space"),
+        ("Area Screenshot", "Ctrl + PrintScreen"),
+        ("Close Active Popup", "Esc"),
+    ];
+    let sc_h = ROW_H_COMPACT * shortcuts.len() as f32;
+    draw_card_frame(dc, Rect::new(cx, y, cw, sc_h), c)?;
+    let fg_s = as_brush(&make_brush(dc, c.fg)?)?;
+    let mut sy = y;
+    for (i, (label, keys)) in shortcuts.into_iter().enumerate() {
+        if i > 0 {
+            draw_divider(dc, cx, sy, cw, c)?;
+        }
+        text.draw_text(
+            dc,
+            label,
+            D2D_RECT_F {
+                left: cx + 18.0,
+                top: sy,
+                right: cx + cw - 190.0,
+                bottom: sy + ROW_H_COMPACT,
+            },
+            &fg_s,
+            TextStyle {
+                family: DEFAULT_FONT_FAMILY,
+                size_dip: FONT_SUBHEAD,
+                semibold: true,
+                centered: false,
+            },
+        )?;
+        let kw = (keys.len() as f32 * 7.6 + 22.0).max(60.0);
+        let kr = Rect::new(cx + cw - 18.0 - kw, sy + 12.0, kw, 26.0);
+        let kbg = make_brush(dc, c.control_bg)?;
+        let kbd = make_brush(dc, c.control_border)?;
+        fill_rr(dc, kr, 7.0, &kbg);
+        stroke_rr(dc, kr, 7.0, &kbd, 0.85);
+        text.draw_text(
+            dc,
+            keys,
+            D2D_RECT_F {
+                left: kr.x,
+                top: kr.y,
+                right: kr.right(),
+                bottom: kr.bottom(),
+            },
+            &fg_s,
+            TextStyle {
+                family: DEFAULT_FONT_FAMILY,
+                size_dip: FONT_CAPTION,
+                semibold: true,
+                centered: true,
+            },
+        )?;
+        sy += ROW_H_COMPACT;
+    }
+    Ok(y + sc_h + 16.0)
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -221,13 +221,11 @@ impl SettingsHostState {
                     !self.state.config.taskbar_restore_on_exit;
                 dirty = true;
             }
-            SettingsAction::CycleTaskbarAlignment => {
-                let next = match self.state.extra_str("taskbar_alignment", "Center").as_str() {
-                    "Center" => "Left",
-                    _ => "Center",
-                };
-                self.state.set_extra_str("taskbar_alignment", next);
-                dirty = true;
+            SettingsAction::SetTaskbarAlignment(val) => {
+                if self.state.extra_str("taskbar_alignment", "Center") != val {
+                    self.state.set_extra_str("taskbar_alignment", val);
+                    dirty = true;
+                }
             }
             SettingsAction::CycleTaskbarSize => {
                 let next = match self.state.extra_str("taskbar_size", "Normal").as_str() {
@@ -280,14 +278,6 @@ impl SettingsHostState {
                 dirty = true;
             }
             // Appearance
-            SettingsAction::CycleThemeMode => {
-                self.state.config.theme_mode = match self.state.config.theme_mode {
-                    ConfigThemeMode::Auto => ConfigThemeMode::Dark,
-                    ConfigThemeMode::Dark => ConfigThemeMode::Light,
-                    ConfigThemeMode::Light => ConfigThemeMode::Auto,
-                };
-                dirty = true;
-            }
             SettingsAction::SetThemeMode(m) => {
                 if self.state.config.theme_mode != m {
                     self.state.config.theme_mode = m;
@@ -296,14 +286,6 @@ impl SettingsHostState {
             }
             SettingsAction::SetAccentColor(key) => {
                 self.state.config.accent_color = key.to_owned();
-                dirty = true;
-            }
-            SettingsAction::CycleBarStyle => {
-                self.state.config.bar_style = match self.state.config.bar_style {
-                    BarStyle::Docked => BarStyle::Floating,
-                    BarStyle::Floating => BarStyle::Islands,
-                    BarStyle::Islands => BarStyle::Docked,
-                };
                 dirty = true;
             }
             SettingsAction::SetBarStyle(s) => {
@@ -373,14 +355,11 @@ impl SettingsHostState {
                 dirty = true;
             }
             // Widgets (all previously unwired toggles are now wired!)
-            SettingsAction::CycleMediaBarStyle => {
-                self.state.config.media_bar_style = match self.state.config.media_bar_style {
-                    MediaBarStyle::Full => MediaBarStyle::Compact,
-                    MediaBarStyle::Compact => MediaBarStyle::Controls,
-                    MediaBarStyle::Controls => MediaBarStyle::DynamicIcon,
-                    MediaBarStyle::DynamicIcon => MediaBarStyle::Full,
-                };
-                dirty = true;
+            SettingsAction::SetMediaBarStyle(s) => {
+                if self.state.config.media_bar_style != s {
+                    self.state.config.media_bar_style = s;
+                    dirty = true;
+                }
             }
             SettingsAction::ToggleMediaShowArt => {
                 self.state.config.media_show_art = !self.state.config.media_show_art;
@@ -394,22 +373,14 @@ impl SettingsHostState {
                 self.state.config.media_scroll_title = !self.state.config.media_scroll_title;
                 dirty = true;
             }
-            SettingsAction::CycleMediaWheelAction => {
-                self.state.config.media_wheel_action = match self.state.config.media_wheel_action {
-                    MediaWheelAction::Volume => MediaWheelAction::Skip,
-                    MediaWheelAction::Skip => MediaWheelAction::Volume,
-                };
-                dirty = true;
+            SettingsAction::SetMediaWheelAction(a) => {
+                if self.state.config.media_wheel_action != a {
+                    self.state.config.media_wheel_action = a;
+                    dirty = true;
+                }
             }
             SettingsAction::ToggleBatteryPercent => {
                 self.state.config.show_battery_percent = !self.state.config.show_battery_percent;
-                dirty = true;
-            }
-            SettingsAction::CycleWeatherUnit => {
-                self.state.config.weather_unit = match self.state.config.weather_unit {
-                    WeatherUnit::C => WeatherUnit::F,
-                    WeatherUnit::F => WeatherUnit::C,
-                };
                 dirty = true;
             }
             SettingsAction::SetWeatherUnit(u) => {
@@ -460,12 +431,11 @@ impl SettingsHostState {
                 self.state.config.clipboard_capture = !self.state.config.clipboard_capture;
                 dirty = true;
             }
-            SettingsAction::CycleSpotlightHotkey => {
-                self.state.config.spotlight_hotkey = match self.state.config.spotlight_hotkey {
-                    SpotlightHotkey::AltSpace => SpotlightHotkey::CtrlSpace,
-                    SpotlightHotkey::CtrlSpace => SpotlightHotkey::AltSpace,
-                };
-                dirty = true;
+            SettingsAction::SetSpotlightHotkey(hk) => {
+                if self.state.config.spotlight_hotkey != hk {
+                    self.state.config.spotlight_hotkey = hk;
+                    dirty = true;
+                }
             }
             SettingsAction::ToggleSpotlightFiles => {
                 self.state.config.spotlight_files = !self.state.config.spotlight_files;

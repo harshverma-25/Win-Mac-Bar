@@ -43,27 +43,37 @@ pub(super) fn draw_search_box(
 ) -> Result<()> {
     let bg = make_brush(dc, if focused { c.card_bg } else { c.content_bg })?;
     let bd = make_brush(dc, if focused { c.accent } else { c.control_border })?;
-    fill_rr(dc, r, 8.0, &bg);
-    stroke_rr(dc, r, 8.0, &bd, if focused { 1.4 } else { 1.0 });
+    fill_rr(dc, r, 10.0, &bg);
+    stroke_rr(dc, r, 10.0, &bd, if focused { 1.4 } else { 0.9 });
     let dim_b = as_brush(&make_brush(dc, c.dim)?)?;
     let fg_b = as_brush(&make_brush(dc, c.fg)?)?;
-    let display = if value.is_empty() {
-        if focused {
-            "|".to_owned()
-        } else {
-            placeholder.to_owned()
-        }
-    } else if focused {
-        format!("{value}|")
-    } else {
-        value.to_owned()
-    };
+    draw_catalog_icon(
+        dc,
+        factory,
+        "search",
+        r.x + 10.0,
+        r.y + (r.h - 13.0) * 0.5,
+        13.0,
+        if focused { &fg_b } else { &dim_b },
+    );
+    let text_x = r.x + 28.0;
     let right_pad = if !value.is_empty() { 26.0 } else { 10.0 };
+    let display = if value.is_empty() {
+        if focused { "" } else { placeholder }
+    } else {
+        value
+    };
+    let style = TextStyle {
+        family: DEFAULT_FONT_FAMILY,
+        size_dip: FONT_BODY,
+        semibold: false,
+        centered: false,
+    };
     text.draw_text(
         dc,
-        &display,
+        display,
         D2D_RECT_F {
-            left: r.x + 12.0,
+            left: text_x,
             top: r.y,
             right: r.right() - right_pad,
             bottom: r.bottom(),
@@ -73,13 +83,18 @@ pub(super) fn draw_search_box(
         } else {
             &fg_b
         },
-        TextStyle {
-            family: DEFAULT_FONT_FAMILY,
-            size_dip: FONT_BODY,
-            semibold: false,
-            centered: false,
-        },
+        style,
     )?;
+    if focused {
+        let tw = if value.is_empty() {
+            0.0
+        } else {
+            text.measure_width(value, style)
+        };
+        let cx = (text_x + tw + 1.0).min(r.right() - right_pad - 2.0);
+        let cb = make_brush(dc, c.accent)?;
+        fill_rr(dc, Rect::new(cx, r.y + 8.0, 1.8, r.h - 16.0), 0.9, &cb);
+    }
     if !value.is_empty() {
         let cr = Rect::new(r.right() - 24.0, r.y + 4.0, 20.0, r.h - 8.0);
         draw_catalog_icon(dc, factory, "close_x", cr.x + 5.0, cr.y + 7.0, 10.0, &dim_b);
@@ -580,7 +595,7 @@ pub(super) fn draw_segmented_pill_row(
     )?;
 
     let pill_h = 30.0_f32;
-    let total_w = (options.len() as f32 * 78.0).clamp(156.0, 264.0);
+    let total_w = (options.len() as f32 * 80.0).clamp(160.0, 320.0);
     let px = x + w - 16.0 - total_w;
     let py = y + (ROW_H_COMPACT - pill_h) * 0.5;
     let track = Rect::new(px, py, total_w, pill_h);

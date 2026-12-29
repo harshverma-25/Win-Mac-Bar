@@ -439,10 +439,13 @@ struct UnifiedBarState {
 mod bar_anim;
 mod edits;
 mod paint;
+mod paint_primitives;
 mod popup_cc;
 mod popup_media;
 mod popup_spotlight;
 mod popup_widgets;
+mod popup_wndproc;
+mod startup;
 mod window_proc;
 
 pub use window_proc::run_winbar;
