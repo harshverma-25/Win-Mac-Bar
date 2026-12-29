@@ -1,0 +1,33 @@
+// WinBar 3.0 Native Windows resource script (icon + manifest + version info).
+1 ICON "..\\..\\assets\\winbar.ico"
+1 24 "winbar-native.exe.manifest"
+
+1 VERSIONINFO
+FILEVERSION 3,0,0,0
+PRODUCTVERSION 3,0,0,0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS 0x40004L
+FILETYPE 0x1L
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "Harsh Verma\0"
+            VALUE "FileDescription", "WinBar 3.0 Native Menu Bar for Windows 11\0"
+            VALUE "FileVersion", "3.0.0-dev.0\0"
+            VALUE "InternalName", "winbar-native\0"
+            VALUE "LegalCopyright", "MIT License\0"
+            VALUE "OriginalFilename", "winbar-native.exe\0"
+            VALUE "ProductName", "WinBar\0"
+            VALUE "ProductVersion", "3.0.0-dev.0\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
+

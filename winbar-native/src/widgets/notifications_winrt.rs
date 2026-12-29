@@ -1,0 +1,144 @@
+//! Native Windows `UserNotificationListener` wrapper (MTA-safe, bounded timeouts).
+//! Mirrors active Windows toast notifications into `NotificationItem`s without blocking the UI.
+
+use std::time::Duration;
+
+use windows::UI::Notifications::Management::{
+    UserNotificationListener, UserNotificationListenerAccessStatus,
+};
+use windows::UI::Notifications::{KnownNotificationBindings, NotificationKinds};
+
+use crate::await_winrt_op;
+use crate::widgets::notifications::{NotifAccessState, NotificationItem};
+
+const NOTIF_TIMEOUT: Duration = Duration::from_secs(3);
+const WINDOWS_TO_UNIX_EPOCH_TICKS: i64 = 116_444_736_000_000_000;
+
+fn winrt_dt_to_unix_sec(universal_ticks: i64) -> u64 {
+    if universal_ticks <= WINDOWS_TO_UNIX_EPOCH_TICKS {
+        0
+    } else {
+        ((universal_ticks - WINDOWS_TO_UNIX_EPOCH_TICKS) / 10_000_000) as u64
+    }
+}
+
+/// Acquires `UserNotificationListener::Current()` and checks/requests toast access.
+pub fn request_listener() -> (NotifAccessState, Option<UserNotificationListener>) {
+    let Ok(listener) = UserNotificationListener::Current() else {
+        return (NotifAccessState::Unavailable, None);
+    };
+    let status = listener.GetAccessStatus().ok();
+    if status == Some(UserNotificationListenerAccessStatus::Allowed) {
+        return (NotifAccessState::Allowed, Some(listener));
+    }
+    if status == Some(UserNotificationListenerAccessStatus::Denied) {
+        return (NotifAccessState::Denied, None);
+    }
+    let Ok(op) = listener.RequestAccessAsync() else {
+        return (NotifAccessState::Unavailable, None);
+    };
+    match await_winrt_op!(op, NOTIF_TIMEOUT) {
+        Ok(UserNotificationListenerAccessStatus::Allowed) => {
+            (NotifAccessState::Allowed, Some(listener))
+        }
+        Ok(UserNotificationListenerAccessStatus::Denied) => (NotifAccessState::Denied, None),
+        _ => (NotifAccessState::Unavailable, None),
+    }
+}
+
+/// Polls active Windows toast notifications using an already-acquired listener.
+pub fn poll_toast_notifications(
+    listener: &UserNotificationListener,
+) -> std::result::Result<Vec<NotificationItem>, ()> {
+    let op = listener
+        .GetNotificationsAsync(NotificationKinds::Toast)
+        .map_err(|_| ())?;
+    let list = await_winrt_op!(op, NOTIF_TIMEOUT).map_err(|_| ())?;
+    let count = list.Size().map_err(|_| ())?;
+    let mut out = Vec::with_capacity(count.min(64) as usize);
+
+    for i in 0..count {
+        let Ok(un) = list.GetAt(i) else {
+            continue;
+        };
+        let id = un.Id().unwrap_or(0);
+        let created_epoch_sec = un
+            .CreationTime()
+            .map(|dt| winrt_dt_to_unix_sec(dt.UniversalTime))
+            .unwrap_or(0);
+        let (app_id, app_name) = un
+            .AppInfo()
+            .map(|info| {
+                let aid = info
+                    .AppUserModelId()
+                    .map(|s| s.to_string_lossy())
+                    .unwrap_or_default();
+                let name = info
+                    .DisplayInfo()
+                    .and_then(|di| di.DisplayName())
+                    .map(|s| s.to_string_lossy())
+                    .unwrap_or_else(|_| aid.clone());
+                (
+                    aid,
+                    if name.trim().is_empty() {
+                        "App".to_owned()
+                    } else {
+                        name
+                    },
+                )
+            })
+            .unwrap_or_else(|_| (String::new(), "Windows".to_owned()));
+
+        let mut title = String::new();
+        let mut body_parts = Vec::new();
+        if let Ok(notif) = un.Notification()
+            && let Ok(visual) = notif.Visual()
+            && let Ok(binding) =
+                visual.GetBinding(&KnownNotificationBindings::ToastGeneric().unwrap_or_default())
+            && let Ok(texts) = binding.GetTextElements()
+            && let Ok(tc) = texts.Size()
+        {
+            for ti in 0..tc {
+                if let Ok(el) = texts.GetAt(ti)
+                    && let Ok(t) = el.Text()
+                {
+                    let s = t.to_string_lossy().trim().to_owned();
+                    if s.is_empty() {
+                        continue;
+                    }
+                    if ti == 0 && title.is_empty() {
+                        title = s;
+                    } else {
+                        body_parts.push(s);
+                    }
+                }
+            }
+        }
+        if title.is_empty() && body_parts.is_empty() {
+            continue;
+        }
+        out.push(NotificationItem {
+            id,
+            app_id,
+            app_name,
+            title,
+            body: body_parts.join(" "),
+            created_epoch_sec,
+        });
+    }
+    Ok(out)
+}
+
+/// Removes a single notification from Windows Action Center (best-effort).
+pub fn remove_windows_notification(id: u32) {
+    if let (NotifAccessState::Allowed, Some(listener)) = request_listener() {
+        let _ = listener.RemoveNotification(id);
+    }
+}
+
+/// Clears all toast notifications from Windows Action Center (best-effort).
+pub fn clear_windows_notifications() {
+    if let (NotifAccessState::Allowed, Some(listener)) = request_listener() {
+        let _ = listener.ClearNotifications();
+    }
+}

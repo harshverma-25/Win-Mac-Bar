@@ -1,0 +1,659 @@
+use super::*;
+
+pub(super) fn draw_brand_badge(
+    dc: &ID2D1DeviceContext,
+    r: Rect,
+    rad: f32,
+    c: &SettingsColors,
+) -> Result<()> {
+    let bbg = make_brush(dc, c.brand_bg)?;
+    let bbd = make_brush(dc, c.card_border)?;
+    fill_rr(dc, r, rad, &bbg);
+    stroke_rr(dc, r, rad, &bbd, 1.0);
+    let top_bar = make_brush(dc, c.fg)?;
+    let acc_b = make_brush(dc, c.accent)?;
+    let pad_x = r.w * 0.19;
+    fill_rr(
+        dc,
+        Rect::new(r.x + pad_x, r.y + r.h * 0.30, r.w - pad_x * 2.0, r.h * 0.16),
+        r.h * 0.08,
+        &top_bar,
+    );
+    fill_rr(
+        dc,
+        Rect::new(r.x + pad_x, r.y + r.h * 0.56, r.w * 0.27, r.h * 0.12),
+        r.h * 0.06,
+        &acc_b,
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_search_box(
+    dc: &ID2D1DeviceContext,
+    factory: &ID2D1Factory1,
+    text: &mut TextRenderer,
+    r: Rect,
+    value: &str,
+    placeholder: &str,
+    focused: bool,
+    focus_target: SearchFocus,
+    c: &SettingsColors,
+    hits: &mut Vec<SettingsHit>,
+) -> Result<()> {
+    let bg = make_brush(dc, if focused { c.card_bg } else { c.content_bg })?;
+    let bd = make_brush(dc, if focused { c.accent } else { c.control_border })?;
+    fill_rr(dc, r, 8.0, &bg);
+    stroke_rr(dc, r, 8.0, &bd, if focused { 1.4 } else { 1.0 });
+    let dim_b = as_brush(&make_brush(dc, c.dim)?)?;
+    let fg_b = as_brush(&make_brush(dc, c.fg)?)?;
+    let display = if value.is_empty() {
+        if focused {
+            "|".to_owned()
+        } else {
+            placeholder.to_owned()
+        }
+    } else if focused {
+        format!("{value}|")
+    } else {
+        value.to_owned()
+    };
+    let right_pad = if !value.is_empty() { 26.0 } else { 10.0 };
+    text.draw_text(
+        dc,
+        &display,
+        D2D_RECT_F {
+            left: r.x + 12.0,
+            top: r.y,
+            right: r.right() - right_pad,
+            bottom: r.bottom(),
+        },
+        if value.is_empty() && !focused {
+            &dim_b
+        } else {
+            &fg_b
+        },
+        TextStyle {
+            family: DEFAULT_FONT_FAMILY,
+            size_dip: FONT_BODY,
+            semibold: false,
+            centered: false,
+        },
+    )?;
+    if !value.is_empty() {
+        let cr = Rect::new(r.right() - 24.0, r.y + 4.0, 20.0, r.h - 8.0);
+        draw_catalog_icon(dc, factory, "close_x", cr.x + 5.0, cr.y + 7.0, 10.0, &dim_b);
+        hits.push(SettingsHit {
+            rect: cr,
+            action: SettingsAction::ClearSearch(focus_target),
+        });
+    }
+    hits.push(SettingsHit {
+        rect: Rect::new(
+            r.x,
+            r.y,
+            r.w - if !value.is_empty() { 24.0 } else { 0.0 },
+            r.h,
+        ),
+        action: SettingsAction::FocusSearch(focus_target),
+    });
+    Ok(())
+}
+
+pub(super) fn draw_chevron_down(
+    dc: &ID2D1DeviceContext,
+    cx: f32,
+    cy: f32,
+    color: Rgba,
+) -> Result<()> {
+    let b = make_brush(dc, color)?;
+    unsafe {
+        dc.DrawLine(
+            Vector2 {
+                X: cx - 4.0,
+                Y: cy - 2.0,
+            },
+            Vector2 { X: cx, Y: cy + 2.0 },
+            &b,
+            1.4,
+            None,
+        );
+        dc.DrawLine(
+            Vector2 { X: cx, Y: cy + 2.0 },
+            Vector2 {
+                X: cx + 4.0,
+                Y: cy - 2.0,
+            },
+            &b,
+            1.4,
+            None,
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn draw_section_label(
+    dc: &ID2D1DeviceContext,
+    text: &mut TextRenderer,
+    x: f32,
+    y: f32,
+    w: f32,
+    label: &str,
+    c: &SettingsColors,
+) -> Result<f32> {
+    let mb = as_brush(&make_brush(dc, c.muted)?)?;
+    text.draw_text(
+        dc,
+        label,
+        D2D_RECT_F {
+            left: x + 2.0,
+            top: y,
+            right: x + w,
+            bottom: y + 18.0,
+        },
+        &mb,
+        TextStyle {
+            family: DEFAULT_FONT_FAMILY,
+            size_dip: 10.5,
+            semibold: true,
+            centered: false,
+        },
+    )?;
+    Ok(y + 26.0)
+}
+
+pub(super) fn draw_card_frame(dc: &ID2D1DeviceContext, r: Rect, c: &SettingsColors) -> Result<()> {
+    let bg = make_brush(dc, c.card_bg)?;
+    let bd = make_brush(dc, c.card_border)?;
+    fill_rr(dc, r, CARD_RADIUS, &bg);
+    stroke_rr(dc, r, CARD_RADIUS, &bd, 1.0);
+    Ok(())
+}
+
+pub(super) fn draw_divider(
+    dc: &ID2D1DeviceContext,
+    x: f32,
+    y: f32,
+    w: f32,
+    c: &SettingsColors,
+) -> Result<()> {
+    let d = make_brush(dc, c.divider)?;
+    unsafe {
+        dc.DrawLine(
+            Vector2 { X: x + 16.0, Y: y },
+            Vector2 {
+                X: x + w - 16.0,
+                Y: y,
+            },
+            &d,
+            1.0,
+            None,
+        );
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_pill_btn(
+    dc: &ID2D1DeviceContext,
+    text: &mut TextRenderer,
+    r: Rect,
+    label: &str,
+    active: bool,
+    disabled: bool,
+    hovered: bool,
+    c: &SettingsColors,
+) -> Result<()> {
+    let bg_col = if active {
+        Rgba::new(c.accent.r, c.accent.g, c.accent.b, 38)
+    } else if hovered && !disabled {
+        c.control_hover
+    } else {
+        c.control_bg
+    };
+    let bg = make_brush(dc, bg_col)?;
+    let bd = make_brush(dc, if active { c.accent } else { c.control_border })?;
+    let fg = as_brush(&make_brush(dc, if disabled { c.dim } else { c.fg })?)?;
+    fill_rr(dc, r, CTRL_RADIUS, &bg);
+    stroke_rr(dc, r, CTRL_RADIUS, &bd, 1.0);
+    text.draw_text(
+        dc,
+        label,
+        D2D_RECT_F {
+            left: r.x + 8.0,
+            top: r.y,
+            right: r.right() - 8.0,
+            bottom: r.bottom(),
+        },
+        &fg,
+        TextStyle {
+            family: DEFAULT_FONT_FAMILY,
+            size_dip: FONT_BODY,
+            semibold: active,
+            centered: true,
+        },
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_v2_toggle_row(
+    dc: &ID2D1DeviceContext,
+    text: &mut TextRenderer,
+    x: f32,
+    y: f32,
+    w: f32,
+    title: &str,
+    subtitle: Option<&str>,
+    on: bool,
+    c: &SettingsColors,
+    tok: &SemanticTokens,
+) -> Result<(f32, Rect)> {
+    let rh = if subtitle.is_some() {
+        ROW_H_SUB
+    } else {
+        ROW_H_COMPACT
+    };
+    let rr = Rect::new(x, y, w, rh);
+    let fg = as_brush(&make_brush(dc, c.fg)?)?;
+    let muted = as_brush(&make_brush(dc, c.muted)?)?;
+    if let Some(sub) = subtitle {
+        text.draw_text(
+            dc,
+            title,
+            D2D_RECT_F {
+                left: x + 18.0,
+                top: y + 10.0,
+                right: x + w - 108.0,
+                bottom: y + 30.0,
+            },
+            &fg,
+            TextStyle {
+                family: DEFAULT_FONT_FAMILY,
+                size_dip: FONT_SUBHEAD,
+                semibold: true,
+                centered: false,
+            },
+        )?;
+        text.draw_text(
+            dc,
+            sub,
+            D2D_RECT_F {
+                left: x + 18.0,
+                top: y + 30.0,
+                right: x + w - 108.0,
+                bottom: y + 52.0,
+            },
+            &muted,
+            TextStyle {
+                family: DEFAULT_FONT_FAMILY,
+                size_dip: FONT_CAPTION + 0.5,
+                semibold: false,
+                centered: false,
+            },
+        )?;
+    } else {
+        text.draw_text(
+            dc,
+            title,
+            D2D_RECT_F {
+                left: x + 18.0,
+                top: y,
+                right: x + w - 108.0,
+                bottom: y + rh,
+            },
+            &fg,
+            TextStyle {
+                family: DEFAULT_FONT_FAMILY,
+                size_dip: FONT_SUBHEAD,
+                semibold: true,
+                centered: false,
+            },
+        )?;
+    }
+    text.draw_text(
+        dc,
+        if on { "On" } else { "Off" },
+        D2D_RECT_F {
+            left: x + w - 100.0,
+            top: y,
+            right: x + w - 64.0,
+            bottom: y + rh,
+        },
+        &muted,
+        TextStyle {
+            family: DEFAULT_FONT_FAMILY,
+            size_dip: FONT_BODY,
+            semibold: false,
+            centered: true,
+        },
+    )?;
+    let tr = Rect::new(x + w - 56.0, y + (rh - 22.0) * 0.5, 40.0, 22.0);
+    draw_toggle(dc, tr, on, false, tok)?;
+    Ok((rh, rr))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_v2_combo_row(
+    dc: &ID2D1DeviceContext,
+    text: &mut TextRenderer,
+    x: f32,
+    y: f32,
+    w: f32,
+    title: &str,
+    value: &str,
+    combo_w: f32,
+    hovered: bool,
+    c: &SettingsColors,
+) -> Result<(f32, Rect)> {
+    let rh = ROW_H_COMPACT;
+    let fg = as_brush(&make_brush(dc, c.fg)?)?;
+    text.draw_text(
+        dc,
+        title,
+        D2D_RECT_F {
+            left: x + 18.0,
+            top: y,
+            right: x + w - combo_w - 30.0,
+            bottom: y + rh,
+        },
+        &fg,
+        TextStyle {
+            family: DEFAULT_FONT_FAMILY,
+            size_dip: FONT_SUBHEAD,
+            semibold: true,
+            centered: false,
+        },
+    )?;
+    let cr = Rect::new(x + w - combo_w - 16.0, y + 9.0, combo_w, 30.0);
+    let bg = make_brush(
+        dc,
+        if hovered {
+            c.control_hover
+        } else {
+            c.control_bg
+        },
+    )?;
+    let bd = make_brush(dc, c.control_border)?;
+    fill_rr(dc, cr, CTRL_RADIUS, &bg);
+    stroke_rr(dc, cr, CTRL_RADIUS, &bd, 1.0);
+    text.draw_text(
+        dc,
+        value,
+        D2D_RECT_F {
+            left: cr.x + 12.0,
+            top: cr.y,
+            right: cr.right() - 28.0,
+            bottom: cr.bottom(),
+        },
+        &fg,
+        TextStyle {
+            family: DEFAULT_FONT_FAMILY,
+            size_dip: FONT_BODY,
+            semibold: false,
+            centered: false,
+        },
+    )?;
+    draw_chevron_down(dc, cr.right() - 15.0, cr.y + cr.h * 0.5, c.muted)?;
+    Ok((rh, cr))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_v2_slider_row(
+    dc: &ID2D1DeviceContext,
+    text: &mut TextRenderer,
+    x: f32,
+    y: f32,
+    w: f32,
+    title: &str,
+    left_lbl: &str,
+    value_lbl: &str,
+    ratio: f32,
+    c: &SettingsColors,
+) -> Result<(f32, Rect)> {
+    let rh = ROW_H_COMPACT;
+    let fg = as_brush(&make_brush(dc, c.fg)?)?;
+    let muted = as_brush(&make_brush(dc, c.muted)?)?;
+    text.draw_text(
+        dc,
+        title,
+        D2D_RECT_F {
+            left: x + 18.0,
+            top: y,
+            right: x + w - 280.0,
+            bottom: y + rh,
+        },
+        &fg,
+        TextStyle {
+            family: DEFAULT_FONT_FAMILY,
+            size_dip: FONT_SUBHEAD,
+            semibold: true,
+            centered: false,
+        },
+    )?;
+    text.draw_text(
+        dc,
+        left_lbl,
+        D2D_RECT_F {
+            left: x + w - 274.0,
+            top: y,
+            right: x + w - 230.0,
+            bottom: y + rh,
+        },
+        &muted,
+        TextStyle {
+            family: DEFAULT_FONT_FAMILY,
+            size_dip: FONT_CAPTION + 0.5,
+            semibold: false,
+            centered: true,
+        },
+    )?;
+    let track = Rect::new(x + w - 222.0, y + rh * 0.5 - 2.0, 152.0, 4.0);
+    let tr_bg = make_brush(dc, c.slider_track)?;
+    fill_rr(dc, track, 2.0, &tr_bg);
+    let r = ratio.clamp(0.0, 1.0);
+    let fill_b = make_brush(dc, c.accent)?;
+    fill_rr(
+        dc,
+        Rect::new(track.x, track.y, track.w * r, track.h),
+        2.0,
+        &fill_b,
+    );
+    let thumb_x = track.x + track.w * r;
+    let thumb_y = track.y + 2.0;
+    let ring = make_brush(dc, c.thumb_ring)?;
+    unsafe {
+        dc.FillEllipse(
+            &D2D1_ELLIPSE {
+                point: Vector2 {
+                    X: thumb_x,
+                    Y: thumb_y,
+                },
+                radiusX: 7.0,
+                radiusY: 7.0,
+            },
+            &fill_b,
+        );
+        dc.DrawEllipse(
+            &D2D1_ELLIPSE {
+                point: Vector2 {
+                    X: thumb_x,
+                    Y: thumb_y,
+                },
+                radiusX: 7.0,
+                radiusY: 7.0,
+            },
+            &ring,
+            1.4,
+            None,
+        );
+    }
+    text.draw_text(
+        dc,
+        value_lbl,
+        D2D_RECT_F {
+            left: x + w - 62.0,
+            top: y,
+            right: x + w - 16.0,
+            bottom: y + rh,
+        },
+        &fg,
+        TextStyle {
+            family: DEFAULT_FONT_FAMILY,
+            size_dip: FONT_CAPTION + 0.5,
+            semibold: true,
+            centered: true,
+        },
+    )?;
+    let hit = Rect::new(track.x - 8.0, y + 8.0, track.w + 16.0, rh - 16.0);
+    Ok((rh, hit))
+}
+
+/// Formats clock pill identically to live `AppRuntime::clock_parts()` (`"11:45 AM  •  Mon, 28 Dec"`).
+pub(super) fn format_live_style_clock(state: &SettingsState) -> String {
+    let cfg = &state.config;
+    let lt_date = SimpleDate {
+        year: 2026,
+        month: 12,
+        day: 28,
+    };
+    let time_str = if cfg.clock_24h {
+        if cfg.clock_show_seconds {
+            "11:45:08".to_owned()
+        } else {
+            "11:45".to_owned()
+        }
+    } else if cfg.clock_show_seconds {
+        "11:45:08 AM".to_owned()
+    } else {
+        "11:45 AM".to_owned()
+    };
+    let dow = weekday_short(day_of_week_sun0(lt_date.year, lt_date.month, lt_date.day));
+    let mon = month_short(lt_date.month);
+    let date_str = match (cfg.clock_show_weekday, cfg.clock_show_date) {
+        (true, true) => format!("{dow}, {} {mon}", lt_date.day),
+        (true, false) => dow.to_owned(),
+        (false, true) => format!("{} {mon}", lt_date.day),
+        (false, false) => String::new(),
+    };
+    if date_str.is_empty() {
+        time_str
+    } else {
+        format!("{time_str}  •  {date_str}")
+    }
+}
+
+/// Renders a crisp **PixelPerch-style segmented pill selector row** where every option
+/// is visible directly instead of hidden behind a blind click-to-cycle combo box.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_segmented_pill_row(
+    dc: &ID2D1DeviceContext,
+    text: &mut TextRenderer,
+    x: f32,
+    y: f32,
+    w: f32,
+    label: &str,
+    options: &[(&str, bool, SettingsAction)],
+    hovered: Option<&SettingsAction>,
+    c: &SettingsColors,
+    hits: &mut Vec<SettingsHit>,
+) -> Result<f32> {
+    let fg = as_brush(&make_brush(dc, c.fg)?)?;
+    let dim = as_brush(&make_brush(dc, c.muted)?)?;
+
+    text.draw_text(
+        dc,
+        label,
+        D2D_RECT_F {
+            left: x + 18.0,
+            top: y,
+            right: x + w - 280.0,
+            bottom: y + ROW_H_COMPACT,
+        },
+        &fg,
+        TextStyle {
+            family: DEFAULT_FONT_FAMILY,
+            size_dip: FONT_SUBHEAD,
+            semibold: true,
+            centered: false,
+        },
+    )?;
+
+    let pill_h = 30.0_f32;
+    let total_w = (options.len() as f32 * 78.0).clamp(156.0, 264.0);
+    let px = x + w - 16.0 - total_w;
+    let py = y + (ROW_H_COMPACT - pill_h) * 0.5;
+    let track = Rect::new(px, py, total_w, pill_h);
+
+    let track_bg = make_brush(
+        dc,
+        if c.is_dark {
+            Rgba::new(255, 255, 255, 14)
+        } else {
+            Rgba::new(0, 0, 0, 12)
+        },
+    )?;
+    let track_bd = make_brush(dc, c.control_border)?;
+    fill_rr(dc, track, pill_h * 0.5, &track_bg);
+    stroke_rr(dc, track, pill_h * 0.5, &track_bd, 0.85);
+
+    let pad = 3.0_f32;
+    let seg_w = (total_w - pad * 2.0) / (options.len().max(1) as f32);
+    for (i, (opt_lbl, active, action)) in options.iter().enumerate() {
+        let sx = px + pad + i as f32 * seg_w;
+        let seg_r = Rect::new(sx, py + pad, seg_w, pill_h - pad * 2.0);
+        let is_hov = hovered == Some(action);
+        if *active {
+            let abg = make_brush(
+                dc,
+                if c.is_dark {
+                    Rgba::new(c.accent.r, c.accent.g, c.accent.b, 62)
+                } else {
+                    Rgba::new(255, 255, 255, 235)
+                },
+            )?;
+            let abd = make_brush(
+                dc,
+                if c.is_dark {
+                    Rgba::new(c.accent.r, c.accent.g, c.accent.b, 130)
+                } else {
+                    Rgba::new(0, 0, 0, 26)
+                },
+            )?;
+            fill_rr(dc, seg_r, seg_r.h * 0.5, &abg);
+            stroke_rr(dc, seg_r, seg_r.h * 0.5, &abd, 0.8);
+        } else if is_hov {
+            let hbg = make_brush(
+                dc,
+                if c.is_dark {
+                    Rgba::new(255, 255, 255, 18)
+                } else {
+                    Rgba::new(0, 0, 0, 10)
+                },
+            )?;
+            fill_rr(dc, seg_r, seg_r.h * 0.5, &hbg);
+        }
+        text.draw_text(
+            dc,
+            opt_lbl,
+            D2D_RECT_F {
+                left: seg_r.x,
+                top: seg_r.y,
+                right: seg_r.right(),
+                bottom: seg_r.bottom(),
+            },
+            if *active || is_hov { &fg } else { &dim },
+            TextStyle {
+                family: DEFAULT_FONT_FAMILY,
+                size_dip: FONT_CAPTION + 0.25,
+                semibold: *active,
+                centered: true,
+            },
+        )?;
+        hits.push(SettingsHit {
+            rect: seg_r,
+            action: action.clone(),
+        });
+    }
+    Ok(ROW_H_COMPACT)
+}

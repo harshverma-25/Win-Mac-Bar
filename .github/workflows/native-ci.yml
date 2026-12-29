@@ -1,0 +1,51 @@
+# WinBar 3.0 isolated Windows native foundation CI (does not affect v2 release.yml).
+name: Native Rust CI
+
+on:
+  push:
+    branches: ["rewrite/rust"]
+    paths:
+      - "winbar-native/**"
+      - ".github/workflows/native-ci.yml"
+  pull_request:
+    branches: ["main", "rewrite/rust"]
+    paths:
+      - "winbar-native/**"
+      - ".github/workflows/native-ci.yml"
+
+jobs:
+  native-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: winbar-native
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: winbar-native
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Check all targets
+        run: cargo check --locked --all-targets
+
+      - name: Run Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Run unit tests
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --locked --release
+

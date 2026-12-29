@@ -1,0 +1,1863 @@
+use super::*;
+
+impl UnifiedBarState {
+    pub(super) fn spawn_widget_drives_refresh(&mut self) {
+        if self.widget_drives_loading {
+            return;
+        }
+        self.widget_drives_loading = true;
+        let tx = self.widget_tx.clone();
+        let hwnd_raw = self.bar_hwnd.0 as isize;
+        if let Err(err) = thread::Builder::new()
+            .name("winbar-v3-drives".to_owned())
+            .spawn(move || {
+                let drives = crate::services::stats::query_drives();
+                let _ = tx.try_send(WidgetAsyncEvent::Drives(drives));
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(hwnd_raw as *mut _)),
+                        WM_APP_WIDGET_UPDATE,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            })
+        {
+            tracing::warn!(error = %err, "Failed to spawn drives refresh");
+            self.widget_drives_loading = false;
+        }
+    }
+
+    pub(super) fn recover_gpu_if_lost(&mut self, err: &WinBarError) -> bool {
+        let hr = match err {
+            WinBarError::ComInit { hresult, .. } => *hresult,
+            _ => return false,
+        };
+        if !crate::render::device::is_device_lost(hr) {
+            return false;
+        }
+        tracing::warn!(
+            hresult = format_args!("0x{hr:08X}"),
+            "DXGI device lost; recreating GPU stack"
+        );
+        self.close_popup();
+        crate::render::cache::clear_brush_cache();
+        crate::theme::icons::clear_icon_caches();
+        self.text.clear();
+        if let Ok(new_gpu) = GpuDevice::recreate() {
+            self.text = TextRenderer::new(new_gpu.dwrite_factory.clone());
+            self.gpu = new_gpu;
+            let scale = self.dpi.max(96) as f32 / 96.0;
+            let w_px = (self.screen_w * scale).round().max(1.0) as u32;
+            let h_px = (self.window_height * scale).round().max(1.0) as u32;
+            if let Ok(new_host) =
+                CompositionHost::new_with_options(self.bar_hwnd, &self.gpu, w_px, h_px, 0.0, false)
+            {
+                self.host = new_host;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(super) fn spawn_notes_load(&mut self) {
+        let json_path = self.runtime.data_dir.join("notes.json");
+        let md_path = self.runtime.data_dir.join("notes.md");
+        let path = if json_path.exists() {
+            json_path
+        } else {
+            md_path
+        };
+        let tx = self.widget_tx.clone();
+        let hwnd_raw = self.bar_hwnd.0 as isize;
+        let _ = self.bg_pool.spawn(move || {
+            let notes = NotesState::load_from(&path);
+            let _ = tx.try_send(WidgetAsyncEvent::Notes(notes));
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(hwnd_raw as *mut _)),
+                    WM_APP_WIDGET_UPDATE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
+    }
+
+    pub(super) fn save_clipboard_encrypted_async(&self) {
+        let snap = self.widget_clipboard.clone();
+        let dir = self.runtime.data_dir.clone();
+        let _ = self.bg_pool.spawn(move || {
+            if let Err(err) = snap.save_encrypted_history(&dir) {
+                tracing::warn!(error = %err, "Failed saving encrypted clipboard history");
+            }
+        });
+    }
+
+    pub(super) fn save_shelf_async(&self) {
+        let snap = self.widget_shelf.clone();
+        let path = self.runtime.data_dir.join("shelf.json");
+        let _ = self.bg_pool.spawn(move || {
+            if let Err(err) = snap.save_atomic(&path) {
+                tracing::warn!(error = %err, "Failed saving File Shelf");
+            }
+        });
+    }
+
+    pub(super) fn spawn_weather_cache_load(&mut self) {
+        let path = self.runtime.data_dir.join("weather_cache.json");
+        let tx = self.widget_tx.clone();
+        let hwnd_raw = self.bar_hwnd.0 as isize;
+        let _ = self.bg_pool.spawn(move || {
+            let cache = load_weather_cache(&path);
+            let _ = tx.try_send(WidgetAsyncEvent::Weather(cache));
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(hwnd_raw as *mut _)),
+                    WM_APP_WIDGET_UPDATE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
+    }
+
+    pub(super) fn spawn_weather_fetch(&mut self, override_loc: Option<(f64, f64, String)>) {
+        if self.weather_fetching {
+            return;
+        }
+        self.weather_fetching = true;
+        self.weather_ui.is_refreshing = true;
+        self.weather_ui.offline_note = None;
+        let saved_loc = override_loc.or_else(|| {
+            self.widget_weather_cache.as_ref().and_then(|c| {
+                if let (Some(lat), Some(lon)) = (c.lat, c.lon) {
+                    Some((lat, lon, c.location.clone()))
+                } else {
+                    None
+                }
+            })
+        });
+        let path = self.runtime.data_dir.join("weather_cache.json");
+        let tx = self.widget_tx.clone();
+        let hwnd_raw = self.bar_hwnd.0 as isize;
+        let _ = std::thread::Builder::new()
+            .name("winbar-v3-weather".to_owned())
+            .spawn(move || {
+                let loc = saved_loc.or_else(crate::widgets::weather_api::fetch_auto_location);
+                let result = loc.and_then(|(lat, lon, city)| {
+                    crate::widgets::weather_api::fetch_forecast(lat, lon, &city)
+                });
+                let offline = result.is_none();
+                if let Some(ref fresh) = result {
+                    let _ = crate::widgets::weather::save_weather_cache(&path, fresh);
+                }
+                let _ = tx.try_send(WidgetAsyncEvent::WeatherFetched { result, offline });
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(hwnd_raw as *mut _)),
+                        WM_APP_WEATHER_UPDATE,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            });
+        self.sync_weather_anim_timer();
+    }
+
+    pub(super) fn spawn_weather_city_search(&mut self, query: String) {
+        let trimmed = query.trim().to_owned();
+        if trimmed.chars().count() < 2 {
+            self.weather_ui.search_results.clear();
+            self.weather_ui.search_loading = false;
+            return;
+        }
+        self.weather_city_seq = self.weather_city_seq.wrapping_add(1);
+        self.weather_ui.search_loading = true;
+        let tx = self.widget_tx.clone();
+        let hwnd_raw = self.bar_hwnd.0 as isize;
+        let _ = std::thread::Builder::new()
+            .name("winbar-v3-weather-geo".to_owned())
+            .spawn(move || {
+                let results = crate::widgets::weather_api::search_cities(&trimmed);
+                let _ = tx.try_send(WidgetAsyncEvent::WeatherCities {
+                    query: trimmed,
+                    results,
+                });
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(hwnd_raw as *mut _)),
+                        WM_APP_WEATHER_UPDATE,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            });
+    }
+
+    pub(super) fn has_weather_widget(&self) -> bool {
+        let cfg = self.runtime.config();
+        cfg.layout.left.iter().any(|w| w == "weather")
+            || cfg.layout.right.iter().any(|w| w == "weather")
+    }
+
+    pub(super) fn sync_weather_anim_timer(&mut self) {
+        let mode = self.effective_motion_mode();
+        let popup_open = self.popups.active_widget() == Some("weather");
+        let has_w = self.has_weather_widget() || popup_open;
+        let want = self.weather_ui.anim.needs_tick(
+            mode,
+            self.weather_ui.is_refreshing,
+            self.weather_ui.search_open,
+            has_w,
+        );
+        let want_fast = popup_open || self.weather_ui.is_refreshing || self.weather_ui.search_open;
+        if want && (!self.weather_anim_active || self.weather_anim_fast != want_fast) {
+            let interval = if want_fast { 16 } else { 80 };
+            unsafe {
+                let _ = SetTimer(Some(self.bar_hwnd), TIMER_WEATHER_ANIM, interval, None);
+            }
+            self.weather_anim_active = true;
+            self.weather_anim_fast = want_fast;
+        } else if !want && self.weather_anim_active {
+            self.weather_ui.anim.reset_tick();
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(
+                    Some(self.bar_hwnd),
+                    TIMER_WEATHER_ANIM,
+                );
+            }
+            self.weather_anim_active = false;
+            self.weather_anim_fast = false;
+        }
+    }
+
+    pub(super) fn drain_widget_events(&mut self) -> bool {
+        let mut dirty = false;
+        while let Ok(ev) = self.widget_rx.try_recv() {
+            match ev {
+                WidgetAsyncEvent::Drives(drives) => {
+                    self.widget_drives_loading = false;
+                    self.widget_drives_cache = drives;
+                    if self.popups.active_widget() == Some("sys_stats") {
+                        dirty = true;
+                    }
+                }
+                WidgetAsyncEvent::Notes(notes) => {
+                    if !self.widget_notes_cache.dirty {
+                        self.widget_notes_cache = notes;
+                        if let Some(eh) = self.notes_edit_hwnd {
+                            let wide = HSTRING::from(self.widget_notes_cache.text.as_str());
+                            unsafe {
+                                let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowTextW(
+                                    eh, &wide,
+                                );
+                            }
+                        }
+                        if self.popups.active_widget() == Some("notes") {
+                            dirty = true;
+                        }
+                    }
+                }
+                WidgetAsyncEvent::Notifications { access, items } => {
+                    let prev_count = self.notif_state.items.len();
+                    let prev_access = self.notif_state.access;
+                    let suppress = self.popups.active_widget() == Some("notifications");
+                    let arrived = self.notif_state.apply_poll(access, items, suppress);
+                    if arrived.is_some() {
+                        self.notif_anim.trigger_arrival();
+                        self.sync_notif_anim_timer();
+                        let _ = self.render_bar();
+                    } else if prev_count != self.notif_state.items.len()
+                        || prev_access != self.notif_state.access
+                    {
+                        let _ = self.render_bar();
+                    }
+                    if self.popups.active_widget() == Some("notifications") {
+                        dirty = true;
+                    }
+                }
+                WidgetAsyncEvent::Weather(cache) => {
+                    let should_fetch = cache
+                        .as_ref()
+                        .map(|c| {
+                            crate::widgets::weather::is_weather_stale(c)
+                                || c.hourly.is_empty()
+                                || c.lat.is_none()
+                        })
+                        .unwrap_or(true);
+                    self.widget_weather_cache = cache;
+                    self.weather_ui.anim.set_bar_width_target(
+                        if self.widget_weather_cache.is_some() {
+                            66.0
+                        } else {
+                            30.0
+                        },
+                    );
+                    if should_fetch {
+                        self.spawn_weather_fetch(None);
+                    }
+                    let _ = self.render_bar();
+                    if self.popups.active_widget() == Some("weather") {
+                        dirty = true;
+                    }
+                }
+                WidgetAsyncEvent::WeatherFetched { result, offline } => {
+                    self.weather_fetching = false;
+                    self.weather_ui.is_refreshing = false;
+                    if let Some(fresh) = result {
+                        self.widget_weather_cache = Some(fresh);
+                        self.weather_ui.offline_note = None;
+                        self.weather_ui.anim.set_bar_width_target(66.0);
+                    } else if offline {
+                        self.weather_ui.offline_note =
+                            Some(if self.widget_weather_cache.is_some() {
+                                "Offline · Cached".to_owned()
+                            } else {
+                                "Offline · Tap refresh".to_owned()
+                            });
+                    }
+                    self.sync_weather_anim_timer();
+                    let _ = self.render_bar();
+                    if self.popups.active_widget() == Some("weather") {
+                        dirty = true;
+                    }
+                }
+                WidgetAsyncEvent::WeatherCities { query, results } => {
+                    if self
+                        .weather_ui
+                        .search_query
+                        .trim()
+                        .eq_ignore_ascii_case(&query)
+                    {
+                        self.weather_ui.search_results = results;
+                        self.weather_ui.search_loading = false;
+                        if self.popups.active_widget() == Some("weather") {
+                            dirty = true;
+                        }
+                    }
+                }
+                WidgetAsyncEvent::SpotRecents(recents) => {
+                    self.spot_state.recent_launches = recents;
+                    if self.popups.active_widget() == Some("search") {
+                        dirty = true;
+                    }
+                }
+            }
+        }
+        dirty
+    }
+
+    pub(super) fn close_popup(&mut self) {
+        if self.cc_dragging.is_some() || self.media_dragging.is_some() {
+            unsafe {
+                let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+            }
+        }
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(
+                Some(self.bar_hwnd),
+                TIMER_SPOT_DEBOUNCE,
+            );
+            let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(
+                Some(self.bar_hwnd),
+                TIMER_MEDIA_SEARCH_DEBOUNCE,
+            );
+        }
+        self.spot_pending_query = None;
+        self.destroy_pw_edit();
+        self.destroy_spot_edit();
+        self.destroy_media_edit();
+        self.runtime.media.search_focused = false;
+        self.runtime.media.more_menu_open = false;
+        self.runtime.media.seek_hover_ratio = None;
+        self.media_cursor = crate::ui::CursorKind::Arrow;
+        self.destroy_notes_edit();
+        self.sync_bar_anim_timer();
+        self.spot_state.native_edit_active = false;
+        self.spot_state.anim.close_active = false;
+        if self.spot_anim_active {
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(
+                    Some(self.bar_hwnd),
+                    TIMER_SPOT_ANIM,
+                );
+            }
+            self.spot_anim_active = false;
+        }
+        if let Some(c) = self.spot_cancel.take() {
+            c.store(true, std::sync::atomic::Ordering::Release);
+        }
+        self.spot_state.requests.cancel_all();
+        self.spot_state.is_loading = false;
+        self.spot_hits.clear();
+        self.media_hits.clear();
+        self.media_hovered = None;
+        self.media_dragging = None;
+        self.widget_hits.clear();
+        self.clock_ui.hovered_action = None;
+        self.clock_ui.hovered_cell = None;
+        self.clock_cursor = crate::ui::CursorKind::Arrow;
+        self.sys_stats_ui.hovered_action = None;
+        self.sys_stats_cursor = crate::ui::CursorKind::Arrow;
+        self.cc_state.reset_on_close();
+        self.cc_hits.clear();
+        self.cc_hovered = None;
+        self.cc_dragging = None;
+        self.cc_suspend_dismiss = false;
+        self.popup_opened_at = None;
+        self.popups.close();
+        self.popup_host = None;
+        crate::render::cache::clear_brush_cache();
+        if let Some(ph) = self.popup_hwnd.take() {
+            crate::render::win32_blur::forget_window_blur_state(ph);
+            unsafe {
+                let _ = DestroyWindow(ph);
+            }
+        }
+        if let Some(old_f) = self.edit_font.take() {
+            unsafe {
+                let _ = DeleteObject(old_f);
+            }
+        }
+        if let Some(old_b) = self.edit_bg_brush.take() {
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(old_b.0));
+            }
+        }
+    }
+
+    pub(super) fn render_widget_for(&mut self, wid: &str) -> Result<()> {
+        if wid == "sys_stats" && self.widget_drives_tick.is_multiple_of(8) {
+            self.spawn_widget_drives_refresh();
+        }
+        self.widget_drives_tick = self.widget_drives_tick.wrapping_add(1);
+        let Some(host) = self.popup_host.as_mut() else {
+            return Ok(());
+        };
+        let tok = self.runtime.tokens();
+        let cfg = self.runtime.config();
+        let blur_rgb = crate::render::glass::acrylic_tint_rgb(tok.popup_bg_rgb, tok.is_dark);
+        let blur_on =
+            !tok.high_contrast && self.transparency_on && cfg.popup_blur && cfg.blur_strength > 0;
+        let glass = resolve_glass_for_tokens(
+            if blur_on {
+                GlassMaterial::Frosted
+            } else {
+                GlassMaterial::Solid
+            },
+            &tok,
+            cfg.bar_opacity as f32,
+            cfg.blur_strength,
+            GlassSurface::Popup,
+            true,
+            self.transparency_on,
+        );
+        if let Some(ph) = self.popup_hwnd {
+            if blur_on {
+                let eff_a = crate::render::glass::acrylic_tint_alpha(
+                    cfg.bar_opacity as f32,
+                    cfg.blur_strength,
+                    tok.is_dark,
+                );
+                crate::render::win32_blur::apply_window_acrylic(
+                    ph,
+                    blur_rgb,
+                    eff_a,
+                    cfg.blur_strength,
+                );
+            } else {
+                crate::render::win32_blur::clear_window_blur(ph);
+            }
+        }
+        host.apply_glass(&glass)?;
+        let factory = self.gpu.d2d_factory.clone();
+        let dpi = self.dpi;
+        let lw = self.popup_w_dip;
+        let lh = self.popup_h_dip;
+        let lt = unsafe { GetLocalTime() };
+        let mut aa = ActiveAppState::default();
+        aa.update(self.runtime.active_app.clone());
+        if let Some(ref cur) = aa.current {
+            aa.is_pinned = crate::services::active_app::is_window_topmost(cur.hwnd);
+        }
+        let pop_radius_dip = Self::popup_corner_radius(self.runtime.config().corner_style);
+        let mut bundle = WidgetPreviewBundle {
+            widget_id: wid.to_owned(),
+            user: UserState::with_name(self.runtime.user_name.clone(), false),
+            active_app: aa,
+            sys_stats: self.widget_sys_history.clone(),
+            sys_stats_ui: self.sys_stats_ui.clone(),
+            drives: self.widget_drives_cache.clone(),
+            today: SimpleDate {
+                year: lt.wYear as i32,
+                month: lt.wMonth as u32,
+                day: lt.wDay as u32,
+            },
+            hour: lt.wHour,
+            minute: lt.wMinute,
+            second: lt.wSecond,
+            clock_24h: self.runtime.config().clock_24h,
+            cal_view: self.widget_cal_view,
+            clock_ui: self.clock_ui.clone(),
+            clipboard: self.widget_clipboard.clone(),
+            clipboard_ui: self.clipboard_ui.clone(),
+            screenshot: self.screenshot_ui.clone(),
+            timer: self.widget_timer.clone(),
+            timer_ui: self.timer_ui.clone(),
+            notes: self.widget_notes_cache.clone(),
+            shelf: self.widget_shelf.clone(),
+            notes_hovered: self.notes_hovered,
+            notes_copied_toast: self.notes_copied_toast,
+            tools_hovered: self.tools_hovered,
+            weather: self.widget_weather_cache.clone(),
+            weather_unit: self.widget_weather_unit,
+            weather_ui: self.weather_ui.clone(),
+            notifications: self.notif_state.clone(),
+        };
+        let mut new_hits = Vec::new();
+        host.draw_content(dpi, |dc, _, _| {
+            new_hits = draw_widget_popup(dc, &factory, &mut self.text, lw, lh, &mut bundle, &tok)?;
+            Self::draw_popup_rim(dc, lw, lh, pop_radius_dip, &tok)?;
+            Ok(())
+        })?;
+        self.widget_timer = bundle.timer;
+        self.widget_hits = new_hits;
+        if wid == "notes" {
+            self.sync_notes_edit();
+        }
+        Ok(())
+    }
+
+    pub(super) fn dispatch_widget_action(&mut self, action: WidgetAction) {
+        use crate::widgets::timer::{TIMER_PRESETS_SEC, monotonic_now_ms};
+        match action {
+            WidgetAction::OpenSettings => {
+                self.open_settings_window(SettingsPage::MenuBar);
+            }
+            WidgetAction::OpenTool(sub_wid) => {
+                let anchor = self
+                    .hits
+                    .iter()
+                    .find(|h| h.wid == "tools")
+                    .map(|h| h.rect)
+                    .unwrap_or_else(|| {
+                        Rect::new(self.screen_w - 140.0, 0.0, 68.0, self.bar_height)
+                    });
+                self.close_popup();
+                let _ = self.toggle_popup_for(sub_wid, anchor);
+            }
+            WidgetAction::NotifToggleDnd => {
+                self.notif_state.toggle_dnd();
+                self.sync_notif_anim_timer();
+                let _ = self.render_bar();
+                let _ = self.render_widget_for("notifications");
+            }
+            WidgetAction::NotifDismiss(id) => {
+                self.notif_state.dismiss(id);
+                let _ = std::thread::Builder::new()
+                    .name("winbar-v3-notif-rm".to_owned())
+                    .spawn(move || {
+                        let _apt = crate::platform::com::ApartmentGuard::init_mta("notif-rm").ok();
+                        crate::widgets::notifications_winrt::remove_windows_notification(id);
+                    });
+                let _ = self.render_bar();
+                let _ = self.render_widget_for("notifications");
+            }
+            WidgetAction::NotifClearAll => {
+                if self.notif_state.confirm_clear_all {
+                    self.notif_state.clear_all();
+                    let _ = std::thread::Builder::new()
+                        .name("winbar-v3-notif-clr".to_owned())
+                        .spawn(|| {
+                            let _apt =
+                                crate::platform::com::ApartmentGuard::init_mta("notif-clr").ok();
+                            crate::widgets::notifications_winrt::clear_windows_notifications();
+                        });
+                    let _ = self.render_bar();
+                } else {
+                    self.notif_state.confirm_clear_all = true;
+                }
+                let _ = self.render_widget_for("notifications");
+            }
+            WidgetAction::NotifOpen(id) => {
+                let app_id = self
+                    .notif_state
+                    .items
+                    .iter()
+                    .find(|n| n.id == id)
+                    .map(|n| n.app_id.clone())
+                    .unwrap_or_default();
+                self.notif_state.dismiss(id);
+                if !app_id.is_empty() {
+                    let target = format!("shell:AppsFolder\\{app_id}");
+                    let _ = open_shell_target(&target);
+                }
+                self.close_popup();
+                let _ = self.render_bar();
+            }
+            WidgetAction::NotifOpenPrivacySettings => {
+                let _ = open_shell_target("ms-settings:privacy-notifications");
+                self.close_popup();
+            }
+            WidgetAction::NotifOpenBannerSettings => {
+                let _ = open_shell_target("ms-settings:notifications");
+                self.close_popup();
+            }
+            WidgetAction::NotifRetryAccess => {
+                self.spawn_notif_listener();
+            }
+            WidgetAction::OpenDateTimeSettings => {
+                self.close_popup();
+                let _ = open_windows_settings("datetime");
+            }
+            WidgetAction::CopyTodayIso => {
+                let lt = unsafe { GetLocalTime() };
+                let today = SimpleDate {
+                    year: lt.wYear as i32,
+                    month: lt.wMonth as u32,
+                    day: lt.wDay as u32,
+                };
+                let target = self.clock_ui.selected_date.unwrap_or(today);
+                let iso = crate::widgets::clock::format_iso_date(target);
+                let _ = copy_text_to_clipboard(self.bar_hwnd, &iso);
+                self.clock_ui.anim.trigger_copied();
+                self.sync_clock_anim_timer();
+                let _ = self.render_widget_for("clock");
+            }
+            WidgetAction::CalendarPrevMonth => {
+                let lt = unsafe { GetLocalTime() };
+                let (mut y, mut m) = self
+                    .widget_cal_view
+                    .unwrap_or((lt.wYear as i32, lt.wMonth as u32));
+                if m <= 1 {
+                    y -= 1;
+                    m = 12;
+                } else {
+                    m -= 1;
+                }
+                self.widget_cal_view = Some((y, m));
+                self.clock_ui.anim.trigger_month_slide(-1);
+                self.sync_clock_anim_timer();
+                let _ = self.render_widget_for("clock");
+            }
+            WidgetAction::CalendarNextMonth => {
+                let lt = unsafe { GetLocalTime() };
+                let (mut y, mut m) = self
+                    .widget_cal_view
+                    .unwrap_or((lt.wYear as i32, lt.wMonth as u32));
+                if m >= 12 {
+                    y += 1;
+                    m = 1;
+                } else {
+                    m += 1;
+                }
+                self.widget_cal_view = Some((y, m));
+                self.clock_ui.anim.trigger_month_slide(1);
+                self.sync_clock_anim_timer();
+                let _ = self.render_widget_for("clock");
+            }
+            WidgetAction::CalendarToday => {
+                self.widget_cal_view = None;
+                self.clock_ui.selected_date = None;
+                self.clock_ui.anim.trigger_month_slide(0);
+                self.sync_clock_anim_timer();
+                let _ = self.render_widget_for("clock");
+            }
+            WidgetAction::CalendarSelectDay(date) => {
+                let lt = unsafe { GetLocalTime() };
+                let (cur_y, cur_m) = self
+                    .widget_cal_view
+                    .unwrap_or((lt.wYear as i32, lt.wMonth as u32));
+                self.clock_ui.selected_date = Some(date);
+                if (date.year, date.month) != (cur_y, cur_m) {
+                    let dir = if (date.year, date.month) > (cur_y, cur_m) {
+                        1
+                    } else {
+                        -1
+                    };
+                    self.widget_cal_view = Some((date.year, date.month));
+                    self.clock_ui.anim.trigger_month_slide(dir);
+                    self.sync_clock_anim_timer();
+                }
+                let _ = self.render_widget_for("clock");
+            }
+            WidgetAction::OpenTaskManager => {
+                self.close_popup();
+                let _ = open_shell_target("taskmgr.exe");
+            }
+            WidgetAction::ToggleDiskMode => {
+                self.widget_sys_history.toggle_disk_mode();
+                let _ = self.render_widget_for("sys_stats");
+            }
+            WidgetAction::AppMinimize
+            | WidgetAction::AppToggleMaximize
+            | WidgetAction::AppToggleTopmost
+            | WidgetAction::AppClose => {
+                if let Some(app) = self.runtime.active_app.ok_ref()
+                    && app.hwnd != 0
+                {
+                    let target = HWND(app.hwnd as *mut _);
+                    unsafe {
+                        match action {
+                            WidgetAction::AppMinimize => {
+                                let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                                    target,
+                                    windows::Win32::UI::WindowsAndMessaging::SW_MINIMIZE,
+                                );
+                            }
+                            WidgetAction::AppToggleMaximize => {
+                                let is_max =
+                                    windows::Win32::UI::WindowsAndMessaging::IsZoomed(target)
+                                        .as_bool();
+                                let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                                    target,
+                                    if is_max {
+                                        windows::Win32::UI::WindowsAndMessaging::SW_RESTORE
+                                    } else {
+                                        windows::Win32::UI::WindowsAndMessaging::SW_MAXIMIZE
+                                    },
+                                );
+                            }
+                            WidgetAction::AppToggleTopmost => {
+                                let after =
+                                    if crate::services::active_app::is_window_topmost(app.hwnd) {
+                                        windows::Win32::UI::WindowsAndMessaging::HWND_NOTOPMOST
+                                    } else {
+                                        HWND_TOPMOST
+                                    };
+                                let _ = SetWindowPos(
+                                    target,
+                                    Some(after),
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
+                                        | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE
+                                        | SWP_NOACTIVATE,
+                                );
+                            }
+                            WidgetAction::AppClose => {
+                                let _ = PostMessageW(Some(target), WM_CLOSE, WPARAM(0), LPARAM(0));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                self.close_popup();
+                let _ = self.render_bar();
+            }
+            WidgetAction::CaptureRegion => {
+                self.close_popup();
+                let bar = self.bar_hwnd;
+                let mon = self.monitor_bounds;
+                let dpi = self.dpi;
+                let tok = self.runtime.tokens();
+                let accent = (tok.accent.r, tok.accent.g, tok.accent.b);
+                // Hide WinBar cleanly before the instant frozen-frame capture (`~10 ms`).
+                unsafe {
+                    let _ = ShowWindow(bar, windows::Win32::UI::WindowsAndMessaging::SW_HIDE);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(45));
+                let captured =
+                    crate::widgets::capture_overlay::run_capture_overlay(mon, dpi, accent);
+                unsafe {
+                    let _ = ShowWindow(bar, SW_SHOWNOACTIVATE);
+                }
+                if let Some(region) = captured {
+                    self.launch_capture_fly_and_save(region);
+                }
+            }
+            WidgetAction::CaptureFullscreen => {
+                self.close_popup();
+                let bar = self.bar_hwnd;
+                let mon = self.monitor_bounds;
+                unsafe {
+                    let _ = ShowWindow(bar, windows::Win32::UI::WindowsAndMessaging::SW_HIDE);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(55));
+                let cap = crate::widgets::screenshot::capture_monitor_bgra(
+                    mon.left,
+                    mon.top,
+                    mon.right - mon.left,
+                    mon.bottom - mon.top,
+                );
+                unsafe {
+                    let _ = ShowWindow(bar, SW_SHOWNOACTIVATE);
+                }
+                match cap {
+                    Ok(region) => self.launch_capture_fly_and_save(region),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "Fullscreen screenshot failed");
+                        self.screenshot_ui.status_hint = Some("Capture failed".to_owned());
+                    }
+                }
+            }
+            WidgetAction::CaptureOpenFolder => {
+                let dir = crate::widgets::screenshot::screenshots_dir();
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = open_shell_target(&dir.to_string_lossy());
+                self.close_popup();
+            }
+            WidgetAction::CaptureOpenRecent(idx) => {
+                if let Some(item) = self.screenshot_ui.recent.get(idx) {
+                    let _ = open_shell_target(&item.path.to_string_lossy());
+                    self.close_popup();
+                }
+            }
+            WidgetAction::CaptureDeleteRecent(idx) => {
+                if self.screenshot_ui.confirm_delete_idx == Some(idx) {
+                    self.screenshot_ui.confirm_delete_idx = None;
+                    if let Some(item) = self.screenshot_ui.recent.get(idx).cloned() {
+                        let dir = crate::widgets::screenshot::screenshots_dir();
+                        if crate::widgets::screenshot::delete_screenshot_safe(&dir, &item.path)
+                            .is_ok()
+                        {
+                            self.screenshot_ui.hovered_action = None;
+                            self.screenshot_ui.recent =
+                                crate::widgets::screenshot::scan_recent_screenshots(
+                                    &dir,
+                                    crate::widgets::screenshot::RECENT_GALLERY_LIMIT,
+                                );
+                            let _ = self.render_widget_for("screenshot");
+                        }
+                    }
+                } else {
+                    self.screenshot_ui.confirm_delete_idx = Some(idx);
+                    let _ = self.render_widget_for("screenshot");
+                }
+            }
+            WidgetAction::CaptureTool => {
+                self.close_popup();
+                let _ = open_shell_target("SnippingTool.exe");
+            }
+            WidgetAction::CaptureRecord => {
+                self.close_popup();
+                let _ = open_shell_target("ms-screenclip:?clippingMode=Video");
+            }
+            WidgetAction::ClipboardClear => {
+                if self.clipboard_ui.confirm_clear {
+                    self.clipboard_ui.confirm_clear = false;
+                    self.widget_clipboard.clear_unpinned();
+                    self.clipboard_ui.scroll_x = 0.0;
+                    self.clipboard_ui.anim.scroll_x = 0.0;
+                    self.clipboard_ui.anim.scroll_x_target = 0.0;
+                    self.clipboard_ui.status_hint = Some("Cleared unpinned".to_owned());
+                    self.clipboard_ui.anim.show_toast();
+                    self.save_clipboard_encrypted_async();
+                } else {
+                    self.clipboard_ui.confirm_clear = true;
+                    self.clipboard_ui.confirm_delete_id = None;
+                }
+                self.sync_clip_anim_timer();
+                let _ = self.render_widget_for("clipboard");
+            }
+            WidgetAction::ClipboardToggleCapture => {
+                self.widget_clipboard.capture_enabled = !self.widget_clipboard.capture_enabled;
+                self.clipboard_ui.status_hint = Some(if self.widget_clipboard.capture_enabled {
+                    "Capture resumed".to_owned()
+                } else {
+                    "Capture paused".to_owned()
+                });
+                self.clipboard_ui.anim.show_toast();
+                self.sync_clip_anim_timer();
+                let _ = self.render_widget_for("clipboard");
+            }
+            WidgetAction::ClipboardTab(flt) => {
+                self.clipboard_ui.confirm_clear = false;
+                self.clipboard_ui.confirm_delete_id = None;
+                self.clipboard_ui.filter = flt;
+                self.clipboard_ui.scroll_x = 0.0;
+                self.clipboard_ui.anim.scroll_x_target = 0.0;
+                let (tx, tw) = crate::widgets::render::utility::clipboard_tab_rect(flt);
+                self.clipboard_ui.anim.set_tab_target(tx, tw);
+                self.sync_clip_anim_timer();
+                let _ = self.render_widget_for("clipboard");
+            }
+            WidgetAction::ClipboardFocusSearch => {
+                self.clipboard_ui.search_focused = true;
+                self.clipboard_ui.anim.caret_phase = 0.0;
+                self.sync_clip_anim_timer();
+                let _ = self.render_widget_for("clipboard");
+            }
+            WidgetAction::ClipboardClearSearch => {
+                self.clipboard_ui.search_query.clear();
+                self.clipboard_ui.anim.scroll_x_target = 0.0;
+                self.sync_clip_anim_timer();
+                let _ = self.render_widget_for("clipboard");
+            }
+            WidgetAction::ClipboardPin(id) => {
+                let mode = self.effective_motion_mode();
+                if self.widget_clipboard.toggle_pin(id) {
+                    self.clipboard_ui.anim.trigger_pin_pop(id, mode);
+                    self.save_clipboard_encrypted_async();
+                    self.sync_clip_anim_timer();
+                    let _ = self.render_widget_for("clipboard");
+                }
+            }
+            WidgetAction::ClipboardDelete(id) => {
+                if self.clipboard_ui.confirm_delete_id == Some(id) {
+                    self.clipboard_ui.confirm_delete_id = None;
+                    if self.widget_clipboard.delete_entry(id) {
+                        self.save_clipboard_encrypted_async();
+                        self.clipboard_ui.hovered_action = None;
+                        self.clipboard_ui.status_hint = Some("Deleted".to_owned());
+                        self.clipboard_ui.anim.show_toast();
+                        self.sync_clip_anim_timer();
+                    }
+                } else {
+                    self.clipboard_ui.confirm_delete_id = Some(id);
+                    self.clipboard_ui.confirm_clear = false;
+                }
+                let _ = self.render_widget_for("clipboard");
+            }
+            WidgetAction::ClipboardOpenLink(id) => {
+                if let Some(url) = self
+                    .widget_clipboard
+                    .entry_by_id(id)
+                    .map(|e| e.content.clone())
+                {
+                    let _ = open_shell_target(&url);
+                    self.close_popup();
+                }
+            }
+            WidgetAction::ClipboardCopyId(id) => {
+                if let Some(entry) = self.widget_clipboard.entry_by_id(id).cloned() {
+                    if entry.kind == crate::widgets::clipboard::ClipboardKind::Image {
+                        if let Some(ref bytes) = entry.image_bytes {
+                            let _ = crate::widgets::clipboard::write_os_clipboard_image_png(
+                                self.bar_hwnd.0 as isize,
+                                bytes,
+                            );
+                        }
+                    } else {
+                        let _ = copy_text_to_clipboard(self.bar_hwnd, &entry.content);
+                    }
+                }
+                self.close_popup();
+            }
+            WidgetAction::ClipboardCopyIndex(idx) => {
+                if let Some(txt) = self.widget_clipboard.items().get(idx).cloned() {
+                    let _ = copy_text_to_clipboard(self.bar_hwnd, &txt);
+                }
+                self.close_popup();
+            }
+            WidgetAction::TimerToggle => {
+                let now = monotonic_now_ms();
+                let mode = self.effective_motion_mode();
+                self.timer_ui.anim.trigger_press(mode);
+                if self.widget_timer.status == crate::widgets::timer::TimerStatus::Running {
+                    self.widget_timer.pause(now);
+                } else {
+                    self.widget_timer.start(now);
+                    self.timer_ui.anim.trigger_start_pulse(mode);
+                }
+                self.timer_ui
+                    .anim
+                    .set_bar_width_target(Self::timer_bar_width_for(self.widget_timer.status));
+                self.sync_timer_anim_timer();
+                let _ = self.render_widget_for("timer");
+                let _ = self.render_bar();
+            }
+            WidgetAction::TimerReset => {
+                let mode = self.effective_motion_mode();
+                self.timer_ui.anim.trigger_press(mode);
+                self.widget_timer.reset();
+                self.timer_ui
+                    .anim
+                    .set_bar_width_target(Self::timer_bar_width_for(self.widget_timer.status));
+                self.sync_timer_anim_timer();
+                let _ = self.render_widget_for("timer");
+                let _ = self.render_bar();
+            }
+            WidgetAction::TimerPreset(idx) => {
+                if let Some((_, secs)) = TIMER_PRESETS_SEC.get(idx) {
+                    self.widget_timer = TimerState::new_seconds(*secs);
+                    self.timer_ui.anim.tab_target = 0.0;
+                    self.timer_ui
+                        .anim
+                        .set_bar_width_target(Self::timer_bar_width_for(self.widget_timer.status));
+                    self.sync_timer_anim_timer();
+                    let _ = self.render_widget_for("timer");
+                    let _ = self.render_bar();
+                }
+            }
+            WidgetAction::TimerPhase(phase) => {
+                self.widget_timer.set_phase(phase);
+                self.timer_ui.anim.tab_target = phase.tab_index();
+                self.timer_ui
+                    .anim
+                    .set_bar_width_target(Self::timer_bar_width_for(self.widget_timer.status));
+                self.sync_timer_anim_timer();
+                let _ = self.render_widget_for("timer");
+                let _ = self.render_bar();
+            }
+            WidgetAction::TimerAdjust(delta_sec) => {
+                self.widget_timer
+                    .adjust_seconds(delta_sec, monotonic_now_ms());
+                self.sync_timer_anim_timer();
+                let _ = self.render_widget_for("timer");
+                let _ = self.render_bar();
+            }
+            WidgetAction::WeatherToggleUnit => {
+                let mut next_cfg = self.runtime.config().clone();
+                match self.widget_weather_unit {
+                    WeatherUnit::Celsius => {
+                        self.widget_weather_unit = WeatherUnit::Fahrenheit;
+                        next_cfg.weather_unit = crate::config::schema::WeatherUnit::F;
+                    }
+                    WeatherUnit::Fahrenheit => {
+                        self.widget_weather_unit = WeatherUnit::Celsius;
+                        next_cfg.weather_unit = crate::config::schema::WeatherUnit::C;
+                    }
+                }
+                let _ = self.runtime.store.apply_change(next_cfg, Instant::now());
+                let cfg_clone = self.runtime.config().clone();
+                let cfg_path = self.runtime.data_dir.join("config.json");
+                let _ = self.bg_pool.spawn(move || {
+                    if let Ok(json) = serde_json::to_string_pretty(&cfg_clone) {
+                        let _ = crate::config::storage::atomic_write_text(&cfg_path, &json, false);
+                    }
+                });
+                let _ = self.render_bar();
+                let _ = self.render_widget_for("weather");
+            }
+            WidgetAction::WeatherRefresh => {
+                self.spawn_weather_fetch(None);
+                let _ = self.render_widget_for("weather");
+            }
+            WidgetAction::WeatherToggleSearch => {
+                self.weather_ui.search_open = !self.weather_ui.search_open;
+                if !self.weather_ui.search_open {
+                    self.weather_ui.search_query.clear();
+                    self.weather_ui.search_results.clear();
+                    self.weather_ui.search_loading = false;
+                }
+                self.sync_weather_anim_timer();
+                let _ = self.render_widget_for("weather");
+            }
+            WidgetAction::WeatherSelectCity(idx) => {
+                if let Some(city) = self.weather_ui.search_results.get(idx).cloned() {
+                    self.weather_ui.search_open = false;
+                    self.weather_ui.search_query.clear();
+                    self.weather_ui.search_results.clear();
+                    self.weather_ui.search_loading = false;
+                    self.spawn_weather_fetch(Some((city.lat, city.lon, city.name)));
+                    let _ = self.render_widget_for("weather");
+                }
+            }
+            WidgetAction::WeatherUseAutoLocation => {
+                self.weather_ui.search_open = false;
+                self.weather_ui.search_query.clear();
+                self.weather_ui.search_results.clear();
+                self.weather_ui.search_loading = false;
+                if let Some(ref mut c) = self.widget_weather_cache {
+                    c.lat = None;
+                    c.lon = None;
+                }
+                self.spawn_weather_fetch(None);
+                let _ = self.render_widget_for("weather");
+            }
+            WidgetAction::NoteNew => {
+                self.flush_notes_save();
+                self.widget_notes_cache.add_note();
+                self.notes_copied_toast = false;
+                self.set_notes_edit_text("");
+                let _ = self.render_widget_for("notes");
+            }
+            WidgetAction::NoteSelect(id) => {
+                self.flush_notes_save();
+                if self.widget_notes_cache.select_note(id) {
+                    self.notes_copied_toast = false;
+                    self.set_notes_edit_text(&self.widget_notes_cache.text);
+                    let _ = self.render_widget_for("notes");
+                }
+            }
+            WidgetAction::NoteCopy => {
+                if let Some(txt) = self.read_notes_edit_text() {
+                    self.widget_notes_cache.set_text(txt);
+                }
+                let _ = copy_text_to_clipboard(self.bar_hwnd, &self.widget_notes_cache.text);
+                self.notes_copied_toast = true;
+                let _ = self.render_widget_for("notes");
+            }
+            WidgetAction::NoteDelete(id) => {
+                if self.widget_notes_cache.confirm_delete_id == Some(id) {
+                    self.widget_notes_cache.delete_note(id);
+                    let path = self.runtime.data_dir.join("notes.json");
+                    let _ = self.widget_notes_cache.save_atomic(&path);
+                    self.set_notes_edit_text(&self.widget_notes_cache.text);
+                } else {
+                    self.widget_notes_cache.confirm_delete_id = Some(id);
+                }
+                let _ = self.render_widget_for("notes");
+            }
+            WidgetAction::ShelfAddFile => {
+                self.cc_suspend_dismiss = true;
+                let picked = crate::widgets::shelf::pick_files_dialog(self.bar_hwnd.0 as isize);
+                self.cc_suspend_dismiss = false;
+                if !picked.is_empty() {
+                    for p in picked {
+                        self.widget_shelf.add_path(&p);
+                    }
+                    self.save_shelf_async();
+                    let _ = self.render_widget_for("notes");
+                }
+            }
+            WidgetAction::ShelfOpen(id) => {
+                if let Some(item) = self.widget_shelf.get(id)
+                    && item.exists()
+                {
+                    let _ = open_shell_target(&item.path);
+                    self.close_popup();
+                }
+            }
+            WidgetAction::ShelfRemove(id) => {
+                if self.widget_shelf.remove(id) {
+                    self.save_shelf_async();
+                    let _ = self.render_widget_for("notes");
+                }
+            }
+            WidgetAction::ShelfClear => {
+                if self.widget_shelf.confirm_clear {
+                    self.widget_shelf.clear();
+                    self.save_shelf_async();
+                } else {
+                    self.widget_shelf.confirm_clear = true;
+                }
+                let _ = self.render_widget_for("notes");
+            }
+            WidgetAction::UserLock
+            | WidgetAction::UserSleep
+            | WidgetAction::UserRestart
+            | WidgetAction::UserShutdown => {
+                let power = match action {
+                    WidgetAction::UserLock => PowerAction::Lock,
+                    WidgetAction::UserSleep => PowerAction::Sleep,
+                    WidgetAction::UserRestart => PowerAction::Restart,
+                    WidgetAction::UserShutdown => PowerAction::Shutdown,
+                    _ => unreachable!(),
+                };
+                self.close_popup();
+                let _ = self.render_bar();
+                let res = execute_power_action(power);
+                if !res.is_ok() && res != ServiceOutcome::Cancelled {
+                    tracing::warn!(outcome = %res.user_message(), ?power, "Power action failed");
+                }
+            }
+        }
+    }
+
+    pub(super) fn open_settings_window(&mut self, page: SettingsPage) {
+        self.close_popup();
+        let dark = self.runtime.tokens().is_dark;
+        match open_live_settings_window(
+            self.settings_hwnd,
+            Some(self.bar_hwnd),
+            page,
+            &self.runtime.data_dir,
+            self.runtime.config().clone(),
+            self.dpi,
+            dark,
+            self.transparency_on,
+            false,
+            None,
+        ) {
+            Ok(hwnd) => {
+                self.settings_hwnd = Some(hwnd);
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "Failed opening standalone Settings window");
+            }
+        }
+    }
+
+    pub(super) fn apply_reloaded_settings(&mut self) {
+        self.runtime.store.reload();
+        self.runtime.bar_style_override = None;
+        self.runtime.invalidate_theme_cache();
+        let cfg = self.runtime.config();
+        let new_h = cfg.bar_height.clamp(22, 48) as f32;
+        let new_pad = match self.runtime.effective_bar_style() {
+            BarStyle::Docked => 0.0,
+            BarStyle::Floating | BarStyle::Islands => 4.0,
+        };
+        let new_win_h = new_h + new_pad * 2.0;
+        self.widget_weather_unit = match cfg.weather_unit {
+            crate::config::schema::WeatherUnit::C => WeatherUnit::Celsius,
+            crate::config::schema::WeatherUnit::F => WeatherUnit::Fahrenheit,
+        };
+        if (new_h - self.bar_height).abs() > 0.1 || (new_pad - self.top_pad).abs() > 0.1 {
+            self.bar_height = new_h;
+            self.top_pad = new_pad;
+            self.window_height = new_win_h;
+            self.work_area = Rect::new(
+                self.work_area.x,
+                new_win_h,
+                self.work_area.w,
+                self.work_area.h,
+            );
+            let scale = self.dpi.max(96) as f32 / 96.0;
+            let w_px = (self.screen_w * scale).round().max(1.0) as i32;
+            let h_px = (new_win_h * scale).round().max(1.0) as i32;
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
+                    self.bar_hwnd,
+                    None,
+                    0,
+                    self.screen_y,
+                    w_px,
+                    h_px,
+                    windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
+                        | windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER
+                        | windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
+                );
+            }
+            let _ = self.host.resize(w_px as u32, h_px as u32, 0.0);
+        }
+        self.last_clock = self.runtime.clock_parts();
+        self.sync_media_spin_timer();
+        let _ = self.render_bar();
+    }
+
+    pub(super) fn popup_dimensions_for(&self, wid: &str) -> (f32, f32) {
+        match wid {
+            "control_center" => (CC_POPUP_W_DIP, CC_POPUP_H_DIP),
+            "media" => (
+                MEDIA_POPUP_W_DIP,
+                compute_media_popup_height(&self.runtime.media),
+            ),
+            "search" => (SPOTLIGHT_W_DIP, SPOTLIGHT_H_DIP),
+            "clock" => (340.0, 496.0),
+            "sys_stats" => (356.0, 476.0),
+            "user" => (250.0, 302.0),
+            "active_app" => (246.0, 271.0),
+            "screenshot" => {
+                let h = if self.screenshot_ui.recent.is_empty() {
+                    182.0
+                } else {
+                    252.0
+                };
+                (310.0, h)
+            }
+            "clipboard" => (660.0, 214.0),
+            "timer" => (300.0, 386.0),
+            "notes" => (600.0, 380.0),
+            "weather" => (320.0, 456.0),
+            "tools" => (300.0, 288.0),
+            "notifications" => (340.0, 420.0),
+            _ => (320.0, 180.0),
+        }
+    }
+
+    /// Centralized `PopupRouter`: opens the REAL widget popup fed by live `AppRuntime` snapshots.
+    pub(super) fn toggle_popup_for(&mut self, wid: &str, anchor: Rect) -> Result<()> {
+        if self.popups.toggle(wid).is_none() {
+            self.close_popup();
+            self.render_bar()?;
+            return Ok(());
+        }
+        self.destroy_pw_edit();
+        self.cc_hits.clear();
+        self.cc_hovered = None;
+        self.cc_dragging = None;
+        if let Some(old) = self.popup_hwnd.take() {
+            self.popup_host = None;
+            crate::render::win32_blur::forget_window_blur_state(old);
+            crate::render::cache::clear_brush_cache();
+            unsafe {
+                let _ = DestroyWindow(old);
+            }
+        }
+
+        // Pre-scan recent screenshots BEFORE sizing the popup window so the
+        // 2-column gallery never clips on open.
+        if wid == "notes" {
+            self.sync_bar_anim_timer();
+        }
+        if wid == "screenshot" {
+            self.screenshot_ui.hovered_action = None;
+            self.screenshot_ui.confirm_delete_idx = None;
+            self.screenshot_ui.status_hint = None;
+            let dir = crate::widgets::screenshot::screenshots_dir();
+            self.screenshot_ui.recent = crate::widgets::screenshot::scan_recent_screenshots(
+                &dir,
+                crate::widgets::screenshot::RECENT_GALLERY_LIMIT,
+            );
+        }
+        let (pw, ph) = self.popup_dimensions_for(wid);
+        let scale = self.dpi.max(96) as f32 / 96.0;
+        let placed = if wid == "search" {
+            // Always launch Spotlight dead-center horizontally at the 22% golden vertical position!
+            let mon_w_dip =
+                (self.monitor_bounds.right - self.monitor_bounds.left).max(1) as f32 / scale;
+            let mon_h_dip =
+                (self.monitor_bounds.bottom - self.monitor_bounds.top).max(1) as f32 / scale;
+            let x = ((mon_w_dip - pw) * 0.5).max(8.0);
+            let y = (mon_h_dip * 0.22)
+                .clamp(self.window_height + 16.0, (mon_h_dip - ph - 24.0).max(16.0));
+            Rect::new(x, y, pw, ph)
+        } else {
+            place_popup_below(anchor, pw, ph, self.work_area, 8.0)
+        };
+        let x_px = if wid == "search" {
+            self.monitor_bounds.left + (placed.x * scale).round() as i32
+        } else {
+            (placed.x * scale).round() as i32
+        };
+        let y_px = self.screen_y + (placed.y * scale).round() as i32;
+        let w_px = (placed.w * scale).round().max(1.0) as u32;
+        let h_px = (placed.h * scale).round().max(1.0) as u32;
+
+        let hmod = unsafe { GetModuleHandleW(None) }.map_err(|err| WinBarError::Window {
+            operation: "GetModuleHandleW(Popup)",
+            win_error: err.code().0 as u32,
+        })?;
+        let cls = HSTRING::from(POPUP_CLASS);
+        let title = HSTRING::from("WinBar");
+        let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(popup_wnd_proc),
+            hInstance: HINSTANCE(hmod.0),
+            hCursor: cursor,
+            lpszClassName: PCWSTR(cls.as_ptr()),
+            ..Default::default()
+        };
+        REGISTER_POPUP_CLASS.call_once(|| unsafe {
+            let _ = RegisterClassExW(&wc);
+        });
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                &cls,
+                &title,
+                WS_POPUP,
+                x_px,
+                y_px,
+                w_px as i32,
+                h_px as i32,
+                None,
+                None,
+                Some(HINSTANCE(hmod.0)),
+                None,
+            )
+        }
+        .map_err(|err| WinBarError::Window {
+            operation: "CreateWindowExW(Popup)",
+            win_error: err.code().0 as u32,
+        })?;
+
+        let pop_radius_dip = Self::popup_corner_radius(self.runtime.config().corner_style);
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, self.bar_hwnd.0 as isize);
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                x_px,
+                y_px,
+                w_px as i32,
+                h_px as i32,
+                SWP_NOACTIVATE,
+            );
+        }
+        crate::render::win32_blur::apply_window_corner_preference(hwnd, pop_radius_dip);
+
+        let host = CompositionHost::new_with_options(
+            hwnd,
+            &self.gpu,
+            w_px,
+            h_px,
+            pop_radius_dip * scale,
+            false,
+        )?;
+        let lw = placed.w;
+        let lh = placed.h;
+        self.popup_hwnd = Some(hwnd);
+        self.popup_host = Some(host);
+        self.popup_w_dip = lw;
+        self.popup_h_dip = lh;
+        self.popup_opened_at = Some(Instant::now());
+        if wid == "sys_stats" {
+            self.widget_drives_tick = 0;
+            self.spawn_widget_drives_refresh();
+        } else if wid == "notes" {
+            self.notes_hovered = None;
+            self.notes_copied_toast = false;
+            self.tools_hovered = None;
+            self.widget_shelf.confirm_clear = false;
+            self.widget_notes_cache.confirm_delete_id = None;
+            self.widget_shelf = crate::widgets::shelf::ShelfState::load_from(
+                &self.runtime.data_dir.join("shelf.json"),
+            );
+            self.spawn_notes_load();
+            unsafe {
+                #[link(name = "shell32")]
+                unsafe extern "system" {
+                    fn DragAcceptFiles(hwnd: *mut core::ffi::c_void, f_accept: i32);
+                }
+                DragAcceptFiles(hwnd.0, 1);
+            }
+        } else if wid == "weather" {
+            let mode = self.effective_motion_mode();
+            self.weather_ui.hovered_action = None;
+            self.weather_ui.search_open = false;
+            self.weather_ui.anim.trigger_popup_open(mode);
+            self.spawn_weather_cache_load();
+            self.sync_weather_anim_timer();
+        }
+
+        match wid {
+            "control_center" => {
+                // Non-blocking: display cached telemetry immediately; background workers refresh.
+                self.cc_state.wifi = self.runtime.wifi.clone();
+                self.cc_state.wifi_radio = self.runtime.wifi_radio.clone();
+                self.cc_state.bt_radio = self.runtime.bt_radio.clone();
+                self.cc_state.audio = self.runtime.audio.clone();
+                self.cc_state.brightness = self.runtime.brightness.clone();
+                self.cc_state.battery = self.runtime.battery.clone();
+                self.cc_state.media = ServiceOutcome::Success(self.runtime.media.snapshot.clone());
+                self.cc_state.dnd_on = get_dnd_state();
+                self.cc_state.night_light_on = get_night_light_state();
+                match self.cc_state.page {
+                    ControlCenterPage::Main => {
+                        self.spawn_cc_bt_scan(false);
+                    }
+                    ControlCenterPage::Wifi => {
+                        self.spawn_cc_wifi_scan(false);
+                    }
+                    ControlCenterPage::Bluetooth => {
+                        self.spawn_cc_bt_scan(true);
+                    }
+                    ControlCenterPage::Mixer => {
+                        self.spawn_cc_mixer_refresh();
+                    }
+                }
+                let (wifi_on, bt_on, tiles) = self.cc_anim_inputs();
+                self.cc_state.anim.seed_controls(wifi_on, bt_on, tiles);
+                self.render_cc_popup()?;
+                self.sync_cc_anim_timer();
+            }
+            "media" => {
+                if !self.runtime.media.local_active {
+                    self.spawn_smtc_refresh();
+                }
+                if self.runtime.media.local_tracks.is_empty() {
+                    self.spawn_local_library_scan(false);
+                }
+                if let Some(audio) = self.runtime.audio.ok_ref()
+                    && !self.runtime.media.local_active
+                {
+                    self.runtime.media.volume_pct = audio.volume_pct;
+                    self.runtime.media.muted = audio.muted;
+                }
+                self.render_media_popup()?;
+            }
+            "search" => {
+                let mode = self.effective_motion_mode();
+                self.spot_state.query.clear();
+                self.spot_state.results.clear();
+                self.spot_state.selected = 0;
+                self.spot_state.hovered_row = None;
+                self.spot_state.hovered_control = 0;
+                self.spot_state.confirm_clear_recents = false;
+                self.spot_state.preview_meta = None;
+                self.spot_state.anim.reset_on_open(mode);
+                self.spawn_spot_recents_load();
+                self.spawn_spot_app_index();
+                self.render_spotlight_popup()?;
+                self.sync_spot_anim_timer();
+            }
+            "clock" => {
+                let lt = unsafe { GetLocalTime() };
+                self.clock_ui.utc_offset = crate::widgets::clock::local_utc_offset_label();
+                self.clock_ui.selected_date = None;
+                self.clock_ui.hovered_action = None;
+                self.clock_ui.hovered_cell = None;
+                self.clock_ui.anim.trigger_popup_open(lt.wSecond);
+                self.render_widget_for("clock")?;
+                self.sync_clock_anim_timer();
+            }
+            "sys_stats" => {
+                self.sys_stats_ui.hovered_action = None;
+                self.spawn_widget_drives_refresh();
+                self.render_widget_for("sys_stats")?;
+                self.sync_stats_anim_timer();
+            }
+            "clipboard" => {
+                self.clipboard_ui.hovered_action = None;
+                self.clipboard_ui.confirm_clear = false;
+                self.clipboard_ui.confirm_delete_id = None;
+                let (tx, tw) =
+                    crate::widgets::render::utility::clipboard_tab_rect(self.clipboard_ui.filter);
+                self.clipboard_ui.anim.set_tab_target(tx, tw);
+                self.clipboard_ui.anim.reset_tick();
+                self.render_widget_for("clipboard")?;
+            }
+            "screenshot" => {
+                self.render_widget_for("screenshot")?;
+            }
+            other => {
+                self.render_widget_for(other)?;
+            }
+        }
+
+        if let Some(h) = self.popup_host.as_ref() {
+            let mode = resolve_motion_mode(
+                self.runtime.config().motion_mode,
+                system_animations_enabled(),
+            );
+            if wid == "search" {
+                h.play_spotlight_entrance(mode, scale)?;
+            } else {
+                h.play_entrance_scaled(mode, scale)?;
+            }
+        }
+        // Reveal ONLY after glass + first frame + entrance animation start (zero blank flash!).
+        // Use SW_SHOW + SetForegroundWindow so click-outside dismiss and Esc work reliably,
+        // while WS_EX_NOACTIVATE on bar_hwnd prevents toggle-bounce on bar clicks.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd);
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(hwnd));
+        }
+        self.sync_clock_anim_timer();
+        self.sync_stats_anim_timer();
+        self.sync_cc_anim_timer();
+        self.render_bar()?;
+        Ok(())
+    }
+
+    pub(super) fn stats_targets(&self) -> (f32, f32, f32, f32) {
+        match self.runtime.stats.ok_ref() {
+            Some(s) => (
+                s.cpu_pct as f32,
+                s.ram_pct as f32,
+                s.gpu_pct.unwrap_or(0) as f32,
+                s.disk_active_pct.unwrap_or(0) as f32,
+            ),
+            None => (0.0, 0.0, 0.0, 0.0),
+        }
+    }
+
+    pub(super) fn sync_stats_anim_timer(&mut self) {
+        let mode = resolve_motion_mode(
+            self.runtime.config().motion_mode,
+            system_animations_enabled(),
+        );
+        let (tc, tr, tg, td) = self.stats_targets();
+        let bar_hov = self.hovered == Some("sys_stats");
+        let popup_open = self.popups.active_widget() == Some("sys_stats");
+        let want = !self
+            .sys_stats_ui
+            .anim
+            .is_idle(mode, tc, tr, tg, td, bar_hov, popup_open);
+        if want && !self.sys_stats_anim_active {
+            self.sys_stats_anim_active = true;
+            unsafe {
+                let _ = SetTimer(Some(self.bar_hwnd), TIMER_STATS_ANIM, 16, None);
+            }
+        } else if !want && self.sys_stats_anim_active {
+            self.sys_stats_anim_active = false;
+            self.sys_stats_ui.anim.reset_tick();
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(
+                    Some(self.bar_hwnd),
+                    TIMER_STATS_ANIM,
+                );
+            }
+        }
+    }
+
+    fn screenshot_icon_screen_center(&self) -> (f32, f32) {
+        let scale = self.dpi.max(96) as f32 / 96.0;
+        let bar_left = self.monitor_bounds.left as f32;
+        let bar_top = self.screen_y as f32;
+        if let Some(hit) = self
+            .hits
+            .iter()
+            .find(|h| h.wid == "screenshot" || h.wid == "tools")
+        {
+            let cx = bar_left + (hit.rect.x + hit.rect.w * 0.5) * scale;
+            let cy = bar_top + (hit.rect.y + hit.rect.h * 0.5) * scale;
+            return (cx, cy);
+        }
+        // Fallback smoothly to top-center of bar if the screenshot icon is disabled.
+        (
+            bar_left + (self.screen_w * 0.5) * scale,
+            bar_top + (self.bar_height * 0.5) * scale,
+        )
+    }
+
+    fn launch_capture_fly_and_save(&mut self, region: crate::widgets::screenshot::CapturedRegion) {
+        let scale = self.dpi.max(96) as f32 / 96.0;
+        let (dst_cx, dst_cy) = self.screenshot_icon_screen_center();
+        let mode = self.effective_motion_mode();
+        let dur_ms = match mode {
+            crate::render::anim::MotionMode::Expressive => 680,
+            crate::render::anim::MotionMode::Crisp => 460,
+            crate::render::anim::MotionMode::Reduced => 0,
+        };
+
+        // 0. Enter blue Focus Capture scanning state on the bar icon while screenshot flies in.
+        self.bar_anim.trigger_screenshot_capturing();
+        self.sync_bar_anim_timer();
+        let _ = self.render_bar();
+
+        // 1. Frame 0: spawn click-through shrink-and-fly GPU animation straight to the icon!
+        let fly_region = region.clone();
+        crate::widgets::capture_anim::spawn_fly_to_icon_animation(
+            fly_region,
+            self.monitor_bounds,
+            dst_cx,
+            dst_cy,
+            scale,
+            dur_ms,
+            self.bar_hwnd,
+            WM_APP_SCREENSHOT_LANDED,
+        );
+
+        // 2. Parallel background save: WIC PNG + clipboard copy (zero UI-thread blocking!).
+        let hwnd_raw = self.bar_hwnd.0 as isize;
+        let _ = std::thread::Builder::new()
+            .name("winbar-v3-capture-save".to_owned())
+            .spawn(move || {
+                let dir = crate::widgets::screenshot::screenshots_dir();
+                let ok = match crate::widgets::screenshot::save_bgra_png_and_clipboard(&region, &dir)
+                {
+                    Ok(p) => {
+                        tracing::info!(path = %p.display(), "Saved native capture + copied to clipboard");
+                        1usize
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "Failed to save native capture");
+                        0usize
+                    }
+                };
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(hwnd_raw as *mut _)),
+                        WM_APP_SCREENSHOT_SAVED,
+                        WPARAM(ok),
+                        LPARAM(0),
+                    );
+                }
+            });
+    }
+
+    pub(super) fn sync_clip_anim_timer(&mut self) {
+        let mode = self.effective_motion_mode();
+        let popup_open = self.popups.active_widget() == Some("clipboard");
+        let want = popup_open
+            && self
+                .clipboard_ui
+                .anim
+                .needs_tick(mode, self.clipboard_ui.search_focused);
+        if want && !self.clip_anim_active {
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::SetTimer(
+                    Some(self.bar_hwnd),
+                    TIMER_CLIP_ANIM,
+                    16,
+                    None,
+                );
+            }
+            self.clip_anim_active = true;
+        } else if !want && self.clip_anim_active {
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(
+                    Some(self.bar_hwnd),
+                    TIMER_CLIP_ANIM,
+                );
+            }
+            self.clip_anim_active = false;
+        }
+    }
+
+    pub(super) fn timer_bar_width_for(status: crate::widgets::timer::TimerStatus) -> f32 {
+        match status {
+            crate::widgets::timer::TimerStatus::Idle => 30.0,
+            crate::widgets::timer::TimerStatus::Expired => 70.0,
+            crate::widgets::timer::TimerStatus::Running
+            | crate::widgets::timer::TimerStatus::Paused => 78.0,
+        }
+    }
+
+    pub(super) fn sync_timer_anim_timer(&mut self) {
+        let mode = self.effective_motion_mode();
+        let now_ms = crate::widgets::timer::monotonic_now_ms();
+        let prog = self.widget_timer.progress_ratio(now_ms);
+        self.timer_ui
+            .anim
+            .set_bar_width_target(Self::timer_bar_width_for(self.widget_timer.status));
+        let tok = self.runtime.tokens();
+        let col = crate::widgets::render::utility::timer_target_color(
+            self.widget_timer.status,
+            self.widget_timer.phase,
+            &tok,
+        );
+        let running = self.widget_timer.status == crate::widgets::timer::TimerStatus::Running;
+        let expired = self.widget_timer.status == crate::widgets::timer::TimerStatus::Expired;
+        let want = self
+            .timer_ui
+            .anim
+            .needs_tick(mode, prog, col, running, expired);
+        if want && !self.timer_anim_active {
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::SetTimer(
+                    Some(self.bar_hwnd),
+                    TIMER_TIMER_ANIM,
+                    16,
+                    None,
+                );
+            }
+            self.timer_anim_active = true;
+        } else if !want && self.timer_anim_active {
+            self.timer_ui.anim.reset_tick();
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(
+                    Some(self.bar_hwnd),
+                    TIMER_TIMER_ANIM,
+                );
+            }
+            self.timer_anim_active = false;
+        }
+    }
+
+    pub(super) fn sync_clock_anim_timer(&mut self) {
+        let mode = resolve_motion_mode(
+            self.runtime.config().motion_mode,
+            system_animations_enabled(),
+        );
+        let bar_hov = self.hovered == Some("clock");
+        let popup_open = self.popups.active_widget() == Some("clock");
+        let want = !self.clock_ui.anim.is_idle(mode, bar_hov, popup_open);
+        if want && !self.clock_anim_active {
+            self.clock_anim_active = true;
+            unsafe {
+                let _ = SetTimer(Some(self.bar_hwnd), TIMER_CLOCK_ANIM, 16, None);
+            }
+        } else if !want && self.clock_anim_active {
+            self.clock_anim_active = false;
+            self.clock_ui.anim.reset_tick();
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(
+                    Some(self.bar_hwnd),
+                    TIMER_CLOCK_ANIM,
+                );
+            }
+        }
+    }
+
+    pub(super) fn sync_notif_anim_timer(&mut self) {
+        let want = !self
+            .notif_anim
+            .is_idle(self.notif_state.active_toast.is_some());
+        if want && !self.notif_anim_active {
+            self.notif_anim_active = true;
+            unsafe {
+                let _ = SetTimer(Some(self.bar_hwnd), TIMER_NOTIF_ANIM, 16, None);
+            }
+        } else if !want && self.notif_anim_active {
+            self.notif_anim_active = false;
+            self.notif_anim.reset_tick();
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(
+                    Some(self.bar_hwnd),
+                    TIMER_NOTIF_ANIM,
+                );
+            }
+        }
+    }
+
+    /// Spawns the dedicated MTA Windows `UserNotificationListener` poller (`1.5s` cadence,
+    /// exponential backoff when denied/unavailable, clean exit when bar window closes).
+    pub(super) fn spawn_notif_listener(&self) {
+        let tx = self.widget_tx.clone();
+        let hwnd_raw = self.bar_hwnd.0 as isize;
+        let _ = std::thread::Builder::new()
+            .name("winbar-v3-notif-mta".to_owned())
+            .spawn(move || {
+                let _apt = crate::platform::com::ApartmentGuard::init_mta("notif-mta").ok();
+                let mut listener_opt = None;
+                let mut last_access = crate::widgets::notifications::NotifAccessState::Pending;
+                let mut backoff_secs: u64 = 5;
+                let mut next_retry = std::time::Instant::now();
+                let mut last_sig = String::new();
+
+                loop {
+                    if !unsafe {
+                        windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(HWND(
+                            hwnd_raw as *mut _,
+                        )))
+                        .as_bool()
+                    } {
+                        break;
+                    }
+                    if listener_opt.is_none() && std::time::Instant::now() >= next_retry {
+                        let (access, listener) =
+                            crate::widgets::notifications_winrt::request_listener();
+                        if access != last_access {
+                            last_access = access;
+                            let _ = tx.try_send(WidgetAsyncEvent::Notifications {
+                                access,
+                                items: Vec::new(),
+                            });
+                            unsafe {
+                                let _ = PostMessageW(
+                                    Some(HWND(hwnd_raw as *mut _)),
+                                    WM_APP_NOTIF_UPDATE,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                        }
+                        if let Some(l) = listener {
+                            listener_opt = Some(l);
+                            backoff_secs = 5;
+                        } else {
+                            next_retry = std::time::Instant::now()
+                                + std::time::Duration::from_secs(backoff_secs);
+                            backoff_secs = (backoff_secs * 2).min(60);
+                        }
+                    }
+
+                    if let Some(ref l) = listener_opt {
+                        match crate::widgets::notifications_winrt::poll_toast_notifications(l) {
+                            Ok(items) => {
+                                let sig: String = items
+                                    .iter()
+                                    .map(|n| format!("{}:{}", n.id, n.title))
+                                    .collect::<Vec<_>>()
+                                    .join("|");
+                                if sig != last_sig {
+                                    last_sig = sig;
+                                    let _ = tx.try_send(WidgetAsyncEvent::Notifications {
+                                        access:
+                                            crate::widgets::notifications::NotifAccessState::Allowed,
+                                        items,
+                                    });
+                                    unsafe {
+                                        let _ = PostMessageW(
+                                            Some(HWND(hwnd_raw as *mut _)),
+                                            WM_APP_NOTIF_UPDATE,
+                                            WPARAM(0),
+                                            LPARAM(0),
+                                        );
+                                    }
+                                }
+                            }
+                            Err(()) => {
+                                listener_opt = None;
+                                next_retry = std::time::Instant::now()
+                                    + std::time::Duration::from_secs(backoff_secs);
+                                backoff_secs = (backoff_secs * 2).min(60);
+                            }
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1600));
+                }
+            });
+    }
+}
