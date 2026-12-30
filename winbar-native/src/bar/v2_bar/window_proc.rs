@@ -1241,6 +1241,10 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                 {
                     st.dispatch_media_action(act, rect, x);
                 } else if let Some(hit) = st.hits.iter().find(|h| h.rect.contains(x, y)).cloned() {
+                    if hit.wid == "update_now" {
+                        st.trigger_bar_update_install();
+                        return LRESULT(0);
+                    }
                     let (zone, idx, drop_x) = st.compute_bar_drop_target(x);
                     st.bar_drag = Some(BarDragState {
                         wid: hit.wid,

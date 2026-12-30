@@ -1746,18 +1746,21 @@ impl UnifiedBarState {
                 },
                 BarUpdateEvent::Progress(p) => {
                     self.bar_update_progress = Some(p);
+                    redraw_bar = true;
                     redraw_user = true;
                 }
                 BarUpdateEvent::InstallDevReady(msg) => {
                     self.bar_update_downloading = false;
                     self.bar_update_progress = None;
                     self.bar_update_status = Some(msg);
+                    redraw_bar = true;
                     redraw_user = true;
                 }
                 BarUpdateEvent::InstallError(err) => {
                     self.bar_update_downloading = false;
                     self.bar_update_progress = None;
                     self.bar_update_status = Some(err);
+                    redraw_bar = true;
                     redraw_user = true;
                 }
             }

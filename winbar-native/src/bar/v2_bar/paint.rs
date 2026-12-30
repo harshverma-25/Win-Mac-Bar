@@ -224,7 +224,14 @@ impl UnifiedBarState {
             .map(|d| (d.wid, d.anchor, d.cur_x, d.drop_x));
         let left_w = self.group_width(&groups.left);
         let center_w = self.group_width(&groups.center_items);
-        let right_w = self.group_width(&groups.right);
+        let show_update_pill = self.available_update.is_some() || self.bar_update_downloading;
+        let update_pill_w = 72.0_f32;
+        let update_reserve = if show_update_pill {
+            update_pill_w + (self.runtime.config().item_spacing.clamp(2, 16) as f32)
+        } else {
+            0.0
+        };
+        let right_w = self.group_width(&groups.right) + update_reserve;
         let geometry_key = (
             style,
             [
@@ -358,6 +365,8 @@ impl UnifiedBarState {
         let user_avatar = self.user_avatar_bytes.clone();
         let user_spin_t = self.user_spin_t;
         let user_has_update = self.available_update.is_some();
+        let bar_update_downloading = self.bar_update_downloading;
+        let bar_update_progress = self.bar_update_progress;
         let factory = self.gpu.d2d_factory.clone();
         let widget_widths: Vec<(&'static str, f32)> = groups
             .left
@@ -2655,6 +2664,72 @@ impl UnifiedBarState {
                         }
                         x += item_gap;
                     }
+                }
+                if show_update_pill {
+                    if !groups.right.is_empty() {
+                        x += item_gap;
+                    }
+                    let pill_h = (ri.h - 6.0).clamp(18.0, 24.0);
+                    let pill_y = ri.y + (ri.h - pill_h) * 0.5;
+                    let ur = Rect::new(x, pill_y, update_pill_w, pill_h);
+                    let is_hov = hovered == Some("update_now");
+                    let u_bg = make_brush(
+                        dc,
+                        Rgba::new(0x10, 0xB9, 0x81, if is_hov { 92 } else { 58 }),
+                    )?;
+                    let u_bd = make_brush(
+                        dc,
+                        Rgba::new(0x34, 0xD3, 0x99, if is_hov { 235 } else { 185 }),
+                    )?;
+                    fill_rr(dc, ur, pill_h * 0.5, &u_bg);
+                    if bar_update_downloading {
+                        let pct = bar_update_progress.unwrap_or(0.0).clamp(0.0, 1.0);
+                        let prog_b = make_brush(dc, Rgba::new(0x10, 0xB9, 0x81, 145))?;
+                        fill_rr(
+                            dc,
+                            Rect::new(ur.x, ur.y, (ur.w * pct).max(pill_h), ur.h),
+                            pill_h * 0.5,
+                            &prog_b,
+                        );
+                    }
+                    stroke_rr(dc, ur, pill_h * 0.5, &u_bd, 1.0);
+                    let lbl = if bar_update_downloading {
+                        let pct =
+                            (bar_update_progress.unwrap_or(0.0).clamp(0.0, 1.0) * 100.0).round()
+                                as u32;
+                        format!("{pct}%")
+                    } else {
+                        "Update".to_owned()
+                    };
+                    let u_fg = as_brush(&make_brush(
+                        dc,
+                        if tok.is_dark {
+                            Rgba::new(0xEC, 0xFD, 0xF5, 255)
+                        } else {
+                            Rgba::new(0x06, 0x5F, 0x46, 255)
+                        },
+                    )?)?;
+                    text.draw_text(
+                        dc,
+                        &lbl,
+                        D2D_RECT_F {
+                            left: ur.x + 6.0,
+                            top: ur.y,
+                            right: ur.right() - 6.0,
+                            bottom: ur.bottom(),
+                        },
+                        &u_fg,
+                        TextStyle {
+                            family: DEFAULT_FONT_FAMILY,
+                            size_dip: FONT_CAPTION,
+                            semibold: true,
+                            centered: true,
+                        },
+                    )?;
+                    hits.push(BarHit {
+                        wid: "update_now",
+                        rect: ur,
+                    });
                 }
             }
             if let Some((_drag_wid, drag_anchor, drag_cur_x, drop_x)) = drag_overlay {

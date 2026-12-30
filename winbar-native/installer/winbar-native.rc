@@ -17,12 +17,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Harsh Verma\0"
             VALUE "FileDescription", "Infinity Bar Native Menu Bar for Windows 11\0"
-            VALUE "FileVersion", "3.0.3\0"
+            VALUE "FileVersion", "3.0.4\0"
             VALUE "InternalName", "winbar-native\0"
             VALUE "LegalCopyright", "MIT License\0"
             VALUE "OriginalFilename", "winbar-native.exe\0"
             VALUE "ProductName", "Infinity Bar\0"
-            VALUE "ProductVersion", "3.0.3\0"
+            VALUE "ProductVersion", "3.0.4\0"
         END
     END
     BLOCK "VarFileInfo"
