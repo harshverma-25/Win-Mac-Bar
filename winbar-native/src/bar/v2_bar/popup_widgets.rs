@@ -1714,36 +1714,41 @@ impl UnifiedBarState {
         let mut redraw_user = false;
         while let Ok(ev) = self.bar_update_rx.try_recv() {
             match ev {
-                BarUpdateEvent::CheckResult(out) => match out {
-                    crate::updater::http::UpdateCheckOutcome::Available {
-                        latest_tag,
-                        asset_url,
-                        asset_size,
-                        asset_sha256,
-                        ..
-                    } => {
-                        let state_path = self.runtime.data_dir.join("update_state.json");
-                        let u_state = crate::updater::UpdateCheckState::load(&state_path);
-                        if u_state.should_show_tag(&latest_tag) {
-                            self.available_update = Some(BarAvailableUpdate {
-                                latest_tag,
-                                asset_url,
-                                asset_size,
-                                asset_sha256,
-                            });
-                            self.bar_update_status = None;
-                            redraw_bar = true;
-                            redraw_user = true;
-                        }
+                BarUpdateEvent::CheckResult(out) => {
+                    if self.bar_update_downloading {
+                        continue;
                     }
-                    crate::updater::http::UpdateCheckOutcome::UpToDate { .. } => {
-                        if self.available_update.take().is_some() {
-                            redraw_bar = true;
-                            redraw_user = true;
+                    match out {
+                        crate::updater::http::UpdateCheckOutcome::Available {
+                            latest_tag,
+                            asset_url,
+                            asset_size,
+                            asset_sha256,
+                            ..
+                        } => {
+                            let state_path = self.runtime.data_dir.join("update_state.json");
+                            let u_state = crate::updater::UpdateCheckState::load(&state_path);
+                            if u_state.should_show_tag(&latest_tag) {
+                                self.available_update = Some(BarAvailableUpdate {
+                                    latest_tag,
+                                    asset_url,
+                                    asset_size,
+                                    asset_sha256,
+                                });
+                                self.bar_update_status = None;
+                                redraw_bar = true;
+                                redraw_user = true;
+                            }
                         }
+                        crate::updater::http::UpdateCheckOutcome::UpToDate { .. } => {
+                            if self.available_update.take().is_some() {
+                                redraw_bar = true;
+                                redraw_user = true;
+                            }
+                        }
+                        crate::updater::http::UpdateCheckOutcome::Error(_) => {}
                     }
-                    crate::updater::http::UpdateCheckOutcome::Error(_) => {}
-                },
+                }
                 BarUpdateEvent::Progress(p) => {
                     self.bar_update_progress = Some(p);
                     redraw_bar = true;

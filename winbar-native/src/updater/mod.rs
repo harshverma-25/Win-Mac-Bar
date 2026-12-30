@@ -19,8 +19,7 @@ pub const UPDATE_MANIFEST_URL_X64: &str =
     "https://github.com/harshverma-25/infinity-bar/releases/latest/download/update.json";
 pub const UPDATE_MANIFEST_URL_ARM64: &str =
     "https://github.com/harshverma-25/infinity-bar/releases/latest/download/update-arm64.json";
-#[allow(dead_code)]
-pub const AUTO_CHECK_INTERVAL_SEC: f64 = 6.0 * 3600.0;
+pub const AUTO_CHECK_INTERVAL_SEC: f64 = 3600.0;
 const ALLOWED_HOSTS: &[&str] = &[
     "github.com",
     "objects.githubusercontent.com",

@@ -471,62 +471,119 @@ pub fn run_winbar(data_dir: std::path::PathBuf, opts: WinBarOptions) -> Result<i
 
     if !opts.safe_mode && !opts.disable_tray && st.runtime.config().auto_check_updates {
         let state_path = st.runtime.data_dir.join("update_state.json");
+        let cfg_path = st.runtime.data_dir.join("config.json");
         let u_tx = st.bar_update_tx.clone();
         let u_hwnd = hwnd.0 as isize;
         let _ = thread::Builder::new()
             .name("winbar-v3-auto-update".to_owned())
             .spawn(move || {
+                // Short startup settle before the first check.
                 thread::sleep(std::time::Duration::from_secs(3));
-                let mut u_state = crate::updater::UpdateCheckState::load(&state_path);
-                let now_sec = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs_f64())
-                    .unwrap_or(0.0);
-                // Respect the 6-hour auto-check cadence (UPD-06); allow retry on clock rollback.
-                if u_state.last_check > 0.0
-                    && now_sec >= u_state.last_check
-                    && !u_state.should_auto_check(now_sec)
-                {
-                    tracing::debug!("Auto-update check skipped (within 6h interval)");
-                    return;
-                }
-                let out =
-                    crate::updater::http::check_latest_release_https(env!("CARGO_PKG_VERSION"));
-                match &out {
-                    crate::updater::http::UpdateCheckOutcome::Available { latest_tag, .. } => {
-                        if u_state.should_show_tag(latest_tag) {
-                            tracing::info!(
-                                latest = %latest_tag,
-                                current = env!("CARGO_PKG_VERSION"),
-                                "Infinity Bar update available"
-                            );
+                let interval =
+                    std::time::Duration::from_secs_f64(crate::updater::AUTO_CHECK_INTERVAL_SEC);
+                let slice = std::time::Duration::from_secs(10);
+                let mut first_run = true;
+                loop {
+                    if !unsafe {
+                        windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(HWND(
+                            u_hwnd as *mut _,
+                        )))
+                    }
+                    .as_bool()
+                    {
+                        break;
+                    }
+                    // Honor live Settings toggle on subsequent hourly checks.
+                    if !first_run {
+                        let enabled = std::fs::read_to_string(&cfg_path)
+                            .ok()
+                            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                            .and_then(|v| v.get("auto_check_updates").and_then(|b| b.as_bool()))
+                            .unwrap_or(true);
+                        if !enabled {
+                            tracing::debug!("Auto-update check skipped (disabled in settings)");
+                            let mut waited = std::time::Duration::ZERO;
+                            while waited < interval {
+                                if !unsafe {
+                                    windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(HWND(
+                                        u_hwnd as *mut _,
+                                    )))
+                                }
+                                .as_bool()
+                                {
+                                    return;
+                                }
+                                let step = slice.min(interval - waited);
+                                thread::sleep(step);
+                                waited += step;
+                            }
+                            continue;
                         }
-                        u_state.last_check = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_secs_f64())
-                            .unwrap_or(0.0);
-                        let _ = u_state.save(&state_path);
                     }
-                    crate::updater::http::UpdateCheckOutcome::UpToDate { latest_tag, .. } => {
-                        tracing::debug!(latest = %latest_tag, "Infinity Bar is up to date");
-                        u_state.last_check = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_secs_f64())
-                            .unwrap_or(0.0);
-                        let _ = u_state.save(&state_path);
+                    first_run = false;
+
+                    let mut u_state = crate::updater::UpdateCheckState::load(&state_path);
+                    let out =
+                        crate::updater::http::check_latest_release_https(env!("CARGO_PKG_VERSION"));
+                    match &out {
+                        crate::updater::http::UpdateCheckOutcome::Available {
+                            latest_tag, ..
+                        } => {
+                            if u_state.should_show_tag(latest_tag) {
+                                tracing::info!(
+                                    latest = %latest_tag,
+                                    current = env!("CARGO_PKG_VERSION"),
+                                    "Infinity Bar update available"
+                                );
+                            }
+                            u_state.last_check = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs_f64())
+                                .unwrap_or(0.0);
+                            let _ = u_state.save(&state_path);
+                        }
+                        crate::updater::http::UpdateCheckOutcome::UpToDate {
+                            latest_tag, ..
+                        } => {
+                            tracing::debug!(latest = %latest_tag, "Infinity Bar is up to date");
+                            u_state.last_check = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs_f64())
+                                .unwrap_or(0.0);
+                            let _ = u_state.save(&state_path);
+                        }
+                        crate::updater::http::UpdateCheckOutcome::Error(err) => {
+                            tracing::debug!(error = %err, "Background auto-update check skipped");
+                        }
                     }
-                    crate::updater::http::UpdateCheckOutcome::Error(err) => {
-                        tracing::debug!(error = %err, "Background auto-update check skipped");
+                    if u_tx.send(BarUpdateEvent::CheckResult(out)).is_err() {
+                        break;
                     }
-                }
-                let _ = u_tx.send(BarUpdateEvent::CheckResult(out));
-                unsafe {
-                    let _ = PostMessageW(
-                        Some(HWND(u_hwnd as *mut _)),
-                        WM_APP_BAR_UPDATE_EVENT,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(u_hwnd as *mut _)),
+                            WM_APP_BAR_UPDATE_EVENT,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+
+                    // Sleep 1 hour in short slices so shutdown exits promptly.
+                    let mut waited = std::time::Duration::ZERO;
+                    while waited < interval {
+                        if !unsafe {
+                            windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(HWND(
+                                u_hwnd as *mut _,
+                            )))
+                        }
+                        .as_bool()
+                        {
+                            return;
+                        }
+                        let step = slice.min(interval - waited);
+                        thread::sleep(step);
+                        waited += step;
+                    }
                 }
             });
     }
