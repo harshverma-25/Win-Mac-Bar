@@ -63,9 +63,10 @@ pub fn draw_circular_avatar(
     true
 }
 
-/// Returns the compact logical height of the User Profile popup.
-pub fn user_popup_height() -> f32 {
-    12.0 + 72.0 + 12.0 + 8.0 + 5.0 * 38.0 + 10.0
+/// Returns the logical height of the User Profile popup.
+pub fn user_popup_height(has_update_banner: bool) -> f32 {
+    let banner_h = if has_update_banner { 56.0 } else { 0.0 };
+    12.0 + 72.0 + banner_h + 12.0 + 8.0 + 5.0 * 38.0 + 10.0
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -184,30 +185,104 @@ pub(super) fn draw_user(
         },
     )?;
     let accent_b = as_brush(&make_brush(dc, tok.accent)?)?;
+    let sub_text = if user.update_downloading {
+        let pct = (user.update_progress.unwrap_or(0.0).clamp(0.0, 1.0) * 100.0).round() as u32;
+        format!("Downloading update… {pct}%")
+    } else if let Some(ref tag) = user.update_tag {
+        format!("Update {tag} available")
+    } else {
+        "Windows Account".to_owned()
+    };
     text.draw_text(
         dc,
-        if user.has_update {
-            "Update available"
-        } else {
-            "Windows Account"
-        },
+        &sub_text,
         D2D_RECT_F {
             left: card.x + 70.0,
             top: card.y + 39.0,
             right: card.right() - 12.0,
             bottom: card.y + 57.0,
         },
-        if user.has_update { &accent_b } else { &muted },
+        if user.has_update || user.update_downloading {
+            &accent_b
+        } else {
+            &muted
+        },
         TextStyle {
             family: DEFAULT_FONT_FAMILY,
             size_dip: FONT_CAPTION,
-            semibold: user.has_update,
+            semibold: user.has_update || user.update_downloading,
             centered: false,
         },
     )?;
 
+    // Highlighted frosted glass Update banner/button when an update is available or updating.
+    let mut y = card.bottom() + 10.0;
+    if user.update_tag.is_some() || user.update_downloading || user.update_status.is_some() {
+        let ub_r = Rect::new(pad, y, cw, 44.0);
+        let ub_bg = make_brush(
+            dc,
+            Rgba::new(
+                tok.accent.r,
+                tok.accent.g,
+                tok.accent.b,
+                if tok.is_dark { 56 } else { 38 },
+            ),
+        )?;
+        let ub_rim = make_brush(dc, Rgba::new(tok.accent.r, tok.accent.g, tok.accent.b, 175))?;
+        fill_rr(dc, ub_r, 14.0, &ub_bg);
+        stroke_rr(dc, ub_r, 14.0, &ub_rim, 0.9);
+
+        let btn_lbl = if user.update_downloading {
+            let pct = (user.update_progress.unwrap_or(0.0).clamp(0.0, 1.0) * 100.0).round() as u32;
+            format!("Updating… {pct}%")
+        } else if let Some(ref st) = user.update_status {
+            st.clone()
+        } else if let Some(ref tag) = user.update_tag {
+            format!("Update to {tag}")
+        } else {
+            "Check for Updates".to_owned()
+        };
+        text.draw_text(
+            dc,
+            &btn_lbl,
+            D2D_RECT_F {
+                left: ub_r.x + 14.0,
+                top: ub_r.y,
+                right: ub_r.right() - 14.0,
+                bottom: ub_r.bottom() - if user.update_downloading { 6.0 } else { 0.0 },
+            },
+            &fg,
+            TextStyle {
+                family: DEFAULT_FONT_FAMILY,
+                size_dip: 12.5,
+                semibold: true,
+                centered: true,
+            },
+        )?;
+        if user.update_downloading {
+            let pct = user.update_progress.unwrap_or(0.0).clamp(0.0, 1.0);
+            let track_r = Rect::new(ub_r.x + 14.0, ub_r.bottom() - 8.0, ub_r.w - 28.0, 4.0);
+            let trk_b = make_brush(dc, Rgba::new(255, 255, 255, 45))?;
+            let fl_b = make_brush(dc, tok.accent)?;
+            fill_rr(dc, track_r, 2.0, &trk_b);
+            fill_rr(
+                dc,
+                Rect::new(track_r.x, track_r.y, (track_r.w * pct).max(4.0), 4.0),
+                2.0,
+                &fl_b,
+            );
+        } else {
+            hits.push(WidgetHit {
+                rect: ub_r,
+                action: WidgetAction::UserInstallUpdate,
+            });
+        }
+        y = ub_r.bottom() + 10.0;
+    } else {
+        y = card.bottom() + 12.0;
+    }
+
     // Subtle hairline separator before system rows
-    let mut y = card.bottom() + 12.0;
     let div_b = make_brush(
         dc,
         if tok.is_dark {

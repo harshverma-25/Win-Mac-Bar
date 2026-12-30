@@ -599,8 +599,17 @@ impl UnifiedBarState {
         let pop_radius_dip = Self::popup_corner_radius(self.runtime.config().corner_style);
         let mut bundle = WidgetPreviewBundle {
             widget_id: wid.to_owned(),
-            user: UserState::with_name(self.runtime.user_name.clone(), false)
-                .with_avatar(self.user_avatar_bytes.clone()),
+            user: UserState::with_name(
+                self.runtime.user_name.clone(),
+                self.available_update.is_some(),
+            )
+            .with_avatar(self.user_avatar_bytes.clone())
+            .with_update(
+                self.available_update.as_ref().map(|u| u.latest_tag.clone()),
+                self.bar_update_downloading,
+                self.bar_update_progress,
+                self.bar_update_status.clone(),
+            ),
             active_app: aa,
             sys_stats: self.widget_sys_history.clone(),
             sys_stats_ui: self.sys_stats_ui.clone(),
@@ -1281,6 +1290,12 @@ impl UnifiedBarState {
                 }
                 let _ = self.render_widget_for("notes");
             }
+            WidgetAction::UserInstallUpdate => {
+                self.trigger_bar_update_install();
+            }
+            WidgetAction::UserCheckUpdate => {
+                self.trigger_bar_update_check();
+            }
             WidgetAction::UserLock
             | WidgetAction::UserSleep
             | WidgetAction::UserRestart
@@ -1557,6 +1572,201 @@ impl UnifiedBarState {
         let _ = self.render_bar();
     }
 
+    pub(super) fn trigger_bar_update_check(&mut self) {
+        let tx = self.bar_update_tx.clone();
+        let hwnd_raw = self.bar_hwnd.0 as isize;
+        let _ = std::thread::Builder::new()
+            .name("winbar-v3-bar-update-check".to_owned())
+            .spawn(move || {
+                let out =
+                    crate::updater::http::check_latest_release_https(env!("CARGO_PKG_VERSION"));
+                let _ = tx.send(BarUpdateEvent::CheckResult(out));
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(hwnd_raw as *mut _)),
+                        WM_APP_BAR_UPDATE_EVENT,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            });
+    }
+
+    pub(super) fn trigger_bar_update_install(&mut self) {
+        if self.bar_update_downloading {
+            return;
+        }
+        let Some(avail) = self.available_update.clone() else {
+            self.trigger_bar_update_check();
+            return;
+        };
+        let Some(url) = avail.asset_url else {
+            self.bar_update_status = Some("No downloadable asset URL".to_owned());
+            let _ = self.render_widget_for("user");
+            return;
+        };
+        self.bar_update_downloading = true;
+        self.bar_update_progress = Some(0.0);
+        self.bar_update_status = None;
+        let _ = self.render_widget_for("user");
+
+        let tx = self.bar_update_tx.clone();
+        let hwnd_raw = self.bar_hwnd.0 as isize;
+        let _ = std::thread::Builder::new()
+            .name("winbar-v3-bar-update-dl".to_owned())
+            .spawn(move || {
+                let cancel = std::sync::atomic::AtomicBool::new(false);
+                let mut last_pct: i32 = -1;
+                let tx_prog = tx.clone();
+                let res = crate::updater::apply::download_and_verify_update(
+                    &url,
+                    &avail.latest_tag,
+                    avail.asset_size,
+                    avail.asset_sha256.as_deref(),
+                    &cancel,
+                    |dl, tot| {
+                        let ratio = if tot > 0 {
+                            (dl as f32 / tot as f32).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let pct = (ratio * 100.0).round() as i32;
+                        if pct >= last_pct + 2 {
+                            last_pct = pct;
+                            let _ = tx_prog.send(BarUpdateEvent::Progress(ratio));
+                            unsafe {
+                                let _ = PostMessageW(
+                                    Some(HWND(hwnd_raw as *mut _)),
+                                    WM_APP_BAR_UPDATE_EVENT,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                        }
+                    },
+                );
+                match res {
+                    Ok(path) => match crate::updater::apply::apply_verified_update(&path) {
+                        Ok(true) => unsafe {
+                            let _ = PostMessageW(
+                                Some(HWND(hwnd_raw as *mut _)),
+                                WM_CLOSE,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        },
+                        Ok(false) => {
+                            let _ = tx.send(BarUpdateEvent::InstallDevReady(format!(
+                                "Verified {} (Dev build)",
+                                avail.latest_tag
+                            )));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(BarUpdateEvent::InstallError(e));
+                        }
+                    },
+                    Err(e) => {
+                        let _ = tx.send(BarUpdateEvent::InstallError(e));
+                    }
+                }
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(hwnd_raw as *mut _)),
+                        WM_APP_BAR_UPDATE_EVENT,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            });
+    }
+
+    pub(super) fn drain_bar_update_events(&mut self) {
+        let mut redraw_bar = false;
+        let mut redraw_user = false;
+        while let Ok(ev) = self.bar_update_rx.try_recv() {
+            match ev {
+                BarUpdateEvent::CheckResult(out) => match out {
+                    crate::updater::http::UpdateCheckOutcome::Available {
+                        latest_tag,
+                        asset_url,
+                        asset_size,
+                        asset_sha256,
+                        ..
+                    } => {
+                        let state_path = self.runtime.data_dir.join("update_state.json");
+                        let u_state = crate::updater::UpdateCheckState::load(&state_path);
+                        if u_state.should_show_tag(&latest_tag) {
+                            self.available_update = Some(BarAvailableUpdate {
+                                latest_tag,
+                                asset_url,
+                                asset_size,
+                                asset_sha256,
+                            });
+                            self.bar_update_status = None;
+                            redraw_bar = true;
+                            redraw_user = true;
+                        }
+                    }
+                    crate::updater::http::UpdateCheckOutcome::UpToDate { .. } => {
+                        if self.available_update.take().is_some() {
+                            redraw_bar = true;
+                            redraw_user = true;
+                        }
+                    }
+                    crate::updater::http::UpdateCheckOutcome::Error(_) => {}
+                },
+                BarUpdateEvent::Progress(p) => {
+                    self.bar_update_progress = Some(p);
+                    redraw_user = true;
+                }
+                BarUpdateEvent::InstallDevReady(msg) => {
+                    self.bar_update_downloading = false;
+                    self.bar_update_progress = None;
+                    self.bar_update_status = Some(msg);
+                    redraw_user = true;
+                }
+                BarUpdateEvent::InstallError(err) => {
+                    self.bar_update_downloading = false;
+                    self.bar_update_progress = None;
+                    self.bar_update_status = Some(err);
+                    redraw_user = true;
+                }
+            }
+        }
+        if redraw_bar {
+            let _ = self.render_bar();
+        }
+        if redraw_user && self.popups.active_widget() == Some("user") {
+            let (w, h) = self.popup_dimensions_for("user");
+            self.popup_w_dip = w;
+            self.popup_h_dip = h;
+            if let Some(ph) = self.popup_hwnd {
+                let scale = self.dpi.max(96) as f32 / 96.0;
+                let wp = (w * scale).round() as i32;
+                let hp = (h * scale).round() as i32;
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
+                        ph,
+                        None,
+                        0,
+                        0,
+                        wp,
+                        hp,
+                        windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
+                            | windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER
+                            | windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
+                    );
+                }
+                if let Some(ref mut host) = self.popup_host {
+                    let r_px =
+                        Self::popup_corner_radius(self.runtime.config().corner_style) * scale;
+                    let _ = host.resize(wp as u32, hp as u32, r_px);
+                }
+            }
+            let _ = self.render_widget_for("user");
+        }
+    }
+
     pub(super) fn popup_dimensions_for(&self, wid: &str) -> (f32, f32) {
         let (raw_w, raw_h) = match wid {
             "control_center" => (CC_POPUP_W_DIP, CC_POPUP_H_DIP),
@@ -1569,7 +1779,11 @@ impl UnifiedBarState {
             "sys_stats" => (356.0, 476.0),
             "user" => (
                 296.0,
-                crate::widgets::render::user_popup::user_popup_height(),
+                crate::widgets::render::user_popup::user_popup_height(
+                    self.available_update.is_some()
+                        || self.bar_update_downloading
+                        || self.bar_update_status.is_some(),
+                ),
             ),
             "active_app" => (246.0, 271.0),
             "screenshot" => (310.0, 252.0),

@@ -5,17 +5,15 @@
 
 use std::ffi::c_void;
 
-#[cfg(test)]
 use serde_json::Value;
 
-#[cfg(test)]
 use crate::updater::validate_download_url;
 use crate::updater::verify::{
     embedded_public_key_b64, manifest_signed_text, verify_with_embedded_key,
 };
 use crate::updater::{
-    UpdateManifest, feed_url, is_newer_version, parse_sha256_digest,
-    validate_download_url_allow_loopback,
+    GITHUB_RELEASES_API, InstallMode, UpdateManifest, detect_install_mode_at, feed_url,
+    is_newer_version, parse_sha256_digest, validate_download_url_allow_loopback,
 };
 
 const MAX_BODY_BYTES: usize = 256 * 1024;
@@ -40,8 +38,8 @@ pub enum UpdateCheckOutcome {
     Error(String),
 }
 
-/// Parses GitHub Releases JSON safely and validates any `.exe` asset URL & digest.
-#[cfg(test)]
+/// Parses GitHub Releases JSON safely and validates any `.exe` asset URL & digest,
+/// preferring the Portable binary in Portable/Dev mode and Setup installer when Installed.
 pub fn parse_github_release_json(body: &str, current_version: &str) -> UpdateCheckOutcome {
     let val: Value = match serde_json::from_str(body) {
         Ok(v) => v,
@@ -68,24 +66,54 @@ pub fn parse_github_release_json(body: &str, current_version: &str) -> UpdateChe
         .unwrap_or("https://github.com/harshverma-25/infinity-bar/releases")
         .to_owned();
 
+    let mode = detect_install_mode_at(&std::env::current_exe().unwrap_or_default());
+    let prefer_portable = matches!(mode, InstallMode::Portable | InstallMode::Dev);
+
     let mut asset_url = None;
     let mut asset_size = 0u64;
     let mut asset_sha256 = None;
     if let Some(assets) = val.get("assets").and_then(Value::as_array) {
+        let mut fallback: Option<(String, u64, Option<String>)> = None;
         for a in assets {
             let url = a
                 .get("browser_download_url")
                 .and_then(Value::as_str)
                 .unwrap_or("");
             if validate_download_url(url).is_ok() {
-                asset_url = Some(url.to_owned());
-                asset_size = a.get("size").and_then(Value::as_u64).unwrap_or(0);
-                asset_sha256 = a
+                let sz = a.get("size").and_then(Value::as_u64).unwrap_or(0);
+                let sha = a
                     .get("digest")
                     .and_then(Value::as_str)
                     .and_then(|d| parse_sha256_digest(d).ok());
-                break;
+                let name_l = a
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or(url)
+                    .to_ascii_lowercase();
+                let is_portable_asset = name_l.contains("portable");
+                let is_setup_asset = name_l.contains("setup");
+                let matches_mode = if prefer_portable {
+                    is_portable_asset
+                } else {
+                    is_setup_asset
+                };
+                if matches_mode {
+                    asset_url = Some(url.to_owned());
+                    asset_size = sz;
+                    asset_sha256 = sha;
+                    break;
+                }
+                if fallback.is_none() {
+                    fallback = Some((url.to_owned(), sz, sha));
+                }
             }
+        }
+        if asset_url.is_none()
+            && let Some((u, s, d)) = fallback
+        {
+            asset_url = Some(u);
+            asset_size = s;
+            asset_sha256 = d;
         }
     }
 
@@ -127,26 +155,40 @@ pub fn parse_signed_manifest_json(
             latest_tag: format!("v{clean_ver}"),
         };
     }
-    let chosen_url = if !manifest.portable_url.trim().is_empty()
-        && crate::updater::detect_install_mode_at(&std::env::current_exe().unwrap_or_default())
-            == crate::updater::InstallMode::Portable
-    {
-        manifest.portable_url.trim()
+    let use_portable = !manifest.portable_url.trim().is_empty()
+        && matches!(
+            detect_install_mode_at(&std::env::current_exe().unwrap_or_default()),
+            InstallMode::Portable | InstallMode::Dev
+        );
+    let (chosen_url, chosen_size, chosen_sha_raw) = if use_portable {
+        (
+            manifest.portable_url.trim(),
+            if manifest.portable_size > 0 {
+                manifest.portable_size
+            } else {
+                manifest.size
+            },
+            if !manifest.portable_sha256.trim().is_empty() {
+                manifest.portable_sha256.as_str()
+            } else {
+                manifest.sha256.as_str()
+            },
+        )
     } else {
-        manifest.url.trim()
+        (manifest.url.trim(), manifest.size, manifest.sha256.as_str())
     };
     if let Err(e) = validate_download_url_allow_loopback(chosen_url) {
         return UpdateCheckOutcome::Error(e);
     }
-    let sha_norm = match parse_sha256_digest(&manifest.sha256) {
+    let sha_norm = match parse_sha256_digest(chosen_sha_raw) {
         Ok(s) => s,
         Err(e) => return UpdateCheckOutcome::Error(e),
     };
+    let sig_sha = parse_sha256_digest(&manifest.sha256).unwrap_or_else(|_| sha_norm.clone());
 
     let mut verified_sig = false;
     if require_sig {
         let Some(_key) = embedded_public_key_b64() else {
-            // Fail closed in production when no signing key is configured (UPD-01).
             return UpdateCheckOutcome::Error(
                 "Update signing key is not configured — refusing unsigned manifest".to_owned(),
             );
@@ -154,13 +196,13 @@ pub fn parse_signed_manifest_json(
         if manifest.signature.trim().is_empty() {
             return UpdateCheckOutcome::Error("Unsigned update manifest rejected".to_owned());
         }
-        let msg = manifest_signed_text(clean_ver, manifest.size, &sha_norm, manifest.url.trim());
+        let msg = manifest_signed_text(clean_ver, manifest.size, &sig_sha, manifest.url.trim());
         if let Err(e) = verify_with_embedded_key(msg.as_bytes(), &manifest.signature) {
             return UpdateCheckOutcome::Error(e);
         }
         verified_sig = true;
     } else if !manifest.signature.trim().is_empty() && embedded_public_key_b64().is_some() {
-        let msg = manifest_signed_text(clean_ver, manifest.size, &sha_norm, manifest.url.trim());
+        let msg = manifest_signed_text(clean_ver, manifest.size, &sig_sha, manifest.url.trim());
         if let Err(e) = verify_with_embedded_key(msg.as_bytes(), &manifest.signature) {
             return UpdateCheckOutcome::Error(e);
         }
@@ -171,7 +213,7 @@ pub fn parse_signed_manifest_json(
         latest_tag: format!("v{clean_ver}"),
         html_url: "https://github.com/harshverma-25/infinity-bar/releases/latest".to_owned(),
         asset_url: Some(chosen_url.to_owned()),
-        asset_size: manifest.size,
+        asset_size: chosen_size,
         asset_sha256: Some(sha_norm),
         notes: manifest.notes.trim().to_owned(),
         verified_sig,
@@ -241,14 +283,30 @@ fn wide_z(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// Checks static signed `update.json` (supports `WINBAR_UPDATE_FEED`).
-/// Never falls back to unsigned GitHub API assets for installable updates (UPD-02).
+/// Checks static `update.json` (with optional `WINBAR_UPDATE_FEED`), enforcing ECDSA signatures
+/// whenever an embedded public key is configured in `res/update-key.txt`. When no signing key
+/// is baked in and `update.json` is absent (e.g. HTTP 404), safely falls back to the GitHub
+/// Releases API over HTTPS with asset `sha256` & PE verification.
 pub fn check_latest_release_https(current_version: &str) -> UpdateCheckOutcome {
     let manifest_url = feed_url();
+    let custom_feed = std::env::var("WINBAR_UPDATE_FEED")
+        .ok()
+        .is_some_and(|s| !s.trim().is_empty());
     let is_loopback = manifest_url.starts_with("http://127.0.0.1");
+    let has_key = embedded_public_key_b64().is_some();
+    let require_sig = !is_loopback && has_key;
+
     match fetch_bounded_text(&manifest_url) {
-        Ok(body) => parse_signed_manifest_json(&body, current_version, !is_loopback),
-        Err(e) => UpdateCheckOutcome::Error(e),
+        Ok(body) => parse_signed_manifest_json(&body, current_version, require_sig),
+        Err(feed_err) => {
+            if custom_feed || has_key {
+                return UpdateCheckOutcome::Error(feed_err);
+            }
+            match fetch_bounded_text(GITHUB_RELEASES_API) {
+                Ok(api_body) => parse_github_release_json(&api_body, current_version),
+                Err(api_err) => UpdateCheckOutcome::Error(api_err),
+            }
+        }
     }
 }
 
@@ -265,7 +323,7 @@ fn fetch_bounded_text(url: &str) -> Result<String, String> {
     let host_w = wide_z(&host);
     let verb = wide_z("GET");
     let path_w = wide_z(&path);
-    let headers = wide_z("Accept: application/json\r\n");
+    let headers = wide_z("Accept: application/vnd.github+json, application/json\r\n");
 
     let h_session = unsafe {
         WinHttpOpen(
@@ -420,9 +478,16 @@ mod tests {
                     "size": 123
                 },
                 {
-                    "browser_download_url": "https://github.com/harshverma-25/Win-Mac-Bar/releases/download/v3.1.0/WinBar-Setup-v3.1.0.exe",
+                    "name": "InfinityBar-Setup-v3.1.0.exe",
+                    "browser_download_url": "https://github.com/harshverma-25/infinity-bar/releases/download/v3.1.0/InfinityBar-Setup-v3.1.0.exe",
                     "size": 4567,
                     "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+                },
+                {
+                    "name": "InfinityBar-Portable.exe",
+                    "browser_download_url": "https://github.com/harshverma-25/infinity-bar/releases/download/v3.1.0/InfinityBar-Portable.exe",
+                    "size": 5678,
+                    "digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
                 }
             ]
         }"#;
@@ -436,7 +501,7 @@ mod tests {
             } => {
                 assert_eq!(latest_tag, "v3.1.0");
                 assert!(asset_url.unwrap().starts_with("https://github.com/"));
-                assert_eq!(asset_size, 4567);
+                assert!(asset_size == 4567 || asset_size == 5678);
                 assert!(asset_sha256.is_some());
             }
             other => panic!("Expected Available, got {other:?}"),

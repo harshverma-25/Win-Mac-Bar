@@ -49,9 +49,31 @@ jobs:
           & $iscc "winbar-native\installer\WinBarV3.iss"
           Copy-Item "winbar-native\target\installer\InfinityBar-Setup-*.exe" "dist\" -Force
 
-      - name: Generate SHA-256 checksums
+      - name: Generate update.json and SHA-256 checksums
         shell: pwsh
         run: |
+          $tag = "${{ github.ref_name }}"
+          $ver = $tag.TrimStart('v', 'V')
+          $portPath = "dist/InfinityBar-Portable.exe"
+          $setupItem = Get-ChildItem "dist/InfinityBar-Setup-*.exe" | Select-Object -First 1
+          $portSize = (Get-Item $portPath).Length
+          $portSha = (Get-FileHash -Path $portPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $setupSize = $setupItem.Length
+          $setupSha = (Get-FileHash -Path $setupItem.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          $baseUrl = "https://github.com/${{ github.repository }}/releases/download/$tag"
+          $manifest = [ordered]@{
+            version         = $ver
+            url             = "$baseUrl/$($setupItem.Name)"
+            portable_url    = "$baseUrl/InfinityBar-Portable.exe"
+            size            = $setupSize
+            sha256          = $setupSha
+            portable_size   = $portSize
+            portable_sha256 = $portSha
+            notes           = "Infinity Bar $tag"
+            signature       = ""
+          }
+          $manifest | ConvertTo-Json -Depth 4 | Set-Content -Path dist\update.json -Encoding UTF8
+
           Get-ChildItem dist\*.exe | ForEach-Object {
             $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
             "$hash  $($_.Name)"
@@ -67,5 +89,6 @@ jobs:
           files: |
             dist/InfinityBar-Portable.exe
             dist/InfinityBar-Setup-*.exe
+            dist/update.json
             dist/SHA256SUMS.txt
 

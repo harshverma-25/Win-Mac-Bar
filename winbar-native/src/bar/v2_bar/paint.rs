@@ -357,6 +357,7 @@ impl UnifiedBarState {
             .unwrap_or(false);
         let user_avatar = self.user_avatar_bytes.clone();
         let user_spin_t = self.user_spin_t;
+        let user_has_update = self.available_update.is_some();
         let factory = self.gpu.d2d_factory.clone();
         let widget_widths: Vec<(&'static str, f32)> = groups
             .left
@@ -640,6 +641,34 @@ impl UnifiedBarState {
                                     let _ = sink.Close();
                                     dc.DrawGeometry(&geo, &spin_b, 2.0, None);
                                 }
+                            }
+                        }
+                        // Glowing update badge dot when a newer Infinity Bar release is available.
+                        if user_has_update {
+                            let bx = av_cx + av_r * 0.72;
+                            let by = cy + av_r * 0.72;
+                            let cut_b = make_brush(
+                                dc,
+                                Rgba::new(tok.bar_bg_rgb.0, tok.bar_bg_rgb.1, tok.bar_bg_rgb.2, 240),
+                            )?;
+                            let dot_b = make_brush(dc, Rgba::new(0x34, 0xD3, 0x99, 255))?;
+                            unsafe {
+                                dc.FillEllipse(
+                                    &D2D1_ELLIPSE {
+                                        point: Vector2 { X: bx, Y: by },
+                                        radiusX: 4.2,
+                                        radiusY: 4.2,
+                                    },
+                                    &cut_b,
+                                );
+                                dc.FillEllipse(
+                                    &D2D1_ELLIPSE {
+                                        point: Vector2 { X: bx, Y: by },
+                                        radiusX: 2.9,
+                                        radiusY: 2.9,
+                                    },
+                                    &dot_b,
+                                );
                             }
                         }
                     }

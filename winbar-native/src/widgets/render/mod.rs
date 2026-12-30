@@ -166,6 +166,8 @@ pub enum WidgetAction {
     UserSleep,
     UserRestart,
     UserShutdown,
+    UserInstallUpdate,
+    UserCheckUpdate,
     OpenTool(&'static str),
     NotifToggleDnd,
     NotifDismiss(u32),

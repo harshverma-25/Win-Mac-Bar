@@ -13,13 +13,17 @@ pub enum UserPopupAction {
     Power(PowerAction),
 }
 
-/// Account metadata + avatar displayed by the `user` widget.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Account metadata + avatar + live update banner displayed by the `user` widget.
+#[derive(Debug, Clone, PartialEq)]
 pub struct UserState {
     pub display_name: String,
     pub initials: String,
     pub has_update: bool,
     pub avatar_bytes: Option<Arc<[u8]>>,
+    pub update_tag: Option<String>,
+    pub update_downloading: bool,
+    pub update_progress: Option<f32>,
+    pub update_status: Option<String>,
 }
 
 impl UserState {
@@ -47,11 +51,30 @@ impl UserState {
             display_name,
             has_update,
             avatar_bytes: None,
+            update_tag: None,
+            update_downloading: false,
+            update_progress: None,
+            update_status: None,
         }
     }
 
     pub fn with_avatar(mut self, avatar_bytes: Option<Arc<[u8]>>) -> Self {
         self.avatar_bytes = avatar_bytes;
+        self
+    }
+
+    pub fn with_update(
+        mut self,
+        update_tag: Option<String>,
+        downloading: bool,
+        progress: Option<f32>,
+        status: Option<String>,
+    ) -> Self {
+        self.has_update = update_tag.is_some();
+        self.update_tag = update_tag;
+        self.update_downloading = downloading;
+        self.update_progress = progress;
+        self.update_status = status;
         self
     }
 }

@@ -197,6 +197,7 @@ pub fn run_winbar(data_dir: std::path::PathBuf, opts: WinBarOptions) -> Result<i
         };
     }
     let user_avatar_bytes = crate::widgets::user::load_windows_avatar_bytes();
+    let (bar_update_tx, bar_update_rx) = mpsc::channel();
     let auto_open_mode = opts.open_popup.is_some() || opts.smoke_close_ms.is_some();
 
     let mut initial_clip = ClipboardHistory::default();
@@ -229,6 +230,12 @@ pub fn run_winbar(data_dir: std::path::PathBuf, opts: WinBarOptions) -> Result<i
         bar_drag: None,
         user_avatar_bytes,
         user_spin_t: 1.0,
+        available_update: None,
+        bar_update_downloading: false,
+        bar_update_progress: None,
+        bar_update_status: None,
+        bar_update_tx,
+        bar_update_rx,
         popups: PopupManager::default(),
         popup_hwnd: None,
         popup_host: None,
@@ -464,10 +471,12 @@ pub fn run_winbar(data_dir: std::path::PathBuf, opts: WinBarOptions) -> Result<i
 
     if !opts.safe_mode && !opts.disable_tray && st.runtime.config().auto_check_updates {
         let state_path = st.runtime.data_dir.join("update_state.json");
+        let u_tx = st.bar_update_tx.clone();
+        let u_hwnd = hwnd.0 as isize;
         let _ = thread::Builder::new()
             .name("winbar-v3-auto-update".to_owned())
             .spawn(move || {
-                thread::sleep(std::time::Duration::from_secs(4));
+                thread::sleep(std::time::Duration::from_secs(3));
                 let mut u_state = crate::updater::UpdateCheckState::load(&state_path);
                 let now_sec = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -483,13 +492,13 @@ pub fn run_winbar(data_dir: std::path::PathBuf, opts: WinBarOptions) -> Result<i
                 }
                 let out =
                     crate::updater::http::check_latest_release_https(env!("CARGO_PKG_VERSION"));
-                match out {
+                match &out {
                     crate::updater::http::UpdateCheckOutcome::Available { latest_tag, .. } => {
-                        if u_state.skipped_version != latest_tag {
+                        if u_state.should_show_tag(latest_tag) {
                             tracing::info!(
                                 latest = %latest_tag,
                                 current = env!("CARGO_PKG_VERSION"),
-                                "WinBar update available — open Settings > Updates & About"
+                                "Infinity Bar update available"
                             );
                         }
                         u_state.last_check = std::time::SystemTime::now()
@@ -499,7 +508,7 @@ pub fn run_winbar(data_dir: std::path::PathBuf, opts: WinBarOptions) -> Result<i
                         let _ = u_state.save(&state_path);
                     }
                     crate::updater::http::UpdateCheckOutcome::UpToDate { latest_tag, .. } => {
-                        tracing::debug!(latest = %latest_tag, "WinBar is up to date");
+                        tracing::debug!(latest = %latest_tag, "Infinity Bar is up to date");
                         u_state.last_check = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
                             .map(|d| d.as_secs_f64())
@@ -509,6 +518,15 @@ pub fn run_winbar(data_dir: std::path::PathBuf, opts: WinBarOptions) -> Result<i
                     crate::updater::http::UpdateCheckOutcome::Error(err) => {
                         tracing::debug!(error = %err, "Background auto-update check skipped");
                     }
+                }
+                let _ = u_tx.send(BarUpdateEvent::CheckResult(out));
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(u_hwnd as *mut _)),
+                        WM_APP_BAR_UPDATE_EVENT,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
                 }
             });
     }

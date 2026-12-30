@@ -160,6 +160,7 @@ const WM_APP_POPUP_WHEEL: u32 = WM_APP + 116;
 const WM_APP_WEATHER_UPDATE: u32 = WM_APP + 117;
 const WM_APP_POPUP_DROPFILES: u32 = WM_APP + 118;
 const WM_APP_NOTIF_UPDATE: u32 = WM_APP + 119;
+const WM_APP_BAR_UPDATE_EVENT: u32 = WM_APP + 130;
 const WM_APP_TOAST_MOVE: u32 = WM_APP + 140;
 const WM_APP_TOAST_LEAVE: u32 = WM_APP + 141;
 const WM_APP_TOAST_CLICK: u32 = WM_APP + 142;
@@ -336,6 +337,21 @@ struct BarDragState {
     drop_x: f32,
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct BarAvailableUpdate {
+    pub latest_tag: String,
+    pub asset_url: Option<String>,
+    pub asset_size: u64,
+    pub asset_sha256: Option<String>,
+}
+
+pub(super) enum BarUpdateEvent {
+    CheckResult(crate::updater::http::UpdateCheckOutcome),
+    Progress(f32),
+    InstallError(String),
+    InstallDevReady(String),
+}
+
 struct UnifiedBarState {
     runtime: AppRuntime,
     gpu: GpuDevice,
@@ -364,6 +380,12 @@ struct UnifiedBarState {
     bar_drag: Option<BarDragState>,
     user_avatar_bytes: Option<std::sync::Arc<[u8]>>,
     user_spin_t: f32,
+    available_update: Option<BarAvailableUpdate>,
+    bar_update_downloading: bool,
+    bar_update_progress: Option<f32>,
+    bar_update_status: Option<String>,
+    bar_update_tx: mpsc::Sender<BarUpdateEvent>,
+    bar_update_rx: mpsc::Receiver<BarUpdateEvent>,
     popups: PopupManager,
     popup_hwnd: Option<HWND>,
     popup_host: Option<CompositionHost>,

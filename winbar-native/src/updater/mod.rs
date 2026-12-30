@@ -61,6 +61,10 @@ pub struct UpdateManifest {
     pub size: u64,
     pub sha256: String,
     #[serde(default)]
+    pub portable_size: u64,
+    #[serde(default)]
+    pub portable_sha256: String,
+    #[serde(default)]
     pub notes: String,
     #[serde(default)]
     pub signature: String,

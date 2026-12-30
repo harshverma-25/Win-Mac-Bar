@@ -101,6 +101,10 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                 }
                 return LRESULT(0);
             }
+            WM_APP_BAR_UPDATE_EVENT => {
+                st.drain_bar_update_events();
+                return LRESULT(0);
+            }
             WM_APP_WIDGET_UPDATE => {
                 if st.drain_widget_events()
                     && let Some(active) = st.popups.active_widget().map(str::to_owned)

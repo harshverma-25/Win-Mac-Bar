@@ -35,8 +35,8 @@ pub fn download_and_verify_update(
         .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-')
         .collect();
     let pid = std::process::id();
-    let dest = std::env::temp_dir().join(format!("WinBar-update-{safe_ver}-{pid}.exe"));
-    let part = std::env::temp_dir().join(format!("WinBar-update-{safe_ver}-{pid}.exe.part"));
+    let dest = std::env::temp_dir().join(format!("InfinityBar-update-{safe_ver}-{pid}.exe"));
+    let part = std::env::temp_dir().join(format!("InfinityBar-update-{safe_ver}-{pid}.exe.part"));
     let _ = fs::remove_file(&part);
 
     let (is_https, host, port, path) = crate::media::stream_proxy::parse_url_parts(url)
@@ -49,7 +49,7 @@ pub fn download_and_verify_update(
     };
     use windows::core::{HSTRING, PCWSTR};
 
-    let ua = HSTRING::from("WinBar-V3-Updater");
+    let ua = HSTRING::from("InfinityBar-Updater");
     let session = unsafe {
         WinHttpOpen(
             PCWSTR(ua.as_ptr()),
@@ -104,6 +104,31 @@ pub fn download_and_verify_update(
             let _ = WinHttpCloseHandle(session);
         }
         return Err("Failed to start update download".to_owned());
+    }
+
+    // Verify HTTP 2xx status code before writing binary payload.
+    const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
+    const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
+    let mut status_code: u32 = 0;
+    let mut status_sz: u32 = std::mem::size_of::<u32>() as u32;
+    let got_status = unsafe {
+        windows::Win32::Networking::WinHttp::WinHttpQueryHeaders(
+            req,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            None,
+            Some((&mut status_code as *mut u32).cast()),
+            &mut status_sz,
+            std::ptr::null_mut(),
+        )
+        .is_ok()
+    };
+    if got_status && !(200..300).contains(&status_code) {
+        unsafe {
+            let _ = WinHttpCloseHandle(req);
+            let _ = WinHttpCloseHandle(conn);
+            let _ = WinHttpCloseHandle(session);
+        }
+        return Err(format!("Update download returned HTTP {status_code}"));
     }
 
     let mut file = match File::create(&part) {
@@ -217,7 +242,7 @@ pub fn apply_verified_update(verified_exe: &Path) -> Result<bool, String> {
         }
         InstallMode::Portable => {
             let pid = std::process::id();
-            let helper = std::env::temp_dir().join("winbar-v3-apply-update.ps1");
+            let helper = std::env::temp_dir().join("infinitybar-apply-update.ps1");
             let cur_s = cur_exe.to_string_lossy().replace('\'', "''");
             let new_s = verified_exe.to_string_lossy().replace('\'', "''");
             let bak_s = format!("{cur_s}.bak");
