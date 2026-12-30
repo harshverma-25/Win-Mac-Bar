@@ -18,6 +18,7 @@ param(
     [string]$ExePath,
     [string]$Version,
     [string]$Url,
+    [string]$PortablePath = "",
     [string]$PortableUrl = "",
     [string]$Notes = "",
     [string]$OutJson = "$PSScriptRoot\..\update.json"
@@ -83,14 +84,23 @@ $ec = [System.Security.Cryptography.ECDsa]::Create($params)
 $sigBytes = $ec.SignData($msgBytes, [System.Security.Cryptography.HashAlgorithmName]::SHA256)
 $sigB64 = [Convert]::ToBase64String($sigBytes)
 
+$portSize = 0
+$portSha = ""
+if ($PortablePath -and (Test-Path $PortablePath)) {
+    $portSize = (Get-Item $PortablePath).Length
+    $portSha = (Get-FileHash -Path $PortablePath -Algorithm SHA256).Hash.ToLowerInvariant()
+}
+
 $manifest = [ordered]@{
-    version      = $cleanVer
-    url          = $Url.Trim()
-    portable_url = $PortableUrl.Trim()
-    size         = $size
-    sha256       = $sha256
-    notes        = $Notes
-    signature    = $sigB64
+    version         = $cleanVer
+    url             = $Url.Trim()
+    portable_url    = $PortableUrl.Trim()
+    size            = $size
+    sha256          = $sha256
+    portable_size   = $portSize
+    portable_sha256 = $portSha
+    notes           = $Notes
+    signature       = $sigB64
 }
 $manifest | ConvertTo-Json -Depth 4 | Set-Content -Path $OutJson -Encoding UTF8
 Write-Output "Signed update.json written to: $OutJson"

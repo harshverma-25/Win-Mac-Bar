@@ -1,7 +1,7 @@
 ; Inno Setup 6 Installer Script for WinBar 3.0 Native (DRAFT — ISCC.exe not yet installed locally)
 ; Preserves exact WinBar v2 AppId for seamless in-place upgrade when approved for release.
 #define MyAppName "Infinity Bar"
-#define MyAppVersion "3.0.2"
+#define MyAppVersion "3.0.3"
 #define MyAppPublisher "Harsh Verma"
 #define MyAppURL "https://github.com/harshverma-25/infinity-bar"
 #define MyAppExeName "winbar-native.exe"
@@ -25,6 +25,7 @@ Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
 CloseApplications=yes
+AppMutex=WinBar_V3_Dev_Mutex
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -44,7 +45,7 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilen
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "WinBar"; ValueData: """{app}\{#MyAppExeName}"""; Flags: uninsdeletevalue; Tasks: autostart
 
 [UninstallRun]
-Filename: "taskkill.exe"; Parameters: "/IM {#MyAppExeName}"; Flags: runhidden; RunOnceId: "StopWinBarV3"
+Filename: "taskkill.exe"; Parameters: "/F /IM {#MyAppExeName}"; Flags: runhidden; RunOnceId: "StopWinBarV3"
 
 [UninstallDelete]
 Type: files; Name: "{localappdata}\Programs\{#MyAppName}\*.log"
@@ -59,5 +60,6 @@ begin
 end;
 
 [Run]
-Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall
+Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Parameters: "--restart-wait-ms 1500"; Flags: nowait skipifnotsilent
 

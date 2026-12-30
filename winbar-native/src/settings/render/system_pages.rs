@@ -273,13 +273,6 @@ pub(super) fn draw_updates_about_page(
 
     y += 10.0;
     y = draw_section_label(dc, text, cx, y, cw, "MAINTENANCE", c)?;
-    let maint_h = if state.last_backup_path.is_some() {
-        80.0
-    } else {
-        62.0
-    };
-    draw_card_frame(dc, Rect::new(cx, y, cw, maint_h), c)?;
-    let mut bx = cx + 18.0;
     let buttons: &[(&str, f32, SettingsAction)] = if state.backup_exists {
         &[
             ("Config Folder", 112.0, SettingsAction::OpenConfigFolder),
@@ -296,8 +289,28 @@ pub(super) fn draw_updates_about_page(
             ("Import…", 82.0, SettingsAction::ImportConfig),
         ]
     };
+    let right_edge = cx + cw - 18.0;
+    let mut bx = cx + 18.0;
+    let mut row_idx = 0usize;
+    let mut btn_rects = Vec::with_capacity(buttons.len());
     for (lbl, bw, act) in buttons {
-        let br = Rect::new(bx, y + 15.0, *bw, 32.0);
+        if bx > cx + 18.0 && bx + *bw > right_edge {
+            row_idx += 1;
+            bx = cx + 18.0;
+        }
+        let by = y + 15.0 + row_idx as f32 * 40.0;
+        btn_rects.push((Rect::new(bx, by, *bw, 32.0), *lbl, act));
+        bx += *bw + 8.0;
+    }
+    let btn_rows_h = 62.0 + row_idx as f32 * 40.0;
+    let maint_h = btn_rows_h
+        + if state.last_backup_path.is_some() {
+            20.0
+        } else {
+            0.0
+        };
+    draw_card_frame(dc, Rect::new(cx, y, cw, maint_h), c)?;
+    for (br, lbl, act) in btn_rects {
         draw_pill_btn(
             dc,
             text,
@@ -312,7 +325,6 @@ pub(super) fn draw_updates_about_page(
             rect: br,
             action: act.clone(),
         });
-        bx += *bw + 8.0;
     }
     if let Some(bp) = &state.last_backup_path {
         text.draw_text(
@@ -320,9 +332,9 @@ pub(super) fn draw_updates_about_page(
             &format!("Last backup: {bp}"),
             D2D_RECT_F {
                 left: cx + 18.0,
-                top: y + 52.0,
+                top: y + btn_rows_h - 4.0,
                 right: cx + cw - 18.0,
-                bottom: y + 72.0,
+                bottom: y + btn_rows_h + 14.0,
             },
             &muted,
             TextStyle {

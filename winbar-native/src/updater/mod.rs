@@ -146,10 +146,11 @@ pub fn validate_download_url(url: &str) -> Result<(), String> {
     let rest = trimmed
         .strip_prefix("https://")
         .ok_or_else(|| "Update URL must use HTTPS".to_owned())?;
-    let host_and_path = rest.split('?').next().unwrap_or(rest);
-    let (host, path) = host_and_path
+    let host_and_path = rest.split(['?', '#']).next().unwrap_or(rest);
+    let (host_raw, path) = host_and_path
         .split_once('/')
         .ok_or_else(|| "Update URL missing path".to_owned())?;
+    let host = host_raw.split(':').next().unwrap_or(host_raw);
     let host_low = host.to_ascii_lowercase();
     if !ALLOWED_HOSTS.contains(&host_low.as_str()) {
         return Err(format!("Untrusted update host: {host}"));
@@ -165,14 +166,39 @@ pub fn validate_download_url_allow_loopback(url: &str) -> Result<(), String> {
     let trimmed = url.trim();
     #[cfg(any(test, debug_assertions))]
     if let Some(rest) = trimmed.strip_prefix("http://") {
-        let host_port = rest.split('/').next().unwrap_or(rest);
+        let no_qf = rest.split(['?', '#']).next().unwrap_or(rest);
+        let (host_port, path) = no_qf.split_once('/').unwrap_or((no_qf, ""));
         let host = host_port.split(':').next().unwrap_or(host_port);
-        if host == "127.0.0.1" && trimmed.to_ascii_lowercase().ends_with(".exe") {
+        if host == "127.0.0.1" && path.to_ascii_lowercase().ends_with(".exe") {
             return Ok(());
         }
         return Err("Non-loopback HTTP update URLs are forbidden".to_owned());
     }
     validate_download_url(trimmed)
+}
+
+/// Validates any intermediate or final HTTPS URL host against `ALLOWED_HOSTS` (or loopback HTTP in dev/test).
+pub fn validate_redirect_host(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    #[cfg(any(test, debug_assertions))]
+    if let Some(rest) = trimmed.strip_prefix("http://") {
+        let host_port = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+        let host = host_port.split(':').next().unwrap_or(host_port);
+        if host == "127.0.0.1" {
+            return Ok(());
+        }
+        return Err("Non-loopback HTTP redirect forbidden".to_owned());
+    }
+    let rest = trimmed
+        .strip_prefix("https://")
+        .ok_or_else(|| "Redirect target must use HTTPS".to_owned())?;
+    let host_port = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let host = host_port.split(':').next().unwrap_or(host_port);
+    if ALLOWED_HOSTS.contains(&host.to_ascii_lowercase().as_str()) {
+        Ok(())
+    } else {
+        Err(format!("Untrusted redirect host: {host}"))
+    }
 }
 
 /// Verifies Windows PE header signature (`MZ` + `e_lfanew` + `PE\0\0`).
@@ -245,7 +271,9 @@ impl UpdateCheckState {
     }
 
     pub fn should_show_tag(&self, tag: &str) -> bool {
-        !tag.trim().is_empty() && tag.trim() != self.skipped_version.trim()
+        let clean = tag.trim().trim_start_matches(['v', 'V']);
+        let skip = self.skipped_version.trim().trim_start_matches(['v', 'V']);
+        !clean.is_empty() && !clean.eq_ignore_ascii_case(skip)
     }
 
     pub fn load(path: &Path) -> Self {
@@ -256,13 +284,8 @@ impl UpdateCheckState {
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let json = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, json.as_bytes())?;
-        fs::rename(&tmp, path)
+        crate::config::storage::atomic_write_text(path, &json, false).map_err(std::io::Error::other)
     }
 }
 

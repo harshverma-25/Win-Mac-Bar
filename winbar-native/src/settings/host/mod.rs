@@ -70,6 +70,14 @@ pub const WM_APP_SETTINGS_CLOSED: u32 = WM_APP + 121;
 /// Posted to the Settings window when the async WinHTTP GitHub Releases check completes.
 const WM_APP_UPDATE_CHECK_DONE: u32 = WM_APP + 122;
 
+/// Events emitted by background check/download threads back to the Settings window.
+pub(super) enum SettingsUpdateEvent {
+    Check(crate::updater::http::UpdateCheckOutcome),
+    Progress(f32),
+    InstallDone(String),
+    InstallError(String),
+}
+
 pub struct SettingsHostState {
     gpu: GpuDevice,
     text: TextRenderer,
@@ -89,8 +97,10 @@ pub struct SettingsHostState {
     drop_targets: Vec<WidgetDropTarget>,
     dragging_slider: Option<(SliderId, Rect)>,
     config_dirty: bool,
-    update_rx: std::sync::mpsc::Receiver<crate::updater::http::UpdateCheckOutcome>,
-    update_tx: std::sync::mpsc::Sender<crate::updater::http::UpdateCheckOutcome>,
+    update_rx: std::sync::mpsc::Receiver<SettingsUpdateEvent>,
+    update_tx: std::sync::mpsc::Sender<SettingsUpdateEvent>,
+    update_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    update_checking: bool,
 }
 
 pub(super) fn open_path_shell(path: &Path) {
@@ -150,6 +160,9 @@ pub fn open_live_settings_window(
                 let st = &mut *ptr;
                 st.state.set_page(initial_page);
                 st.state.config = config;
+                st.state.launch_at_login = actions::is_launch_at_login_enabled();
+                st.state.monitors = build_monitor_options();
+                st.state.backup_exists = data_dir.join("config.json.bak").exists();
                 let _ = st.render();
             }
             let _ = ShowWindow(hwnd, SW_RESTORE);
@@ -279,6 +292,8 @@ pub fn open_live_settings_window(
         config_dirty: false,
         update_rx,
         update_tx,
+        update_cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        update_checking: false,
     });
     let entrance_mode = match st.state.config.motion_mode {
         crate::config::schema::MotionPref::Expressive => MotionMode::Expressive,
@@ -509,6 +524,7 @@ unsafe extern "system" fn settings_wnd_proc(
                 }
             }
             WM_KEYDOWN if wparam.0 == VK_TAB => {
+                st.state.search_focus = SearchFocus::None;
                 if !st.hits.is_empty() {
                     let shift =
                         unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(VK_SHIFT) }
@@ -621,58 +637,88 @@ unsafe extern "system" fn settings_wnd_proc(
                 return LRESULT(0);
             }
             WM_APP_UPDATE_CHECK_DONE => {
-                st.state.update_downloading = false;
-                st.state.update_progress = None;
-                while let Ok(out) = st.update_rx.try_recv() {
-                    match out {
-                        crate::updater::http::UpdateCheckOutcome::UpToDate {
-                            latest_tag, ..
-                        } => {
-                            st.state.update_available_tag = None;
-                            st.state.update_available_url = None;
-                            st.state.update_status =
-                                Some(format!("You're up to date (latest: {latest_tag})."));
-                        }
-                        crate::updater::http::UpdateCheckOutcome::Available {
-                            latest_tag,
-                            asset_url,
-                            asset_size,
-                            asset_sha256,
-                            notes,
-                            verified_sig,
-                            ..
-                        } => {
-                            let state_path = st.data_dir.join("update_state.json");
-                            let u_state = crate::updater::UpdateCheckState::load(&state_path);
-                            if !u_state.should_show_tag(&latest_tag) {
-                                st.state.update_available_tag = None;
-                                st.state.update_status =
-                                    Some(format!("Update {latest_tag} is currently skipped."));
-                            } else {
-                                st.state.update_available_tag = Some(latest_tag.clone());
-                                st.state.update_available_url = asset_url;
-                                st.state.update_available_size = asset_size;
-                                st.state.update_available_sha256 = asset_sha256;
-                                st.state.update_available_notes = notes;
-                                st.state.update_available_verified = verified_sig;
-                                st.state.update_status = Some(if verified_sig {
-                                    format!("Update {latest_tag} available (ECDSA P-256 verified).")
-                                } else {
-                                    format!("Update {latest_tag} available on GitHub Releases.")
-                                });
+                while let Ok(ev) = st.update_rx.try_recv() {
+                    match ev {
+                        SettingsUpdateEvent::Check(out) => {
+                            st.update_checking = false;
+                            match out {
+                                crate::updater::http::UpdateCheckOutcome::UpToDate {
+                                    latest_tag,
+                                    ..
+                                } => {
+                                    st.state.update_available_tag = None;
+                                    st.state.update_available_url = None;
+                                    st.state.update_status =
+                                        Some(format!("You're up to date (latest: {latest_tag})."));
+                                    let state_path = st.data_dir.join("update_state.json");
+                                    let mut u_state =
+                                        crate::updater::UpdateCheckState::load(&state_path);
+                                    u_state.last_check = std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .map(|d| d.as_secs_f64())
+                                        .unwrap_or(0.0);
+                                    let _ = u_state.save(&state_path);
+                                }
+                                crate::updater::http::UpdateCheckOutcome::Available {
+                                    latest_tag,
+                                    asset_url,
+                                    asset_size,
+                                    asset_sha256,
+                                    notes,
+                                    verified_sig,
+                                    ..
+                                } => {
+                                    let state_path = st.data_dir.join("update_state.json");
+                                    let mut u_state =
+                                        crate::updater::UpdateCheckState::load(&state_path);
+                                    if !u_state.should_show_tag(&latest_tag) {
+                                        st.state.update_available_tag = None;
+                                        st.state.update_status = Some(format!(
+                                            "Update {latest_tag} is currently skipped."
+                                        ));
+                                    } else {
+                                        st.state.update_available_tag = Some(latest_tag.clone());
+                                        st.state.update_available_url = asset_url;
+                                        st.state.update_available_size = asset_size;
+                                        st.state.update_available_sha256 = asset_sha256;
+                                        st.state.update_available_notes = notes;
+                                        st.state.update_available_verified = verified_sig;
+                                        st.state.update_status = Some(if verified_sig {
+                                            format!(
+                                                "Update {latest_tag} available (ECDSA P-256 verified)."
+                                            )
+                                        } else {
+                                            format!(
+                                                "Update {latest_tag} available on GitHub Releases."
+                                            )
+                                        });
+                                    }
+                                    u_state.last_check = std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .map(|d| d.as_secs_f64())
+                                        .unwrap_or(0.0);
+                                    let _ = u_state.save(&state_path);
+                                }
+                                crate::updater::http::UpdateCheckOutcome::Error(err) => {
+                                    st.state.update_status =
+                                        Some(format!("Update check failed: {err}"));
+                                }
                             }
                         }
-                        crate::updater::http::UpdateCheckOutcome::Error(err) => {
-                            st.state.update_status = Some(format!("Update check failed: {err}"));
+                        SettingsUpdateEvent::Progress(p) => {
+                            st.state.update_progress = Some(p);
+                        }
+                        SettingsUpdateEvent::InstallDone(msg) => {
+                            st.state.update_downloading = false;
+                            st.state.update_progress = None;
+                            st.state.update_status = Some(msg);
+                        }
+                        SettingsUpdateEvent::InstallError(err) => {
+                            st.state.update_downloading = false;
+                            st.state.update_progress = None;
+                            st.state.update_status = Some(format!("Update failed: {err}"));
                         }
                     }
-                    let state_path = st.data_dir.join("update_state.json");
-                    let mut u_state = crate::updater::UpdateCheckState::load(&state_path);
-                    u_state.last_check = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs_f64())
-                        .unwrap_or(0.0);
-                    let _ = u_state.save(&state_path);
                 }
                 let _ = st.render();
                 return LRESULT(0);
@@ -696,6 +742,8 @@ unsafe extern "system" fn settings_wnd_proc(
                 return LRESULT(0);
             }
             WM_DESTROY => {
+                st.update_cancel
+                    .store(true, std::sync::atomic::Ordering::Release);
                 st.flush_debounced_save(hwnd);
                 if let Some(target) = st.notify_hwnd {
                     unsafe {

@@ -104,9 +104,20 @@ fn open_first_interface()
             WlanFreeMemory(iface_ptr.cast());
             return Err((0, "No Wi-Fi adapter found"));
         }
-        let first = &(*iface_ptr).InterfaceInfo[0];
-        let guid = first.InterfaceGuid;
-        let connected = first.isState == wlan_interface_state_connected;
+        let infos = std::slice::from_raw_parts((*iface_ptr).InterfaceInfo.as_ptr(), count);
+        let chosen = infos
+            .iter()
+            .find(|info| info.isState == wlan_interface_state_connected)
+            .or_else(|| {
+                infos.iter().find(|info| {
+                    let desc = String::from_utf16_lossy(&info.strInterfaceDescription)
+                        .to_ascii_lowercase();
+                    !desc.contains("virtual") && !desc.contains("wi-fi direct")
+                })
+            })
+            .unwrap_or(&infos[0]);
+        let guid = chosen.InterfaceGuid;
+        let connected = chosen.isState == wlan_interface_state_connected;
         WlanFreeMemory(iface_ptr.cast());
         Ok((handle, guid, connected))
     }

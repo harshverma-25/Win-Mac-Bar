@@ -38,19 +38,17 @@ pub fn draw_circular_avatar(
     unsafe {
         use windows::Win32::Graphics::Direct2D::ID2D1RenderTarget;
         let rt: &ID2D1RenderTarget = dc;
-        rt.PushLayer(
-            &windows::Win32::Graphics::Direct2D::D2D1_LAYER_PARAMETERS {
-                contentBounds: dst,
-                geometricMask: std::mem::ManuallyDrop::new(Some(geo.into())),
-                maskAntialiasMode:
-                    windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                maskTransform: windows_numerics::Matrix3x2::identity(),
-                opacity: 1.0,
-                opacityBrush: std::mem::ManuallyDrop::new(None),
-                layerOptions: windows::Win32::Graphics::Direct2D::D2D1_LAYER_OPTIONS_NONE,
-            },
-            Some(&layer),
-        );
+        let mut params = windows::Win32::Graphics::Direct2D::D2D1_LAYER_PARAMETERS {
+            contentBounds: dst,
+            geometricMask: std::mem::ManuallyDrop::new(Some(geo.into())),
+            maskAntialiasMode:
+                windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            maskTransform: windows_numerics::Matrix3x2::identity(),
+            opacity: 1.0,
+            opacityBrush: std::mem::ManuallyDrop::new(None),
+            layerOptions: windows::Win32::Graphics::Direct2D::D2D1_LAYER_OPTIONS_NONE,
+        };
+        rt.PushLayer(&params, Some(&layer));
         rt.DrawBitmap(
             &bmp,
             Some(&dst),
@@ -59,6 +57,7 @@ pub fn draw_circular_avatar(
             None,
         );
         rt.PopLayer();
+        std::mem::ManuallyDrop::drop(&mut params.geometricMask);
     }
     true
 }

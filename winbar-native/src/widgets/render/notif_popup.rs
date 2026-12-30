@@ -570,16 +570,32 @@ pub(super) fn draw_notifications(
                     rss.as_ref(),
                 );
             }
-            hits.push(WidgetHit {
-                rect: x_rect,
-                action: WidgetAction::NotifDismiss(item.id),
-            });
+            let clamped_x = Rect::new(
+                x_rect.x,
+                x_rect.y.max(list_top),
+                x_rect.w,
+                (x_rect.bottom().min(list_bot) - x_rect.y.max(list_top)).max(0.0),
+            );
+            if clamped_x.h > 1.0 {
+                hits.push(WidgetHit {
+                    rect: clamped_x,
+                    action: WidgetAction::NotifDismiss(item.id),
+                });
+            }
         }
 
-        hits.push(WidgetHit {
-            rect: card,
-            action: WidgetAction::NotifOpen(item.id),
-        });
+        let clamped_card = Rect::new(
+            card.x,
+            card.y.max(list_top),
+            card.w,
+            (card.bottom().min(list_bot) - card.y.max(list_top)).max(0.0),
+        );
+        if clamped_card.h > 1.0 {
+            hits.push(WidgetHit {
+                rect: clamped_card,
+                action: WidgetAction::NotifOpen(item.id),
+            });
+        }
     }
 
     unsafe {

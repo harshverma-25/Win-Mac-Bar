@@ -385,6 +385,7 @@ impl UnifiedBarState {
             }
             SpotlightKind::Music => {
                 self.runtime.media.active_tab = MediaTab::Local;
+                self.runtime.media.anim.tab_indicator_target = 2.0;
                 self.runtime.media.search_query = item.target;
                 self.close_popup();
                 let anchor = Rect::new(100.0, 0.0, 100.0, self.window_height);

@@ -39,13 +39,14 @@ pub fn download_and_verify_update(
     let part = std::env::temp_dir().join(format!("InfinityBar-update-{safe_ver}-{pid}.exe.part"));
     let _ = fs::remove_file(&part);
 
-    let (is_https, host, port, path) = crate::media::stream_proxy::parse_url_parts(url)
-        .ok_or_else(|| "Invalid update download URL".to_owned())?;
-
+    let mut current_url = url.trim().to_owned();
     use windows::Win32::Networking::WinHttp::{
-        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_OPEN_REQUEST_FLAGS, WinHttpCloseHandle,
-        WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
-        WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_OPEN_REQUEST_FLAGS,
+        WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
+        WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_STATUS_CODE,
+        WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
+        WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
+        WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
     };
     use windows::core::{HSTRING, PCWSTR};
 
@@ -65,70 +66,143 @@ pub fn download_and_verify_update(
     unsafe {
         let _ = WinHttpSetTimeouts(session, 7000, 10000, 10000, 20000);
     }
-    let host_h = HSTRING::from(host.as_str());
-    let conn = unsafe { WinHttpConnect(session, PCWSTR(host_h.as_ptr()), port, 0) };
-    if conn.is_null() {
-        unsafe {
-            let _ = WinHttpCloseHandle(session);
-        }
-        return Err("WinHttpConnect failed".to_owned());
-    }
-    let verb_h = HSTRING::from("GET");
-    let path_h = HSTRING::from(path.as_str());
-    let flags = WINHTTP_OPEN_REQUEST_FLAGS(if is_https { 0x0080_0000 } else { 0 });
-    let req = unsafe {
-        WinHttpOpenRequest(
-            conn,
-            PCWSTR(verb_h.as_ptr()),
-            PCWSTR(path_h.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            std::ptr::null(),
-            flags,
-        )
-    };
-    if req.is_null() {
-        unsafe {
-            let _ = WinHttpCloseHandle(conn);
-            let _ = WinHttpCloseHandle(session);
-        }
-        return Err("WinHttpOpenRequest failed".to_owned());
-    }
 
-    let ok_send = unsafe { WinHttpSendRequest(req, None, None, 0, 0, 0) }.is_ok()
-        && unsafe { WinHttpReceiveResponse(req, std::ptr::null_mut()) }.is_ok();
-    if !ok_send {
-        unsafe {
-            let _ = WinHttpCloseHandle(req);
-            let _ = WinHttpCloseHandle(conn);
-            let _ = WinHttpCloseHandle(session);
+    let mut conn = std::ptr::null_mut();
+    let mut req = std::ptr::null_mut();
+    for hop in 0..=5 {
+        crate::updater::validate_redirect_host(&current_url)?;
+        let Some((is_https, host, port, path)) =
+            crate::media::stream_proxy::parse_url_parts(&current_url)
+        else {
+            unsafe {
+                let _ = WinHttpCloseHandle(session);
+            }
+            return Err("Invalid update download URL".to_owned());
+        };
+        let host_h = HSTRING::from(host.as_str());
+        let h_conn = unsafe { WinHttpConnect(session, PCWSTR(host_h.as_ptr()), port, 0) };
+        if h_conn.is_null() {
+            unsafe {
+                let _ = WinHttpCloseHandle(session);
+            }
+            return Err("WinHttpConnect failed".to_owned());
         }
-        return Err("Failed to start update download".to_owned());
-    }
+        let verb_h = HSTRING::from("GET");
+        let path_h = HSTRING::from(path.as_str());
+        let flags = WINHTTP_OPEN_REQUEST_FLAGS(if is_https { 0x0080_0000 } else { 0 });
+        let h_req = unsafe {
+            WinHttpOpenRequest(
+                h_conn,
+                PCWSTR(verb_h.as_ptr()),
+                PCWSTR(path_h.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                std::ptr::null(),
+                flags,
+            )
+        };
+        if h_req.is_null() {
+            unsafe {
+                let _ = WinHttpCloseHandle(h_conn);
+                let _ = WinHttpCloseHandle(session);
+            }
+            return Err("WinHttpOpenRequest failed".to_owned());
+        }
+        // Disable automatic redirects so every 3xx hop is checked against ALLOWED_HOSTS.
+        let policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        unsafe {
+            let _ = WinHttpSetOption(
+                Some(h_req),
+                WINHTTP_OPTION_REDIRECT_POLICY,
+                Some(std::slice::from_raw_parts(
+                    (&policy as *const u32).cast::<u8>(),
+                    std::mem::size_of::<u32>(),
+                )),
+            );
+        }
+        let ok_send = unsafe { WinHttpSendRequest(h_req, None, None, 0, 0, 0) }.is_ok()
+            && unsafe { WinHttpReceiveResponse(h_req, std::ptr::null_mut()) }.is_ok();
+        if !ok_send {
+            unsafe {
+                let _ = WinHttpCloseHandle(h_req);
+                let _ = WinHttpCloseHandle(h_conn);
+                let _ = WinHttpCloseHandle(session);
+            }
+            return Err("Failed to start update download".to_owned());
+        }
 
-    // Verify HTTP 2xx status code before writing binary payload.
-    const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
-    const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
-    let mut status_code: u32 = 0;
-    let mut status_sz: u32 = std::mem::size_of::<u32>() as u32;
-    let got_status = unsafe {
-        windows::Win32::Networking::WinHttp::WinHttpQueryHeaders(
-            req,
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            None,
-            Some((&mut status_code as *mut u32).cast()),
-            &mut status_sz,
-            std::ptr::null_mut(),
-        )
-        .is_ok()
-    };
-    if got_status && !(200..300).contains(&status_code) {
-        unsafe {
-            let _ = WinHttpCloseHandle(req);
-            let _ = WinHttpCloseHandle(conn);
-            let _ = WinHttpCloseHandle(session);
+        let mut status_code: u32 = 0;
+        let mut status_sz: u32 = std::mem::size_of::<u32>() as u32;
+        let got_status = unsafe {
+            WinHttpQueryHeaders(
+                h_req,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                None,
+                Some((&mut status_code as *mut u32).cast()),
+                &mut status_sz,
+                std::ptr::null_mut(),
+            )
+            .is_ok()
+        };
+        if !got_status {
+            unsafe {
+                let _ = WinHttpCloseHandle(h_req);
+                let _ = WinHttpCloseHandle(h_conn);
+                let _ = WinHttpCloseHandle(session);
+            }
+            return Err("Could not read HTTP status from update server".to_owned());
         }
-        return Err(format!("Update download returned HTTP {status_code}"));
+        if matches!(status_code, 301 | 302 | 303 | 307 | 308) {
+            if hop == 5 {
+                unsafe {
+                    let _ = WinHttpCloseHandle(h_req);
+                    let _ = WinHttpCloseHandle(h_conn);
+                    let _ = WinHttpCloseHandle(session);
+                }
+                return Err("Too many update redirects".to_owned());
+            }
+            let mut loc_buf = vec![0u16; 2048];
+            let mut loc_bytes = (loc_buf.len() * 2) as u32;
+            let got_loc = unsafe {
+                WinHttpQueryHeaders(
+                    h_req,
+                    WINHTTP_QUERY_LOCATION,
+                    None,
+                    Some(loc_buf.as_mut_ptr().cast()),
+                    &mut loc_bytes,
+                    std::ptr::null_mut(),
+                )
+                .is_ok()
+            };
+            unsafe {
+                let _ = WinHttpCloseHandle(h_req);
+                let _ = WinHttpCloseHandle(h_conn);
+            }
+            if !got_loc || loc_bytes < 4 {
+                unsafe {
+                    let _ = WinHttpCloseHandle(session);
+                }
+                return Err("Redirect missing Location header".to_owned());
+            }
+            let loc = String::from_utf16_lossy(&loc_buf[..(loc_bytes as usize / 2)])
+                .trim_end_matches('\0')
+                .trim()
+                .to_owned();
+            crate::updater::validate_redirect_host(&loc)?;
+            current_url = loc;
+            continue;
+        }
+        if !(200..300).contains(&status_code) {
+            unsafe {
+                let _ = WinHttpCloseHandle(h_req);
+                let _ = WinHttpCloseHandle(h_conn);
+                let _ = WinHttpCloseHandle(session);
+            }
+            return Err(format!("Update download returned HTTP {status_code}"));
+        }
+        conn = h_conn;
+        req = h_req;
+        break;
     }
 
     let mut file = match File::create(&part) {
@@ -151,16 +225,23 @@ pub fn download_and_verify_update(
             break;
         }
         let mut avail = 0u32;
-        if unsafe { WinHttpQueryDataAvailable(req, &mut avail) }.is_err() || avail == 0 {
+        if let Err(e) = unsafe { WinHttpQueryDataAvailable(req, &mut avail) } {
+            err_msg = Some(format!("Network interrupted during download ({e})"));
+            break;
+        }
+        if avail == 0 {
             break;
         }
         let chunk_sz = (avail as usize).min(64 * 1024);
         let mut buf = vec![0u8; chunk_sz];
         let mut read_n = 0u32;
-        if unsafe { WinHttpReadData(req, buf.as_mut_ptr().cast(), chunk_sz as u32, &mut read_n) }
-            .is_err()
-            || read_n == 0
+        if let Err(e) =
+            unsafe { WinHttpReadData(req, buf.as_mut_ptr().cast(), chunk_sz as u32, &mut read_n) }
         {
+            err_msg = Some(format!("Network read failed during download ({e})"));
+            break;
+        }
+        if read_n == 0 {
             break;
         }
         downloaded += read_n as u64;
@@ -235,9 +316,33 @@ pub fn apply_verified_update(verified_exe: &Path) -> Result<bool, String> {
             Ok(false)
         }
         InstallMode::Installed => {
-            std::process::Command::new(verified_exe)
+            // Wait for current bar/settings process to exit & release `SingleInstanceGuard` + file
+            // locks before running the Inno Setup installer silently, then relaunch via `[Run]`.
+            let pid = std::process::id();
+            let helper = std::env::temp_dir().join(format!("infinitybar-install-update-{pid}.ps1"));
+            let inst_s = verified_exe.to_string_lossy().replace('\'', "''");
+            let script = format!(
+                "Wait-Process -Id {pid} -Timeout 15 -ErrorAction SilentlyContinue\n\
+                 Start-Sleep -Milliseconds 350\n\
+                 try {{\n\
+                   $p = Start-Process -FilePath '{inst_s}' -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CLOSEAPPLICATIONS' -Wait -PassThru -ErrorAction Stop\n\
+                 }} catch {{}}\n\
+                 Remove-Item -Path $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue\n"
+            );
+            fs::write(&helper, script.as_bytes())
+                .map_err(|e| format!("Failed to write installer helper: {e}"))?;
+            std::process::Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-File",
+                    &helper.to_string_lossy(),
+                ])
                 .spawn()
-                .map_err(|e| format!("Failed to launch installer: {e}"))?;
+                .map_err(|e| format!("Failed to launch installer wrapper: {e}"))?;
             Ok(true)
         }
         InstallMode::Portable => {

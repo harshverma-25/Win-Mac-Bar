@@ -17,7 +17,6 @@ use crate::updater::{
 };
 
 const MAX_BODY_BYTES: usize = 256 * 1024;
-const WINHTTP_ACCESS_TYPE_DEFAULT_PROXY: u32 = 0;
 const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,13 +97,13 @@ pub fn parse_github_release_json(body: &str, current_version: &str) -> UpdateChe
                     is_setup_asset
                 };
                 if matches_mode {
-                    asset_url = Some(url.to_owned());
+                    asset_url = Some(url.trim().to_owned());
                     asset_size = sz;
                     asset_sha256 = sha;
                     break;
                 }
                 if fallback.is_none() {
-                    fallback = Some((url.to_owned(), sz, sha));
+                    fallback = Some((url.trim().to_owned(), sz, sha));
                 }
             }
         }
@@ -325,10 +324,11 @@ fn fetch_bounded_text(url: &str) -> Result<String, String> {
     let path_w = wide_z(&path);
     let headers = wide_z("Accept: application/vnd.github+json, application/json\r\n");
 
+    const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY_LOCAL: u32 = 4;
     let h_session = unsafe {
         WinHttpOpen(
             ua.as_ptr(),
-            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY_LOCAL,
             std::ptr::null(),
             std::ptr::null(),
             0,
@@ -409,7 +409,7 @@ fn fetch_bounded_text(url: &str) -> Result<String, String> {
             std::ptr::null_mut(),
         )
     };
-    if got_status != 0 && !(200..300).contains(&status_code) {
+    if got_status == 0 || !(200..300).contains(&status_code) {
         unsafe {
             let _ = WinHttpCloseHandle(h_req);
             let _ = WinHttpCloseHandle(h_conn);
@@ -422,7 +422,15 @@ fn fetch_bounded_text(url: &str) -> Result<String, String> {
     let mut overflow = false;
     loop {
         let mut avail = 0u32;
-        if unsafe { WinHttpQueryDataAvailable(h_req, &mut avail) } == 0 || avail == 0 {
+        if unsafe { WinHttpQueryDataAvailable(h_req, &mut avail) } == 0 {
+            unsafe {
+                let _ = WinHttpCloseHandle(h_req);
+                let _ = WinHttpCloseHandle(h_conn);
+                let _ = WinHttpCloseHandle(h_session);
+            }
+            return Err("Update feed read failed mid-response".to_owned());
+        }
+        if avail == 0 {
             break;
         }
         if body.len() >= MAX_BODY_BYTES {
@@ -446,7 +454,15 @@ fn fetch_bounded_text(url: &str) -> Result<String, String> {
             )
         };
         body.truncate(start + read as usize);
-        if ok == 0 || read == 0 {
+        if ok == 0 {
+            unsafe {
+                let _ = WinHttpCloseHandle(h_req);
+                let _ = WinHttpCloseHandle(h_conn);
+                let _ = WinHttpCloseHandle(h_session);
+            }
+            return Err("Update feed connection interrupted".to_owned());
+        }
+        if read == 0 {
             break;
         }
     }

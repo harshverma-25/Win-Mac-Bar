@@ -64,6 +64,31 @@ impl SettingsHostState {
             self.state.max_scroll_y = f.max_scroll_y;
             if self.state.scroll_y > f.max_scroll_y {
                 self.state.scroll_y = f.max_scroll_y;
+                // Re-render once with clamped scroll_y so collapsed sections don't leave blank space.
+                let tok2 = self.tokens();
+                let state2 = &self.state;
+                let hov2 = self.hovered_action.as_ref();
+                let foc2 = self.focused_action.as_ref();
+                let mut frame2 = None;
+                let _ = self.host.draw_content(dpi, |dc, _w, _h| {
+                    frame2 = Some(draw_settings_window(
+                        dc,
+                        &factory,
+                        &mut self.text,
+                        lw,
+                        lh,
+                        state2,
+                        hov2,
+                        foc2,
+                        &tok2,
+                    )?);
+                    Ok(())
+                });
+                if let Some(f2) = frame2 {
+                    self.hits = f2.hits;
+                    self.drop_targets = f2.drop_targets;
+                    self.state.max_scroll_y = f2.max_scroll_y;
+                }
             }
         }
         Ok(())
@@ -573,7 +598,11 @@ impl SettingsHostState {
             }
             // Updates
             SettingsAction::CheckUpdates => {
-                self.state.update_status = Some("Checking signed update feed…".to_owned());
+                if self.update_checking || self.state.update_downloading {
+                    return;
+                }
+                self.update_checking = true;
+                self.state.update_status = Some("Checking GitHub Releases…".to_owned());
                 let tx = self.update_tx.clone();
                 let hwnd_raw = hwnd.0 as isize;
                 let _ = std::thread::Builder::new()
@@ -582,7 +611,7 @@ impl SettingsHostState {
                         let out = crate::updater::http::check_latest_release_https(env!(
                             "CARGO_PKG_VERSION"
                         ));
-                        let _ = tx.send(out);
+                        let _ = tx.send(SettingsUpdateEvent::Check(out));
                         unsafe {
                             let _ = PostMessageW(
                                 Some(HWND(hwnd_raw as *mut _)),
@@ -601,6 +630,16 @@ impl SettingsHostState {
                     let _ = u_state.save(&state_path);
                     self.state.update_available_url = None;
                     self.state.update_status = Some(format!("Skipped {tag}."));
+                    if let Some(target) = self.notify_hwnd {
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(target),
+                                WM_APP_SETTINGS_CHANGED,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
                 }
             }
             SettingsAction::InstallUpdate => {
@@ -619,25 +658,47 @@ impl SettingsHostState {
                 self.state.update_downloading = true;
                 self.state.update_progress = Some(0.0);
                 self.state.update_status = Some(format!("Downloading {tag}…"));
+                self.update_cancel
+                    .store(false, std::sync::atomic::Ordering::Release);
+                let cancel = std::sync::Arc::clone(&self.update_cancel);
                 let hwnd_raw = hwnd.0 as isize;
                 let bar_raw = self.notify_hwnd.map(|h| h.0 as isize).unwrap_or(0);
                 let tx = self.update_tx.clone();
                 let _ = std::thread::Builder::new()
                     .name("winbar-v3-updater-download".to_owned())
                     .spawn(move || {
-                        let cancel = std::sync::atomic::AtomicBool::new(false);
+                        let mut last_pct: i32 = -1;
+                        let tx_prog = tx.clone();
                         let res = crate::updater::apply::download_and_verify_update(
                             &url,
                             &tag,
                             expected_size,
                             expected_sha.as_deref(),
                             &cancel,
-                            |_dl, _tot| {},
+                            |dl, tot| {
+                                let ratio = if tot > 0 {
+                                    (dl as f32 / tot as f32).clamp(0.0, 1.0)
+                                } else {
+                                    0.0
+                                };
+                                let pct = (ratio * 100.0).round() as i32;
+                                if pct >= last_pct + 2 {
+                                    last_pct = pct;
+                                    let _ = tx_prog.send(SettingsUpdateEvent::Progress(ratio));
+                                    unsafe {
+                                        let _ = PostMessageW(
+                                            Some(HWND(hwnd_raw as *mut _)),
+                                            WM_APP_UPDATE_CHECK_DONE,
+                                            WPARAM(0),
+                                            LPARAM(0),
+                                        );
+                                    }
+                                }
+                            },
                         );
                         match res {
                             Ok(path) => match crate::updater::apply::apply_verified_update(&path) {
                                 Ok(true) => unsafe {
-                                    // Close main bar first so portable update can replace the running .exe cleanly.
                                     if bar_raw != 0 {
                                         let _ = PostMessageW(
                                             Some(HWND(bar_raw as *mut _)),
@@ -654,19 +715,16 @@ impl SettingsHostState {
                                     );
                                 },
                                 Ok(false) => {
-                                    let _ =
-                                        tx.send(crate::updater::http::UpdateCheckOutcome::Error(
-                                            "Verified (Dev build — won't overwrite target/)"
-                                                .to_owned(),
-                                        ));
+                                    let _ = tx.send(SettingsUpdateEvent::InstallDone(
+                                        "Verified (Dev build — won't overwrite target/)".to_owned(),
+                                    ));
                                 }
                                 Err(e) => {
-                                    let _ =
-                                        tx.send(crate::updater::http::UpdateCheckOutcome::Error(e));
+                                    let _ = tx.send(SettingsUpdateEvent::InstallError(e));
                                 }
                             },
                             Err(e) => {
-                                let _ = tx.send(crate::updater::http::UpdateCheckOutcome::Error(e));
+                                let _ = tx.send(SettingsUpdateEvent::InstallError(e));
                             }
                         }
                         unsafe {
@@ -764,7 +822,7 @@ fn pick_json_file_dialog(hwnd: HWND, title: &str) -> Option<std::path::PathBuf> 
 const RUN_KEY_PATH: &str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run";
 const RUN_VALUE_NAME: &str = "WinBar";
 
-/// Queries the real Windows HKCU Run key so the Start-with-Windows toggle always tells the truth.
+/// Queries the real Windows HKCU Run key and verifies it points to this executable.
 pub fn is_launch_at_login_enabled() -> bool {
     use windows::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, KEY_READ, RRF_RT_REG_SZ, RegCloseKey, RegGetValueW, RegOpenKeyExW,
@@ -785,7 +843,7 @@ pub fn is_launch_at_login_enabled() -> bool {
             return false;
         }
         let mut size = 0u32;
-        let ok = RegGetValueW(
+        if RegGetValueW(
             hkey,
             PCWSTR::null(),
             PCWSTR(name.as_ptr()),
@@ -794,10 +852,40 @@ pub fn is_launch_at_login_enabled() -> bool {
             None,
             Some(&mut size),
         )
-        .is_ok()
-            && size > 2;
+        .is_err()
+            || size <= 4
+        {
+            let _ = RegCloseKey(hkey);
+            return false;
+        }
+        let mut wbuf = vec![0u16; (size as usize).div_ceil(2)];
+        let ok = RegGetValueW(
+            hkey,
+            PCWSTR::null(),
+            PCWSTR(name.as_ptr()),
+            RRF_RT_REG_SZ,
+            None,
+            Some(wbuf.as_mut_ptr().cast()),
+            Some(&mut size),
+        )
+        .is_ok();
         let _ = RegCloseKey(hkey);
-        ok
+        if !ok {
+            return false;
+        }
+        let end = wbuf.iter().position(|&c| c == 0).unwrap_or(wbuf.len());
+        let val = String::from_utf16_lossy(&wbuf[..end])
+            .trim()
+            .trim_matches('"')
+            .to_ascii_lowercase();
+        let cur = std::env::current_exe()
+            .map(|p| {
+                p.to_string_lossy()
+                    .trim_start_matches(r"\\?\")
+                    .to_ascii_lowercase()
+            })
+            .unwrap_or_default();
+        !val.is_empty() && !cur.is_empty() && val.trim_start_matches(r"\\?\") == cur
     }
 }
 

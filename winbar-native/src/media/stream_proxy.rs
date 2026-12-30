@@ -694,6 +694,7 @@ pub fn parse_range_header(raw: Option<&str>) -> (u64, Option<u64>) {
 
 /// Splits an HTTP/HTTPS URL into `(is_https, host, port, path_and_query)` (supports IPv6 & query-only roots).
 pub fn parse_url_parts(url: &str) -> Option<(bool, String, u16, String)> {
+    let url = url.trim();
     let (is_https, rest) = if let Some(r) = url.strip_prefix("https://") {
         (true, r)
     } else {
@@ -728,9 +729,12 @@ pub fn parse_url_parts(url: &str) -> Option<(bool, String, u16, String)> {
         (h.to_owned(), p)
     } else {
         match host_port.rsplit_once(':') {
-            Some((h, p)) if !h.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => {
+            Some((h, p))
+                if !h.is_empty() && !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) =>
+            {
                 (h.to_owned(), p.parse::<u16>().ok()?)
             }
+            Some((h, "")) if !h.is_empty() => (h.to_owned(), default_port),
             _ => (host_port.to_owned(), default_port),
         }
     };
@@ -837,7 +841,7 @@ fn fetch_block_winhttp(
                 std::ptr::null_mut(),
             )
         };
-        if status != 200 && status != 206 {
+        if status != 206 && !(start == 0 && status == 200) {
             return None;
         }
 

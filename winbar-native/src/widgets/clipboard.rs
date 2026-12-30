@@ -364,6 +364,7 @@ impl ClipboardHistory {
             e.kind == kind
                 && match (&e.image_bytes, &image_bytes) {
                     (Some(a), Some(b)) => a.len() == b.len() && a.as_ref() == b.as_ref(),
+                    _ if kind == ClipboardKind::Files => e.file_paths == file_paths,
                     _ => e.content == content,
                 }
         }) {
@@ -371,7 +372,7 @@ impl ClipboardHistory {
             self.entries.remove(pos);
             let id = self.next_id;
             self.next_id += 1;
-            self.entries.push_front(ClipboardEntry {
+            let entry = ClipboardEntry {
                 id,
                 kind,
                 content,
@@ -380,7 +381,17 @@ impl ClipboardHistory {
                 source_app,
                 created_epoch: now_epoch_sec(),
                 pinned,
-            });
+            };
+            if pinned {
+                self.entries.push_front(entry);
+            } else {
+                let idx = self
+                    .entries
+                    .iter()
+                    .position(|e| !e.pinned)
+                    .unwrap_or(self.entries.len());
+                self.entries.insert(idx, entry);
+            }
             return true;
         }
         let id = self.next_id;
@@ -768,43 +779,85 @@ pub fn read_os_clipboard_image_png(owner_raw: isize) -> Option<Arc<[u8]>> {
         return None;
     }
     let res = (|| {
+        // Respect Windows clipboard privacy exclusions (password managers, Cloud/History off).
+        for excluded in [
+            "ExcludeClipboardContentFromMonitorProcessing",
+            "CanIncludeInClipboardHistory",
+        ] {
+            let wname = windows::core::HSTRING::from(excluded);
+            let fmt_id =
+                unsafe { windows::Win32::System::DataExchange::RegisterClipboardFormatW(&wname) };
+            if fmt_id != 0
+                && unsafe {
+                    windows::Win32::System::DataExchange::IsClipboardFormatAvailable(fmt_id)
+                }
+                .is_ok()
+            {
+                if excluded == "ExcludeClipboardContentFromMonitorProcessing" {
+                    return None;
+                }
+                if let Ok(HANDLE(p)) = unsafe { GetClipboardData(fmt_id) }
+                    && !p.is_null()
+                {
+                    let lock = unsafe {
+                        windows::Win32::System::Memory::GlobalLock(
+                            windows::Win32::Foundation::HGLOBAL(p),
+                        )
+                    };
+                    if !lock.is_null() {
+                        let flag = unsafe { *(lock as *const u32) };
+                        let _ = unsafe {
+                            windows::Win32::System::Memory::GlobalUnlock(
+                                windows::Win32::Foundation::HGLOBAL(p),
+                            )
+                        };
+                        if flag == 0 {
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
         let HANDLE(ptr) = unsafe { GetClipboardData(CF_BITMAP) }.ok()?;
         if ptr.is_null() {
             return None;
         }
         let bmp = HBITMAP(ptr);
         let tmp = std::env::temp_dir().join(format!("winbar_clip_img_{}.png", std::process::id()));
-        let factory: IWICImagingFactory =
-            unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
-                .ok()?;
-        let wic_bmp = unsafe {
-            factory.CreateBitmapFromHBITMAP(
-                bmp,
-                windows::Win32::Graphics::Gdi::HPALETTE::default(),
-                WICBitmapIgnoreAlpha,
-            )
-        }
-        .ok()?;
-        let stream = unsafe { factory.CreateStream() }.ok()?;
-        let path_h = HSTRING::from(tmp.to_string_lossy().as_ref());
-        unsafe { stream.InitializeFromFilename(&path_h, GENERIC_WRITE.0) }.ok()?;
-        let encoder =
-            unsafe { factory.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null()) }.ok()?;
-        unsafe { encoder.Initialize(&stream, WICBitmapEncoderNoCache) }.ok()?;
-        let mut frame = None;
-        unsafe { encoder.CreateNewFrame(&mut frame, std::ptr::null_mut()) }.ok()?;
-        let frame = frame?;
-        unsafe { frame.Initialize(None) }.ok()?;
-        let mut w = 0u32;
-        let mut h = 0u32;
-        unsafe { wic_bmp.GetSize(&mut w, &mut h) }.ok()?;
-        if w == 0 || h == 0 || w > 4096 || h > 4096 {
-            return None;
-        }
-        unsafe { frame.SetSize(w, h) }.ok()?;
-        unsafe { frame.WriteSource(&wic_bmp, std::ptr::null()) }.ok()?;
-        unsafe { frame.Commit() }.ok()?;
-        unsafe { encoder.Commit() }.ok()?;
+        {
+            let factory: IWICImagingFactory =
+                unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
+                    .ok()?;
+            let wic_bmp = unsafe {
+                factory.CreateBitmapFromHBITMAP(
+                    bmp,
+                    windows::Win32::Graphics::Gdi::HPALETTE::default(),
+                    WICBitmapIgnoreAlpha,
+                )
+            }
+            .ok()?;
+            let stream = unsafe { factory.CreateStream() }.ok()?;
+            let path_h = HSTRING::from(tmp.to_string_lossy().as_ref());
+            unsafe { stream.InitializeFromFilename(&path_h, GENERIC_WRITE.0) }.ok()?;
+            let encoder =
+                unsafe { factory.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null()) }
+                    .ok()?;
+            unsafe { encoder.Initialize(&stream, WICBitmapEncoderNoCache) }.ok()?;
+            let mut frame = None;
+            unsafe { encoder.CreateNewFrame(&mut frame, std::ptr::null_mut()) }.ok()?;
+            let frame = frame?;
+            unsafe { frame.Initialize(None) }.ok()?;
+            let mut w = 0u32;
+            let mut h = 0u32;
+            unsafe { wic_bmp.GetSize(&mut w, &mut h) }.ok()?;
+            if w == 0 || h == 0 || w > 4096 || h > 4096 {
+                return None;
+            }
+            unsafe { frame.SetSize(w, h) }.ok()?;
+            unsafe { frame.WriteSource(&wic_bmp, std::ptr::null()) }.ok()?;
+            unsafe { frame.Commit() }.ok()?;
+            unsafe { encoder.Commit() }.ok()?;
+        } // Drop WIC frame, encoder, and stream so file handle is closed before reading/deleting.
         let bytes = fs::read(&tmp).ok()?;
         let _ = fs::remove_file(&tmp);
         if bytes.len() > MAX_CLIPBOARD_IMAGE_BYTES {
@@ -850,6 +903,15 @@ pub fn read_os_clipboard_files(owner_raw: isize) -> Option<Vec<String>> {
         return None;
     }
     let out = (|| {
+        let excl_w = windows::core::HSTRING::from("ExcludeClipboardContentFromMonitorProcessing");
+        let excl_fmt =
+            unsafe { windows::Win32::System::DataExchange::RegisterClipboardFormatW(&excl_w) };
+        if excl_fmt != 0
+            && unsafe { windows::Win32::System::DataExchange::IsClipboardFormatAvailable(excl_fmt) }
+                .is_ok()
+        {
+            return None;
+        }
         let HANDLE(ptr) = unsafe { GetClipboardData(CF_HDROP) }.ok()?;
         if ptr.is_null() {
             return None;

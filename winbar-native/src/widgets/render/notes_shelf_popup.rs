@@ -176,11 +176,17 @@ pub(super) fn draw_notes(
         action: del_act,
     });
 
-    // Horizontal saved-note pill tabs strip (up to 4 visible tabs comfortably).
+    // Horizontal saved-note pill tabs strip (windowed around active_id so all notes remain reachable).
     let tab_y = 42.0;
     let mut tx = pad;
     let tab_max_x = pad + left_w;
-    for note in notes.notes.iter().take(5) {
+    let active_idx = notes
+        .notes
+        .iter()
+        .position(|n| n.id == notes.active_id)
+        .unwrap_or(0);
+    let tab_start = active_idx.saturating_sub(2);
+    for note in notes.notes.iter().skip(tab_start).take(5) {
         let title = note.tab_title();
         let tw = (title.chars().count() as f32 * 6.0 + 18.0).clamp(48.0, 96.0);
         if tx + tw > tab_max_x {
@@ -591,7 +597,10 @@ pub(super) fn draw_notes(
             action: WidgetAction::ShelfAddFile,
         });
     } else {
-        for item in shelf.items.iter().take(4) {
+        let max_slots = ((shelf_bottom - shelf_top) / 56.0).floor().max(1.0) as usize;
+        let skip_n = ((shelf.scroll_y / 56.0).floor().max(0.0) as usize)
+            .min(shelf.items.len().saturating_sub(1));
+        for item in shelf.items.iter().skip(skip_n).take(max_slots) {
             if sy + 52.0 > shelf_bottom {
                 break;
             }

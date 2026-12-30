@@ -1105,7 +1105,7 @@ pub(super) fn draw_player_tab(
     }
 
     // Overflow `⋯` menu rendered LAST with smooth drop-in offset (`menu_open_t`).
-    if state.more_menu_open || state.anim.menu_open_t > 0.05 {
+    if state.more_menu_open {
         let mt = state.anim.menu_open_t.clamp(0.0, 1.0);
         let mw = 236.0;
         let mh = 114.0;

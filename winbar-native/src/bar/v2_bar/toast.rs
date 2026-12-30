@@ -262,7 +262,11 @@ impl UnifiedBarState {
         let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
         let hit_x = toast_dismiss_rect().contains(x, y);
         self.notif_state.dismiss_toast();
-        self.destroy_toast_window();
+        if self.notif_state.active_toast.is_some() {
+            self.notif_anim.toast_progress = 1.0;
+        }
+        self.sync_toast_window();
+        self.sync_notif_anim_timer();
         if !hit_x {
             let anchor = self
                 .hits

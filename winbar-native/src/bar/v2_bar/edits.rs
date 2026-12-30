@@ -43,9 +43,7 @@ impl UnifiedBarState {
     }
 
     pub(super) fn destroy_notes_edit(&mut self) {
-        if self.notes_edit_hwnd.is_some() {
-            self.flush_notes_save();
-        }
+        self.flush_notes_save();
         if let Some(eh) = self.notes_edit_hwnd.take() {
             unsafe {
                 let _ = DestroyWindow(eh);

@@ -1679,6 +1679,7 @@ impl UnifiedBarState {
                 self.runtime.media.status_banner = None;
                 self.runtime.media.status_is_error = false;
                 self.runtime.media.current_track_ref = None;
+                self.runtime.media.last_smtc_thumb_key = None;
                 self.runtime.media.ambient_color = None;
                 self.media_bar_sub_hover = None;
                 self.runtime.media.anim.bar_sub_hover = None;

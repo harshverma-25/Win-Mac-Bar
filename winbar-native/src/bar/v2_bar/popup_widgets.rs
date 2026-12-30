@@ -485,6 +485,7 @@ impl UnifiedBarState {
         self.runtime.media.more_menu_open = false;
         self.runtime.media.seek_hover_ratio = None;
         self.media_cursor = crate::ui::CursorKind::Arrow;
+        self.clipboard_ui.search_focused = false;
         self.destroy_notes_edit();
         self.sync_bar_anim_timer();
         self.spot_state.native_edit_active = false;
@@ -1368,7 +1369,8 @@ impl UnifiedBarState {
             0.0,
             self.window_height,
             new_screen_w,
-            (target.bounds.bottom - target.bounds.top).max(1) as f32 / scale - self.window_height,
+            (target.work_area.bottom - target.bounds.top).max(1) as f32 / scale
+                - self.window_height,
         );
         unsafe {
             let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
@@ -1386,6 +1388,33 @@ impl UnifiedBarState {
         if let Some(ref ab) = self._appbar {
             ab.update_pos(target.bounds, win_h_px);
         }
+        if let Some(active) = self.popups.active_widget().map(str::to_owned)
+            && let Some(ph) = self.popup_hwnd
+        {
+            let (pw, ph_dip) = self.popup_dimensions_for(&active);
+            self.popup_w_dip = pw;
+            self.popup_h_dip = ph_dip;
+            let wp = (pw * scale).round().max(1.0) as i32;
+            let hp = (ph_dip * scale).round().max(1.0) as i32;
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
+                    ph,
+                    None,
+                    0,
+                    0,
+                    wp,
+                    hp,
+                    windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
+                        | windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER
+                        | windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
+                );
+            }
+            if let Some(ref mut host) = self.popup_host {
+                let r_px = Self::popup_corner_radius(self.runtime.config().corner_style) * scale;
+                let _ = host.resize(wp as u32, hp as u32, r_px);
+            }
+        }
+        self.sync_toast_window();
     }
 
     pub(super) fn apply_reloaded_settings(&mut self) {
@@ -2136,10 +2165,15 @@ impl UnifiedBarState {
         let (tc, tr, tg, td) = self.stats_targets();
         let bar_hov = self.hovered == Some("sys_stats");
         let popup_open = self.popups.active_widget() == Some("sys_stats");
-        let want = !self
-            .sys_stats_ui
-            .anim
-            .is_idle(mode, tc, tr, tg, td, bar_hov, popup_open);
+        let groups = crate::bar::resolve_bar_groups(&self.runtime.config().layout);
+        let has_widget = groups.left.contains(&"sys_stats")
+            || groups.center_items.contains(&"sys_stats")
+            || groups.right.contains(&"sys_stats");
+        let want = (popup_open || has_widget)
+            && !self
+                .sys_stats_ui
+                .anim
+                .is_idle(mode, tc, tr, tg, td, bar_hov, popup_open);
         if want && !self.sys_stats_anim_active {
             self.sys_stats_anim_active = true;
             self.sync_master_anim_timer();

@@ -133,11 +133,6 @@ pub fn is_fullscreen_active(monitor_bounds: RECT, ignore_hwnd: HWND) -> bool {
             return false;
         }
     }
-    if let Ok(state) = unsafe { SHQueryUserNotificationState() }
-        && (state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE)
-    {
-        return true;
-    }
     let mut rc = RECT::default();
     if unsafe { GetWindowRect(fg, &mut rc) }.is_err() {
         return false;
@@ -152,8 +147,10 @@ pub fn is_fullscreen_active(monitor_bounds: RECT, ignore_hwnd: HWND) -> bool {
     if !covers_this_mon {
         return false;
     }
-    // Guard against a rare maximized window on an auto-hidden taskbar where the window still
-    // keeps a normal title bar (`WS_CAPTION`)? Wait — borderless/F11 browsers drop `WS_CAPTION`
-    // or cover 100% of `monitor_bounds`, so covering the full monitor bounds is the exact truth.
+    if let Ok(state) = unsafe { SHQueryUserNotificationState() }
+        && (state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE)
+    {
+        return true;
+    }
     true
 }

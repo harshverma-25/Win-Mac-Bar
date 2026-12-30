@@ -455,6 +455,10 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                                                 .map(|_| p)
                                         }
                                     };
+                                    let is_temp_share = !matches!(
+                                        entry.kind,
+                                        crate::widgets::clipboard::ClipboardKind::Files
+                                    );
                                     if let Some(p) = share_path {
                                         st.cc_suspend_dismiss = true;
                                         if let Err(err) =
@@ -466,6 +470,9 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                                             tracing::warn!(error = %err, "Clipboard drag-to-share failed");
                                         }
                                         st.cc_suspend_dismiss = false;
+                                        if is_temp_share {
+                                            let _ = std::fs::remove_file(&p);
+                                        }
                                     }
                                 }
                                 return LRESULT(0);
@@ -592,6 +599,7 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                         if let Some(hit) = st
                             .widget_hits
                             .iter()
+                            .rev()
                             .find(|h| h.rect.contains(x, y))
                             .copied()
                         {
@@ -958,11 +966,12 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                             let _ = st.render_media_popup();
                         }
                     } else if active == Some("notes") {
+                        let mut next = st.widget_notes_cache.text.clone();
                         let mut changed = false;
                         if code == 0x08 /* Backspace */ {
-                            changed = st.widget_notes_cache.text.pop().is_some();
+                            changed = next.pop().is_some();
                         } else if code == 0x0D /* Enter -> newline */ {
-                            st.widget_notes_cache.text.push('\n');
+                            next.push('\n');
                             changed = true;
                         } else if code == 0x16 && ctrl_down /* Ctrl+V multiline paste */ {
                             if let Some((txt, _, _)) =
@@ -976,20 +985,19 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                                     .take(4000)
                                     .collect();
                                 if !clean.is_empty() {
-                                    st.widget_notes_cache.text.push_str(&clean);
+                                    next.push_str(&clean);
                                     changed = true;
                                 }
                             }
                         } else if code >= 0x20
                             && let Some(ch) = char::from_u32(code)
-                            && st.widget_notes_cache.text.chars().count() < 16000
+                            && next.chars().count() < 16000
                         {
-                            st.widget_notes_cache.text.push(ch);
+                            next.push(ch);
                             changed = true;
                         }
                         if changed {
-                            let updated = st.widget_notes_cache.text.clone();
-                            st.widget_notes_cache.set_text(updated);
+                            st.widget_notes_cache.set_text(next);
                             st.notes_copied_toast = false;
                             let path = st.runtime.data_dir.join("notes.json");
                             if let Err(err) = st.widget_notes_cache.save_atomic(&path) {
@@ -1113,11 +1121,11 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                     Some("control_center") if st.cc_hovered.is_some() => {
                         crate::ui::CursorKind::Hand
                     }
+                    Some("notes") => crate::ui::CursorKind::IBeam,
                     Some("search")
                     | Some("tools")
                     | Some("notifications")
                     | Some("timer")
-                    | Some("notes")
                     | Some("screenshot")
                     | Some("clipboard")
                     | Some("weather")
@@ -1292,10 +1300,9 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
             WM_KEYDOWN if wparam.0 == VK_ESCAPE => {
                 if st.popups.active_widget().is_some() {
                     st.begin_close_popup();
-                } else {
-                    unsafe {
-                        let _ = DestroyWindow(hwnd);
-                    }
+                } else if st.bar_drag.is_some() {
+                    st.bar_drag = None;
+                    let _ = st.render_bar();
                 }
                 return LRESULT(0);
             }
@@ -1466,6 +1473,9 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                         st.notif_anim.step(mode, toast_active, st.toast_hovered);
                     if expired {
                         st.notif_state.dismiss_toast();
+                        if st.notif_state.active_toast.is_some() {
+                            st.notif_anim.toast_progress = 1.0;
+                        }
                     }
                     if n_dirty || expired { st.sync_toast_window(); }
                     bar_dirty |= n_dirty;
@@ -1700,9 +1710,17 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                 }
                 // Dirty-gate bar and popup redraws in a single pass (WB-11):
                 // clock only when text changes, timer only while actively running.
+                // Advance timer on clock ticks so expiration fires cleanly even in Reduced motion.
+                let was_running =
+                    st.widget_timer.status == crate::widgets::timer::TimerStatus::Running;
+                if was_running {
+                    let _ = st
+                        .widget_timer
+                        .progress_ratio(crate::widgets::timer::monotonic_now_ms());
+                }
                 let timer_running =
                     st.widget_timer.status == crate::widgets::timer::TimerStatus::Running;
-                if timer_running {
+                if was_running {
                     bar_dirty = true;
                 }
                 if st.user_spin_t < 1.0 {

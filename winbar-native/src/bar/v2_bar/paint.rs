@@ -1087,9 +1087,9 @@ impl UnifiedBarState {
                                         dc,
                                         &pos_s,
                                         D2D_RECT_F {
-                                            left: right_x - 30.0,
+                                            left: right_x + 2.0,
                                             top: pill.y,
-                                            right: right_x + 4.0,
+                                            right: right_x + 36.0,
                                             bottom: pill.bottom(),
                                         },
                                         &muted,
