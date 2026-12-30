@@ -1,0 +1,71 @@
+name: Release Infinity Bar
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: winbar-native
+
+      - name: Run tests
+        working-directory: winbar-native
+        run: cargo test --locked
+
+      - name: Build release binary
+        working-directory: winbar-native
+        run: cargo build --locked --release
+
+      - name: Prepare portable binary & SHA-256 checksum
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "winbar-native/target/release/winbar-native.exe" "dist/InfinityBar-Portable.exe" -Force
+
+      - name: Install Inno Setup & build installer
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { $iscc = "C:\Program Files\Inno Setup 6\ISCC.exe" }
+          & $iscc "winbar-native\installer\WinBarV3.iss"
+          Copy-Item "winbar-native\target\installer\InfinityBar-Setup-*.exe" "dist\" -Force
+
+      - name: Generate SHA-256 checksums
+        shell: pwsh
+        run: |
+          Get-ChildItem dist\*.exe | ForEach-Object {
+            $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)"
+          } | Set-Content -Path dist\SHA256SUMS.txt -Encoding UTF8
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "Infinity Bar ${{ github.ref_name }}"
+          generate_release_notes: true
+          draft: false
+          prerelease: false
+          files: |
+            dist/InfinityBar-Portable.exe
+            dist/InfinityBar-Setup-*.exe
+            dist/SHA256SUMS.txt
+

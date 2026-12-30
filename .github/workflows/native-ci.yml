@@ -3,7 +3,7 @@ name: Native Rust CI
 
 on:
   push:
-    branches: ["rewrite/rust"]
+    branches: ["main", "rewrite/rust"]
     paths:
       - "winbar-native/**"
       - ".github/workflows/native-ci.yml"
