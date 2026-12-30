@@ -641,7 +641,13 @@ mod tests {
         let (t, d) = rt.clock_parts();
         assert!(!t.is_empty());
         assert!(!d.is_empty()); // Default has weekday + date enabled
-        assert_eq!(rt.tokens().bar_bg_rgb, (10, 12, 20));
+        let tok = rt.tokens();
+        let expected_bg = if tok.is_dark {
+            (10, 12, 20)
+        } else {
+            (243, 243, 243)
+        };
+        assert_eq!(tok.bar_bg_rgb, expected_bg);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
