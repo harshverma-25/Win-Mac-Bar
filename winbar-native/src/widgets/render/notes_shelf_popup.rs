@@ -234,27 +234,139 @@ pub(super) fn draw_notes(
         tx += tw + 6.0;
     }
 
-    // Main scratchpad glass card (native multiline Win32 EDIT sits cleanly inside it!).
+    // Main scratchpad frosted glass card rendered directly in Direct2D
+    // (crisp high-contrast wrapped text, placeholder, and subtle caret — no GDI child box!).
     let card = Rect::new(pad, 74.0, left_w, lh - 102.0);
-    draw_bento_card(dc, card, 12.0, false, tok)?;
+    let card_bg = make_brush(
+        dc,
+        if tok.is_dark {
+            Rgba::new(255, 255, 255, 16)
+        } else {
+            Rgba::new(255, 255, 255, 210)
+        },
+    )?;
+    let card_rim = make_brush(
+        dc,
+        Rgba::new(
+            tok.accent.r,
+            tok.accent.g,
+            tok.accent.b,
+            if tok.is_dark { 110 } else { 95 },
+        ),
+    )?;
+    fill_rr(dc, card, 14.0, &card_bg);
+    stroke_rr(dc, card, 14.0, &card_rim, 1.0);
+
+    let inner = D2D_RECT_F {
+        left: card.x + 14.0,
+        top: card.y + 12.0,
+        right: card.right() - 14.0,
+        bottom: card.bottom() - 12.0,
+    };
+    let note_style = TextStyle {
+        family: DEFAULT_FONT_FAMILY,
+        size_dip: 13.0,
+        semibold: false,
+        centered: false,
+    };
     if notes.text.is_empty() {
+        let ph_rect = D2D_RECT_F {
+            left: inner.left,
+            top: inner.top,
+            right: inner.right,
+            bottom: inner.top + 20.0,
+        };
         text.draw_text(
             dc,
-            "Write a note… (saved automatically)",
-            D2D_RECT_F {
-                left: card.x + 12.0,
-                top: card.y + 10.0,
-                right: card.right() - 12.0,
-                bottom: card.y + 30.0,
-            },
+            "Start typing your note… (auto-saved)",
+            ph_rect,
             &muted,
-            TextStyle {
-                family: DEFAULT_FONT_FAMILY,
-                size_dip: FONT_BODY,
-                semibold: false,
-                centered: false,
-            },
+            note_style,
         )?;
+        let caret_b = make_brush(dc, tok.accent)?;
+        fill_rr(
+            dc,
+            Rect::new(inner.left, inner.top + 2.0, 1.8, 16.0),
+            0.9,
+            &caret_b,
+        );
+    } else {
+        unsafe {
+            dc.PushAxisAlignedClip(
+                &inner,
+                windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            );
+        }
+        let max_w = (inner.right - inner.left).max(40.0);
+        let line_h = 19.0_f32;
+        let max_lines = (((inner.bottom - inner.top) / line_h).floor() as usize).max(1);
+        let mut lines: Vec<String> = Vec::new();
+        for para in notes.text.split('\n') {
+            if para.is_empty() {
+                lines.push(String::new());
+                continue;
+            }
+            let mut cur = String::new();
+            for word in para.split_whitespace() {
+                let candidate = if cur.is_empty() {
+                    word.to_owned()
+                } else {
+                    format!("{cur} {word}")
+                };
+                if text.measure_width(&candidate, note_style) <= max_w || cur.is_empty() {
+                    cur = candidate;
+                } else {
+                    lines.push(cur);
+                    cur = word.to_owned();
+                }
+            }
+            if !cur.is_empty() {
+                lines.push(cur);
+            }
+        }
+        // Keep the latest lines visible when typing a long note!
+        let start_idx = lines.len().saturating_sub(max_lines);
+        let visible = &lines[start_idx..];
+        for (li, line) in visible.iter().enumerate() {
+            let ly = inner.top + li as f32 * line_h;
+            text.draw_text(
+                dc,
+                line,
+                D2D_RECT_F {
+                    left: inner.left,
+                    top: ly,
+                    right: inner.right,
+                    bottom: ly + line_h,
+                },
+                &fg,
+                note_style,
+            )?;
+        }
+        // Subtle accent caret at the end of the last visible line.
+        let (caret_x, caret_y) = if notes.text.ends_with('\n') {
+            (
+                inner.left,
+                inner.top + (visible.len().min(max_lines.saturating_sub(1))) as f32 * line_h,
+            )
+        } else {
+            let last_i = visible.len().saturating_sub(1);
+            let last_line = visible.last().map(String::as_str).unwrap_or("");
+            let tw = text.measure_width(last_line, note_style);
+            (
+                (inner.left + tw + 1.5).min(inner.right - 2.0),
+                inner.top + last_i as f32 * line_h,
+            )
+        };
+        let caret_b = make_brush(dc, tok.accent)?;
+        fill_rr(
+            dc,
+            Rect::new(caret_x, caret_y + 2.0, 1.8, 16.0),
+            0.9,
+            &caret_b,
+        );
+        unsafe {
+            dc.PopAxisAlignedClip();
+        }
     }
 
     // Quiet left footer: status + note count + word count.

@@ -11,7 +11,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic,
-    IsWindowVisible, IsZoomed, WM_USER,
+    IsWindowVisible, WM_USER,
 };
 
 pub const WM_APPBAR_CALLBACK: u32 = WM_USER + 211;
@@ -101,14 +101,15 @@ impl Drop for AppBarReservation {
 }
 
 /// Checks whether a fullscreen app/game/video (e.g. YouTube F11/fullscreen) covers `monitor_bounds`.
-/// Ignores desktop shell surfaces (`Progman`, `WorkerW`, `Shell_TrayWnd`), maximized windows, and WinBar's own windows.
+/// Ignores desktop shell surfaces (`Progman`, `WorkerW`, `Shell_TrayWnd`) and WinBar's own windows.
+/// Note: Does NOT blindly skip `IsZoomed(fg)` because Chrome/Brave/Edge YouTube fullscreen and
+/// borderless games on Windows 11 often keep `WS_MAXIMIZE` while covering the entire monitor.
 pub fn is_fullscreen_active(monitor_bounds: RECT, ignore_hwnd: HWND) -> bool {
     let fg = unsafe { GetForegroundWindow() };
     if fg.is_invalid()
         || fg == ignore_hwnd
         || !unsafe { IsWindowVisible(fg) }.as_bool()
         || unsafe { IsIconic(fg) }.as_bool()
-        || unsafe { IsZoomed(fg) }.as_bool()
     {
         return false;
     }
@@ -132,12 +133,18 @@ pub fn is_fullscreen_active(monitor_bounds: RECT, ignore_hwnd: HWND) -> bool {
             return false;
         }
     }
+    if let Ok(state) = unsafe { SHQueryUserNotificationState() }
+        && (state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE)
+    {
+        return true;
+    }
     let mut rc = RECT::default();
     if unsafe { GetWindowRect(fg, &mut rc) }.is_err() {
         return false;
     }
-    // Verify the foreground window actually covers THIS monitor (avoids cross-monitor false hides).
-    let tol = 2;
+    // A normal maximized window stops above the taskbar; a fullscreen window covers the entire
+    // monitor rectangle (within a small DPI/border rounding tolerance).
+    let tol = 4;
     let covers_this_mon = rc.left <= monitor_bounds.left + tol
         && rc.top <= monitor_bounds.top + tol
         && rc.right >= monitor_bounds.right - tol
@@ -145,10 +152,8 @@ pub fn is_fullscreen_active(monitor_bounds: RECT, ignore_hwnd: HWND) -> bool {
     if !covers_this_mon {
         return false;
     }
-    if let Ok(state) = unsafe { SHQueryUserNotificationState() }
-        && (state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE)
-    {
-        return true;
-    }
+    // Guard against a rare maximized window on an auto-hidden taskbar where the window still
+    // keeps a normal title bar (`WS_CAPTION`)? Wait — borderless/F11 browsers drop `WS_CAPTION`
+    // or cover 100% of `monitor_bounds`, so covering the full monitor bounds is the exact truth.
     true
 }

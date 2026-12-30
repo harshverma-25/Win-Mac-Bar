@@ -88,18 +88,24 @@ pub fn poll_toast_notifications(
             .CreationTime()
             .map(|dt| winrt_dt_to_unix_sec(dt.UniversalTime))
             .unwrap_or(0);
-        let (app_id, app_name) = un
+        let (app_id, app_name, icon_bytes) = un
             .AppInfo()
             .map(|info| {
                 let aid = info
                     .AppUserModelId()
                     .map(|s| s.to_string_lossy())
                     .unwrap_or_default();
-                let name = info
-                    .DisplayInfo()
-                    .and_then(|di| di.DisplayName())
-                    .map(|s| s.to_string_lossy())
-                    .unwrap_or_else(|_| aid.clone());
+                let (name, logo_bytes) = match info.DisplayInfo() {
+                    Ok(di) => {
+                        let n = di
+                            .DisplayName()
+                            .map(|s| s.to_string_lossy())
+                            .unwrap_or_else(|_| aid.clone());
+                        let logo = read_app_logo_bytes(&di);
+                        (n, logo)
+                    }
+                    Err(_) => (aid.clone(), None),
+                };
                 (
                     aid,
                     if name.trim().is_empty() {
@@ -107,9 +113,10 @@ pub fn poll_toast_notifications(
                     } else {
                         name
                     },
+                    logo_bytes,
                 )
             })
-            .unwrap_or_else(|_| (String::new(), "Windows".to_owned()));
+            .unwrap_or_else(|_| (String::new(), "Windows".to_owned(), None));
 
         let mut title = String::new();
         let mut body_parts = Vec::new();
@@ -146,9 +153,40 @@ pub fn poll_toast_notifications(
             title,
             body: body_parts.join(" "),
             created_epoch_sec,
+            icon_bytes,
         });
     }
     Ok(out)
+}
+
+/// Reads the sending app's actual icon PNG bytes via WinRT `AppDisplayInfo::GetLogo`.
+fn read_app_logo_bytes(
+    di: &windows::ApplicationModel::AppDisplayInfo,
+) -> Option<std::sync::Arc<[u8]>> {
+    use windows::Storage::Streams::DataReader;
+    const MAX_LOGO_BYTES: u32 = 256 * 1024;
+    let logo_ref = di
+        .GetLogo(windows::Foundation::Size {
+            Width: 64.0,
+            Height: 64.0,
+        })
+        .ok()?;
+    let open_op = logo_ref.OpenReadAsync().ok()?;
+    let stream = await_winrt_op!(open_op, Duration::from_millis(800)).ok()?;
+    let size = stream.Size().ok()?;
+    if size == 0 || size > MAX_LOGO_BYTES as u64 {
+        return None;
+    }
+    let len = size as u32;
+    let reader = DataReader::CreateDataReader(&stream).ok()?;
+    let load_op = reader.LoadAsync(len).ok()?;
+    let loaded = await_winrt_op!(load_op, Duration::from_millis(800)).ok()?;
+    if loaded == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; loaded as usize];
+    reader.ReadBytes(&mut buf).ok()?;
+    Some(std::sync::Arc::<[u8]>::from(buf))
 }
 
 /// Removes a single notification from Windows Action Center (best-effort).

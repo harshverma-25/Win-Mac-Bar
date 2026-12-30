@@ -878,7 +878,10 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
             WM_APP_POPUP_CHAR => {
                 let code = wparam.0 as u32;
                 let active = st.popups.active_widget();
-                if matches!(active, Some("media" | "search" | "clipboard" | "weather")) {
+                if matches!(
+                    active,
+                    Some("media" | "search" | "clipboard" | "weather" | "notes")
+                ) {
                     let ctrl_down = unsafe {
                         windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x11)
                     } < 0;
@@ -949,6 +952,46 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                                 }
                             }
                             let _ = st.render_media_popup();
+                        }
+                    } else if active == Some("notes") {
+                        let mut changed = false;
+                        if code == 0x08 /* Backspace */ {
+                            changed = st.widget_notes_cache.text.pop().is_some();
+                        } else if code == 0x0D /* Enter -> newline */ {
+                            st.widget_notes_cache.text.push('\n');
+                            changed = true;
+                        } else if code == 0x16 && ctrl_down /* Ctrl+V multiline paste */ {
+                            if let Some((txt, _, _)) =
+                                crate::widgets::clipboard::read_os_clipboard_if_allowed(
+                                    hwnd.0 as isize,
+                                )
+                            {
+                                let clean: String = txt
+                                    .chars()
+                                    .filter(|c| *c == '\n' || !c.is_control())
+                                    .take(4000)
+                                    .collect();
+                                if !clean.is_empty() {
+                                    st.widget_notes_cache.text.push_str(&clean);
+                                    changed = true;
+                                }
+                            }
+                        } else if code >= 0x20
+                            && let Some(ch) = char::from_u32(code)
+                            && st.widget_notes_cache.text.chars().count() < 16000
+                        {
+                            st.widget_notes_cache.text.push(ch);
+                            changed = true;
+                        }
+                        if changed {
+                            let updated = st.widget_notes_cache.text.clone();
+                            st.widget_notes_cache.set_text(updated);
+                            st.notes_copied_toast = false;
+                            let path = st.runtime.data_dir.join("notes.json");
+                            if let Err(err) = st.widget_notes_cache.save_atomic(&path) {
+                                st.widget_notes_cache.last_error = Some(err);
+                            }
+                            let _ = st.render_widget_for("notes");
                         }
                     } else if active == Some("search") {
                         let mut q = st.spot_state.query.clone();

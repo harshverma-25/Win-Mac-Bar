@@ -54,55 +54,10 @@ impl UnifiedBarState {
     }
 
     pub(super) fn sync_notes_edit(&mut self) {
-        if self.popups.active_widget() != Some("notes") {
-            self.destroy_notes_edit();
-            return;
-        }
-        if self.notes_edit_hwnd.is_some() {
-            return;
-        }
-        let Some(parent) = self.popup_hwnd else {
-            return;
-        };
-        let scale = self.dpi.max(96) as f32 / 96.0;
-        // Sit neatly inside the LEFT split panel (`344 DIP` divider), leaving File Shelf open!
-        let x = ((14.0 + 10.0) * scale).round() as i32;
-        let y = ((74.0 + 10.0) * scale).round() as i32;
-        let w = ((320.0 - 20.0) * scale).round().max(60.0) as i32;
-        let h = ((self.popup_h_dip - 102.0 - 20.0) * scale)
-            .round()
-            .max(40.0) as i32;
-        let cls = HSTRING::from("EDIT");
-        let initial = HSTRING::from(self.widget_notes_cache.text.as_str());
-        let hmod = unsafe { GetModuleHandleW(None) }
-            .ok()
-            .map(|m| HINSTANCE(m.0));
-        // ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | WS_VSCROLL
-        let style_bits: u32 = 0x0004 | 0x0040 | 0x1000 | 0x0020_0000;
-        if let Ok(eh) = unsafe {
-            CreateWindowExW(
-                Default::default(),
-                &cls,
-                &initial,
-                WS_CHILD
-                    | WS_VISIBLE
-                    | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(style_bits),
-                x,
-                y,
-                w,
-                h,
-                Some(parent),
-                None,
-                hmod,
-                None,
-            )
-        } {
-            self.apply_edit_theme(eh, 12.0);
-            self.notes_edit_hwnd = Some(eh);
-            unsafe {
-                let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(eh));
-            }
-        }
+        // Rendered directly in Direct2D over WS_EX_NOREDIRECTIONBITMAP so notes text,
+        // placeholder, and caret always composite cleanly on frosted Acrylic glass
+        // (no invisible/ugly GDI child EDIT box).
+        self.destroy_notes_edit();
     }
 
     pub(super) fn apply_edit_theme(&mut self, eh: HWND, font_dip: f32) {

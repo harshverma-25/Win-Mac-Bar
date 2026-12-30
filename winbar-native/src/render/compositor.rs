@@ -492,7 +492,7 @@ impl CompositionHost {
             .root
             .StopAnimation(&windows::core::HSTRING::from("Offset"));
 
-        let dur_ms = mode.scaled_ms(220);
+        let dur_ms = mode.scaled_ms(320);
         if dur_ms == 0 {
             self.root.SetOpacity(1.0).map_err(comp_err("SetOpacity"))?;
             self.root
@@ -502,15 +502,20 @@ impl CompositionHost {
                     Z: 0.0,
                 })
                 .map_err(comp_err("SetOffset"))?;
+            let _ = self.root.SetScale(Vector3 {
+                X: 1.0,
+                Y: 1.0,
+                Z: 1.0,
+            });
             return Ok(());
         }
 
-        // Smooth OutExpo curve matching V2 popup entrance feel.
+        // Smooth macOS-style ease-out curve (visible, unhurried settle instead of instant snap).
         let ease = self
             .compositor
             .CreateCubicBezierEasingFunction(
-                windows_numerics::Vector2 { X: 0.16, Y: 1.0 },
-                windows_numerics::Vector2 { X: 0.3, Y: 1.0 },
+                windows_numerics::Vector2 { X: 0.22, Y: 1.0 },
+                windows_numerics::Vector2 { X: 0.36, Y: 1.0 },
             )
             .ok();
 
@@ -545,7 +550,7 @@ impl CompositionHost {
             .StartAnimation(&windows::core::HSTRING::from("Opacity"), &opacity)
             .map_err(comp_err("StartAnimation(Opacity)"))?;
 
-        let y_off = -8.0 * dpi_scale.clamp(0.75, 3.0);
+        let y_off = -12.0 * dpi_scale.clamp(0.75, 3.0);
         let offset = self
             .compositor
             .CreateVector3KeyFrameAnimation()
@@ -598,6 +603,181 @@ impl CompositionHost {
         self.root
             .StartAnimation(&windows::core::HSTRING::from("Offset"), &offset)
             .map_err(comp_err("StartAnimation(Offset)"))?;
+        Ok(())
+    }
+
+    /// Smooth drill-down entrance when switching from the Tools hub into a sub-widget
+    /// (Screenshot, Clipboard, Notes, or Pomodoro).
+    pub fn play_tool_transition(&self, mode: MotionMode, dpi_scale: f32) -> Result<()> {
+        let _ = self
+            .root
+            .StopAnimation(&windows::core::HSTRING::from("Opacity"));
+        let _ = self
+            .root
+            .StopAnimation(&windows::core::HSTRING::from("Offset"));
+        let _ = self
+            .root
+            .StopAnimation(&windows::core::HSTRING::from("Scale"));
+        let dur_ms = mode.scaled_ms(360);
+        let _ = self.root.SetCenterPoint(Vector3 {
+            X: self.width_px * 0.5,
+            Y: 0.0,
+            Z: 0.0,
+        });
+        if dur_ms == 0 {
+            let _ = self.root.SetOpacity(1.0);
+            let _ = self.root.SetOffset(Vector3 {
+                X: 0.0,
+                Y: 0.0,
+                Z: 0.0,
+            });
+            let _ = self.root.SetScale(Vector3 {
+                X: 1.0,
+                Y: 1.0,
+                Z: 1.0,
+            });
+            return Ok(());
+        }
+        let ease = self
+            .compositor
+            .CreateCubicBezierEasingFunction(
+                windows_numerics::Vector2 { X: 0.22, Y: 1.0 },
+                windows_numerics::Vector2 { X: 0.36, Y: 1.0 },
+            )
+            .ok();
+        let dur = windows::Foundation::TimeSpan {
+            Duration: (dur_ms as i64) * 10_000,
+        };
+
+        let opacity = self
+            .compositor
+            .CreateScalarKeyFrameAnimation()
+            .map_err(comp_err("CreateScalarKeyFrameAnimation"))?;
+        opacity
+            .InsertKeyFrame(0.0, 0.0)
+            .map_err(comp_err("tool.opacity.kf0"))?;
+        if let Some(ref e) = ease {
+            opacity
+                .InsertKeyFrameWithEasingFunction(1.0, 1.0, e)
+                .map_err(comp_err("tool.opacity.kf1"))?;
+        } else {
+            opacity
+                .InsertKeyFrame(1.0, 1.0)
+                .map_err(comp_err("tool.opacity.kf1"))?;
+        }
+        opacity
+            .SetDuration(dur)
+            .map_err(comp_err("tool.opacity.dur"))?;
+        opacity
+            .SetIterationBehavior(AnimationIterationBehavior::Count)
+            .map_err(comp_err("tool.opacity.iter"))?;
+        opacity
+            .SetIterationCount(1)
+            .map_err(comp_err("tool.opacity.cnt"))?;
+        self.root
+            .StartAnimation(&windows::core::HSTRING::from("Opacity"), &opacity)
+            .map_err(comp_err("tool.opacity.start"))?;
+
+        let s = dpi_scale.clamp(0.75, 3.0);
+        let offset = self
+            .compositor
+            .CreateVector3KeyFrameAnimation()
+            .map_err(comp_err("CreateVector3KeyFrameAnimation"))?;
+        offset
+            .InsertKeyFrame(
+                0.0,
+                Vector3 {
+                    X: 12.0 * s,
+                    Y: -10.0 * s,
+                    Z: 0.0,
+                },
+            )
+            .map_err(comp_err("tool.offset.kf0"))?;
+        if let Some(ref e) = ease {
+            offset
+                .InsertKeyFrameWithEasingFunction(
+                    1.0,
+                    Vector3 {
+                        X: 0.0,
+                        Y: 0.0,
+                        Z: 0.0,
+                    },
+                    e,
+                )
+                .map_err(comp_err("tool.offset.kf1"))?;
+        } else {
+            offset
+                .InsertKeyFrame(
+                    1.0,
+                    Vector3 {
+                        X: 0.0,
+                        Y: 0.0,
+                        Z: 0.0,
+                    },
+                )
+                .map_err(comp_err("tool.offset.kf1"))?;
+        }
+        offset
+            .SetDuration(dur)
+            .map_err(comp_err("tool.offset.dur"))?;
+        offset
+            .SetIterationBehavior(AnimationIterationBehavior::Count)
+            .map_err(comp_err("tool.offset.iter"))?;
+        offset
+            .SetIterationCount(1)
+            .map_err(comp_err("tool.offset.cnt"))?;
+        self.root
+            .StartAnimation(&windows::core::HSTRING::from("Offset"), &offset)
+            .map_err(comp_err("tool.offset.start"))?;
+
+        let scale = self
+            .compositor
+            .CreateVector3KeyFrameAnimation()
+            .map_err(comp_err("CreateVector3KeyFrameAnimation"))?;
+        scale
+            .InsertKeyFrame(
+                0.0,
+                Vector3 {
+                    X: 0.96,
+                    Y: 0.96,
+                    Z: 1.0,
+                },
+            )
+            .map_err(comp_err("tool.scale.kf0"))?;
+        if let Some(ref e) = ease {
+            scale
+                .InsertKeyFrameWithEasingFunction(
+                    1.0,
+                    Vector3 {
+                        X: 1.0,
+                        Y: 1.0,
+                        Z: 1.0,
+                    },
+                    e,
+                )
+                .map_err(comp_err("tool.scale.kf1"))?;
+        } else {
+            scale
+                .InsertKeyFrame(
+                    1.0,
+                    Vector3 {
+                        X: 1.0,
+                        Y: 1.0,
+                        Z: 1.0,
+                    },
+                )
+                .map_err(comp_err("tool.scale.kf1"))?;
+        }
+        scale.SetDuration(dur).map_err(comp_err("tool.scale.dur"))?;
+        scale
+            .SetIterationBehavior(AnimationIterationBehavior::Count)
+            .map_err(comp_err("tool.scale.iter"))?;
+        scale
+            .SetIterationCount(1)
+            .map_err(comp_err("tool.scale.cnt"))?;
+        self.root
+            .StartAnimation(&windows::core::HSTRING::from("Scale"), &scale)
+            .map_err(comp_err("tool.scale.start"))?;
         Ok(())
     }
 

@@ -42,6 +42,16 @@ pub fn draw_macos_app_squircle(
     _is_dark: bool,
 ) -> Result<()> {
     let r = rect.w * 0.27;
+    // Prefer the sending app's actual Windows icon when available.
+    if let Some(bytes) = item.icon_bytes.as_ref() {
+        let key = format!("notif_icon_{}", item.app_id);
+        if let Some(bmp) = crate::media::art::get_or_decode_bitmap(dc, &key, bytes) {
+            crate::media::art::draw_rounded_bitmap(dc, &bmp, rect, r);
+            let rim = make_brush(dc, Rgba::new(255, 255, 255, 42))?;
+            stroke_rr(dc, rect, r, &rim, 0.75);
+            return Ok(());
+        }
+    }
     let cx = rect.x + rect.w * 0.5;
     let cy = rect.y + rect.h * 0.5;
     let rss = timer_icons::make_round_stroke(factory);

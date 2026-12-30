@@ -661,7 +661,13 @@ impl UnifiedBarState {
                         Rect::new(self.screen_w - 140.0, 0.0, 68.0, self.bar_height)
                     });
                 self.close_popup();
-                let _ = self.toggle_popup_for(sub_wid, anchor);
+                if self.toggle_popup_for(sub_wid, anchor).is_ok()
+                    && let Some(ref h) = self.popup_host
+                {
+                    let mode = self.effective_motion_mode();
+                    let scale = self.dpi.max(96) as f32 / 96.0;
+                    let _ = h.play_tool_transition(mode, scale);
+                }
             }
             WidgetAction::NotifToggleDnd => {
                 self.notif_state.toggle_dnd();

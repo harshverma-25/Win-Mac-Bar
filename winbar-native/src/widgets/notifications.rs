@@ -27,6 +27,7 @@ pub struct NotificationItem {
     pub title: String,
     pub body: String,
     pub created_epoch_sec: u64,
+    pub icon_bytes: Option<std::sync::Arc<[u8]>>,
 }
 
 impl NotificationItem {
@@ -306,6 +307,7 @@ mod tests {
             title: title.to_owned(),
             body: "Hello".to_owned(),
             created_epoch_sec: ts,
+            icon_bytes: None,
         }
     }
 
