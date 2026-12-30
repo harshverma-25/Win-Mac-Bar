@@ -163,8 +163,24 @@ pub fn store_cached_thumb(url: String, bytes: Vec<u8>) {
     }
 }
 
+/// Returns the user-local managed `yt-dlp.exe` path (`~/.winbar-v3-dev/bin/yt-dlp.exe`).
+pub fn managed_ytdlp_path() -> Option<PathBuf> {
+    let profile = std::env::var_os("USERPROFILE")?;
+    Some(
+        PathBuf::from(profile)
+            .join(crate::app::DEV_DATA_DIR_NAME)
+            .join("bin")
+            .join("yt-dlp.exe"),
+    )
+}
+
+/// Official standalone Windows `yt-dlp.exe` release download URL (GitHub HTTPS).
+const YTDLP_DOWNLOAD_URL: &str =
+    "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
+
 /// Locates `yt-dlp.exe` without spawning a shell: checks `PATH`, executable siblings,
-/// parent `.venv\Scripts\yt-dlp.exe`, and common per-user install directories.
+/// parent `.venv\Scripts\yt-dlp.exe`, managed user dir, WinGet packages, Python `Scripts`,
+/// and common per-user install directories.
 pub fn find_ytdlp_exe() -> Option<PathBuf> {
     if let Some(paths) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&paths) {
@@ -197,13 +213,56 @@ pub fn find_ytdlp_exe() -> Option<PathBuf> {
             dir_opt = dir.parent();
         }
     }
+    if let Some(managed) = managed_ytdlp_path()
+        && managed.is_file()
+    {
+        return Some(managed);
+    }
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        let cand = PathBuf::from(local)
-            .join("Programs")
-            .join("yt-dlp")
-            .join("yt-dlp.exe");
-        if cand.is_file() {
-            return Some(cand);
+        let local_path = PathBuf::from(local);
+        for rel in [
+            "Programs\\yt-dlp\\yt-dlp.exe",
+            "Programs\\Infinity Bar\\tools\\yt-dlp.exe",
+            "Programs\\WinBar\\tools\\yt-dlp.exe",
+        ] {
+            let cand = local_path.join(rel);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+        // Check WinGet portable package folder (present even before a shell restarts).
+        let winget_pkgs = local_path.join("Microsoft").join("WinGet").join("Packages");
+        if let Ok(entries) = std::fs::read_dir(&winget_pkgs) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                if name.starts_with("yt-dlp.") {
+                    let cand = entry.path().join("yt-dlp.exe");
+                    if cand.is_file() {
+                        return Some(cand);
+                    }
+                }
+            }
+        }
+        // Check per-user Python Scripts directories.
+        let py_root = local_path.join("Programs").join("Python");
+        if let Ok(entries) = std::fs::read_dir(&py_root) {
+            for entry in entries.flatten() {
+                let cand = entry.path().join("Scripts").join("yt-dlp.exe");
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        let py_root = PathBuf::from(appdata).join("Python");
+        if let Ok(entries) = std::fs::read_dir(&py_root) {
+            for entry in entries.flatten() {
+                let cand = entry.path().join("Scripts").join("yt-dlp.exe");
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
         }
     }
     if let Some(profile) = std::env::var_os("USERPROFILE") {
@@ -216,6 +275,52 @@ pub fn find_ytdlp_exe() -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Ensures standalone `yt-dlp.exe` is available, downloading it once from official GitHub
+/// Releases into `~/.winbar-v3-dev/bin/yt-dlp.exe` if missing (serialized across threads).
+pub fn ensure_ytdlp_exe() -> Result<PathBuf, String> {
+    if let Some(p) = find_ytdlp_exe() {
+        return Ok(p);
+    }
+    static DOWNLOAD_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    let _guard = DOWNLOAD_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .map_err(|_| "yt-dlp download lock poisoned".to_owned())?;
+    // Re-check after acquiring lock in case another thread finished downloading it.
+    if let Some(p) = find_ytdlp_exe() {
+        return Ok(p);
+    }
+    let dest = managed_ytdlp_path()
+        .ok_or_else(|| "Could not resolve user profile directory for yt-dlp.exe".to_owned())?;
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Could not create bin folder for yt-dlp: {e}"))?;
+    }
+    tracing::info!(
+        url = YTDLP_DOWNLOAD_URL,
+        dest = %dest.display(),
+        "yt-dlp not found locally; downloading standalone yt-dlp.exe"
+    );
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let tmp = crate::updater::apply::download_and_verify_update(
+        YTDLP_DOWNLOAD_URL,
+        "ytdlp",
+        0,
+        None,
+        &cancel,
+        |_, _| {},
+    )
+    .map_err(|e| format!("yt-dlp not found & auto-download failed: {e}"))?;
+    let _ = std::fs::remove_file(&dest);
+    if std::fs::rename(&tmp, &dest).is_err() {
+        // Cross-volume fallback (e.g. %TEMP% on another drive from %USERPROFILE%).
+        std::fs::copy(&tmp, &dest).map_err(|e| format!("Failed to install yt-dlp.exe: {e}"))?;
+        let _ = std::fs::remove_file(&tmp);
+    }
+    tracing::info!(path = %dest.display(), "Standalone yt-dlp.exe downloaded and verified");
+    Ok(dest)
 }
 
 fn run_ytdlp_bounded(exe: &Path, args: &[&str], timeout: Duration) -> ServiceOutcome<String> {
@@ -390,10 +495,9 @@ pub fn search_youtube(query: &str, limit: usize) -> ServiceOutcome<Vec<TrackInfo
 
     let outcome = match crate::media::ytdlp_worker::search(q, lim) {
         ServiceOutcome::Unavailable(_) => {
-            let Some(exe) = find_ytdlp_exe() else {
-                return ServiceOutcome::Unavailable(
-                    "yt-dlp not found. Install yt-dlp to search & play online.".to_owned(),
-                );
+            let exe = match ensure_ytdlp_exe() {
+                Ok(p) => p,
+                Err(err) => return ServiceOutcome::Unavailable(err),
             };
             let target = format!("ytsearch{lim}:{q}");
             match run_ytdlp_bounded(
@@ -450,10 +554,9 @@ pub fn resolve_audio_stream_tier(
 
     let outcome = match crate::media::ytdlp_worker::resolve(video_url, tier) {
         ServiceOutcome::Unavailable(_) => {
-            let Some(exe) = find_ytdlp_exe() else {
-                return ServiceOutcome::Unavailable(
-                    "yt-dlp not found. Install yt-dlp to stream online.".to_owned(),
-                );
+            let exe = match ensure_ytdlp_exe() {
+                Ok(p) => p,
+                Err(err) => return ServiceOutcome::Unavailable(err),
             };
             let fmt = match tier {
                 1 => AUDIO_FORMAT_T1,

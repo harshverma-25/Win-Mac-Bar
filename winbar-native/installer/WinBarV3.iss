@@ -1,7 +1,7 @@
 ; Inno Setup 6 Installer Script for WinBar 3.0 Native (DRAFT — ISCC.exe not yet installed locally)
 ; Preserves exact WinBar v2 AppId for seamless in-place upgrade when approved for release.
 #define MyAppName "Infinity Bar"
-#define MyAppVersion "3.0.4"
+#define MyAppVersion "3.0.5"
 #define MyAppPublisher "Harsh Verma"
 #define MyAppURL "https://github.com/harshverma-25/infinity-bar"
 #define MyAppExeName "winbar-native.exe"
@@ -36,6 +36,7 @@ Name: "autostart"; Description: "Launch Infinity Bar automatically when Windows 
 
 [Files]
 Source: "..\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\target\release\tools\yt-dlp.exe"; DestDir: "{app}\tools"; Flags: ignoreversion skipifsourcedoesntexist
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"

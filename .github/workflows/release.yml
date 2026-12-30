@@ -40,6 +40,12 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item "winbar-native/target/release/winbar-native.exe" "dist/InfinityBar-Portable.exe" -Force
 
+      - name: Bundle standalone yt-dlp.exe for installer
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "winbar-native/target/release/tools" | Out-Null
+          Invoke-WebRequest -Uri "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe" -OutFile "winbar-native/target/release/tools/yt-dlp.exe" -UseBasicParsing
+
       - name: Install Inno Setup & build installer
         shell: pwsh
         run: |
