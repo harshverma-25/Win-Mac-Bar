@@ -61,9 +61,10 @@ pub(super) fn draw_menubar_page(
         }
     };
 
+    let resolved_preview = crate::bar::resolve_bar_groups(&state.config.layout);
     let mut lx = bar_r.x + 12.0;
-    for wid in &state.config.layout.left {
-        match wid.as_str() {
+    for wid in &resolved_preview.left {
+        match *wid {
             "user" => {
                 let u_b = make_brush(dc, c.accent)?;
                 unsafe {
@@ -84,11 +85,11 @@ pub(super) fn draw_menubar_page(
             "active_app" => {
                 text.draw_text(
                     dc,
-                    "Brave",
+                    "App",
                     D2D_RECT_F {
                         left: lx,
                         top: bar_r.y,
-                        right: lx + 44.0,
+                        right: lx + 34.0,
                         bottom: bar_r.bottom(),
                     },
                     &fg,
@@ -99,7 +100,7 @@ pub(super) fn draw_menubar_page(
                         centered: false,
                     },
                 )?;
-                lx += 42.0;
+                lx += 34.0;
             }
             "media" => {
                 let m_b = make_brush(dc, c.accent)?;
@@ -108,6 +109,34 @@ pub(super) fn draw_menubar_page(
                 fill_rr(dc, Rect::new(lx + 5.0, my, 3.0, 12.0), 1.5, &m_b);
                 fill_rr(dc, Rect::new(lx + 10.0, my + 4.0, 3.0, 8.0), 1.5, &m_b);
                 lx += 22.0;
+            }
+            "tools" => {
+                draw_catalog_icon(
+                    dc,
+                    factory,
+                    "widgets_icon",
+                    lx,
+                    bar_r.y + (bar_r.h - 12.0) * 0.5,
+                    12.0,
+                    &fg,
+                );
+                lx += 18.0;
+            }
+            "notifications" => {
+                crate::widgets::render::notif_icons::draw_bell_bar_icon(
+                    dc,
+                    factory,
+                    text,
+                    lx + 6.0,
+                    bar_r.y + bar_r.h * 0.5,
+                    12.0,
+                    Rgba::new(0x4A, 0xDE, 0x80, 255),
+                    false,
+                    0.0,
+                    None,
+                    1.0,
+                )?;
+                lx += 18.0;
             }
             _ => {
                 let p_b = make_brush(dc, c.muted)?;
@@ -129,39 +158,53 @@ pub(super) fn draw_menubar_page(
         }
     }
 
-    let sample_clk = format_live_style_clock(state);
-    text.draw_text(
-        dc,
-        &sample_clk,
-        D2D_RECT_F {
-            left: bar_r.x + bar_r.w * 0.28,
-            top: bar_r.y,
-            right: bar_r.x + bar_r.w * 0.72,
-            bottom: bar_r.bottom(),
-        },
-        &fg,
-        TextStyle {
-            family: DEFAULT_FONT_FAMILY,
-            size_dip: FONT_CAPTION,
-            semibold: true,
-            centered: true,
-        },
-    )?;
+    if resolved_preview.center.is_some() {
+        let sample_clk = format_live_style_clock(state);
+        text.draw_text(
+            dc,
+            &sample_clk,
+            D2D_RECT_F {
+                left: bar_r.x + bar_r.w * 0.28,
+                top: bar_r.y,
+                right: bar_r.x + bar_r.w * 0.72,
+                bottom: bar_r.bottom(),
+            },
+            &fg,
+            TextStyle {
+                family: DEFAULT_FONT_FAMILY,
+                size_dip: FONT_CAPTION,
+                semibold: true,
+                centered: true,
+            },
+        )?;
+    }
 
     let mut rx = bar_r.right() - 12.0;
-    for wid in state.config.layout.right.iter().rev() {
-        if wid == "clock" {
+    for wid in resolved_preview.right.iter().rev() {
+        if *wid == "notifications" {
+            rx -= 16.0;
+            crate::widgets::render::notif_icons::draw_bell_bar_icon(
+                dc,
+                factory,
+                text,
+                rx + 6.0,
+                bar_r.y + bar_r.h * 0.5,
+                12.0,
+                Rgba::new(0x4A, 0xDE, 0x80, 255),
+                false,
+                0.0,
+                None,
+                1.0,
+            )?;
+            rx -= 6.0;
             continue;
         }
-        let icon_k = match wid.as_str() {
+        let icon_k = match *wid {
             "control_center" => "control_center",
             "search" => "search",
             "sys_stats" => "activity",
             "weather" => "cloud",
-            "notes" => "notes",
-            "timer" => "timer",
-            "clipboard" => "clipboard",
-            "screenshot" => "camera",
+            "tools" => "widgets_icon",
             _ => "control_center",
         };
         rx -= 16.0;
@@ -227,7 +270,11 @@ pub(super) fn draw_menubar_page(
     y += 54.0;
 
     // Widgets heading + count pill + hint.
-    let cnt_lbl = format!("{} of 12 enabled", state.enabled_count());
+    let cnt_lbl = format!(
+        "{} of {} enabled",
+        state.visible_enabled_count(),
+        state.visible_total_count()
+    );
     text.draw_text(
         dc,
         "WIDGETS",
@@ -270,9 +317,9 @@ pub(super) fn draw_menubar_page(
     if cw > 460.0 {
         text.draw_text(
             dc,
-            "Drag between sections · Alt+↑/↓",
+            "Drag widgets on the desktop bar to reorder",
             D2D_RECT_F {
-                left: cx + cw - 208.0,
+                left: cx + cw - 246.0,
                 top: y,
                 right: cx + cw,
                 bottom: y + 20.0,
@@ -288,63 +335,7 @@ pub(super) fn draw_menubar_page(
     }
     y += 28.0;
 
-    // Segmented filter (All | Left | Right | Off) + search widgets box.
-    let seg_box = Rect::new(cx, y, 168.0, 32.0);
-    let sb_bg = make_brush(dc, c.sidebar_bg)?;
-    let sb_bd = make_brush(dc, c.control_border)?;
-    fill_rr(dc, seg_box, 8.0, &sb_bg);
-    stroke_rr(dc, seg_box, 8.0, &sb_bd, 1.0);
-    for (i, (flt, lbl)) in [
-        (WidgetFilter::All, "All"),
-        (WidgetFilter::Left, "Left"),
-        (WidgetFilter::Right, "Right"),
-        (WidgetFilter::Off, "Off"),
-    ]
-    .iter()
-    .enumerate()
-    {
-        let fr = Rect::new(
-            seg_box.x + 2.0 + i as f32 * 41.0,
-            seg_box.y + 2.0,
-            40.0,
-            28.0,
-        );
-        let active = state.widget_filter == *flt;
-        if active {
-            let ab = make_brush(dc, c.control_bg)?;
-            fill_rr(dc, fr, 6.0, &ab);
-            let ul = make_brush(dc, c.accent)?;
-            fill_rr(
-                dc,
-                Rect::new(fr.x + 8.0, fr.bottom() - 2.0, fr.w - 16.0, 2.0),
-                1.0,
-                &ul,
-            );
-        }
-        text.draw_text(
-            dc,
-            lbl,
-            D2D_RECT_F {
-                left: fr.x,
-                top: fr.y,
-                right: fr.right(),
-                bottom: fr.bottom(),
-            },
-            if active { &fg } else { &muted },
-            TextStyle {
-                family: DEFAULT_FONT_FAMILY,
-                size_dip: FONT_CAPTION + 0.5,
-                semibold: active,
-                centered: true,
-            },
-        )?;
-        hits.push(SettingsHit {
-            rect: fr,
-            action: SettingsAction::SetWidgetFilter(*flt),
-        });
-    }
-
-    let ws_r = Rect::new(cx + 180.0, y, cw - 180.0, 32.0);
+    let ws_r = Rect::new(cx, y, cw, 32.0);
     draw_search_box(
         dc,
         factory,
@@ -357,164 +348,83 @@ pub(super) fn draw_menubar_page(
         c,
         hits,
     )?;
-    y += 46.0;
+    y += 44.0;
 
+    let _ = drop_targets;
     let (left_rows, right_rows, off_rows) = state.grouped_widgets();
-    let sections: Vec<(&str, Option<WidgetSide>, Vec<WidgetRowItem>)> = match state.widget_filter {
-        WidgetFilter::All => vec![
-            ("LEFT SIDE", Some(WidgetSide::Left), left_rows),
-            ("RIGHT SIDE", Some(WidgetSide::Right), right_rows),
-            ("OFF", None, off_rows),
-        ],
-        WidgetFilter::Left => vec![("LEFT SIDE", Some(WidgetSide::Left), left_rows)],
-        WidgetFilter::Right => vec![("RIGHT SIDE", Some(WidgetSide::Right), right_rows)],
-        WidgetFilter::Off => vec![("OFF", None, off_rows)],
-    };
+    let mut rows: Vec<WidgetRowItem> = left_rows
+        .into_iter()
+        .chain(right_rows)
+        .chain(off_rows)
+        .collect();
+    rows.sort_by_key(|r| (!r.enabled, r.label));
 
-    for (title, side_opt, rows) in sections {
-        let lbl_w = match title {
-            "OFF" => 32.0,
-            "LEFT SIDE" => 70.0,
-            _ => 76.0,
-        };
+    if rows.is_empty() {
+        let er = Rect::new(cx, y, cw, 40.0);
+        draw_card_frame(dc, er, c)?;
         text.draw_text(
             dc,
-            title,
+            "No widgets match your search",
             D2D_RECT_F {
-                left: cx + 2.0,
-                top: y,
-                right: cx + lbl_w + 4.0,
-                bottom: y + 18.0,
+                left: er.x + 14.0,
+                top: er.y,
+                right: er.right() - 14.0,
+                bottom: er.bottom(),
             },
-            &muted,
+            &dim,
             TextStyle {
                 family: DEFAULT_FONT_FAMILY,
-                size_dip: 10.5,
-                semibold: true,
-                centered: false,
-            },
-        )?;
-        let cp = Rect::new(cx + lbl_w + 4.0, y, 26.0, 17.0);
-        fill_rr(dc, cp, 8.5, &p_bg);
-        stroke_rr(dc, cp, 8.5, &p_bd, 1.0);
-        text.draw_text(
-            dc,
-            &rows.len().to_string(),
-            D2D_RECT_F {
-                left: cp.x,
-                top: cp.y,
-                right: cp.right(),
-                bottom: cp.bottom(),
-            },
-            &muted,
-            TextStyle {
-                family: DEFAULT_FONT_FAMILY,
-                size_dip: 10.0,
-                semibold: true,
+                size_dip: FONT_BODY,
+                semibold: false,
                 centered: true,
             },
         )?;
-        y += 26.0;
-
-        if rows.is_empty() {
-            let er = Rect::new(cx, y, cw, 40.0);
-            draw_card_frame(dc, er, c)?;
-            let empty_msg = if !state.widget_search.trim().is_empty() {
-                "No widgets match your search"
-            } else {
-                "No widgets in this section"
-            };
-            text.draw_text(
-                dc,
-                empty_msg,
-                D2D_RECT_F {
-                    left: er.x + 14.0,
-                    top: er.y,
-                    right: er.right() - 14.0,
-                    bottom: er.bottom(),
-                },
-                &dim,
-                TextStyle {
-                    family: DEFAULT_FONT_FAMILY,
-                    size_dip: FONT_BODY,
-                    semibold: false,
-                    centered: true,
-                },
-            )?;
-            if let Some(s) = side_opt {
-                drop_targets.push(WidgetDropTarget {
-                    side: s,
-                    index: 0,
-                    line_y: y,
-                });
-            }
-            y += 52.0;
-            continue;
-        }
-
-        for (idx, item) in rows.iter().enumerate() {
-            if let Some(s) = side_opt {
-                drop_targets.push(WidgetDropTarget {
-                    side: s,
-                    index: idx,
-                    line_y: y - 3.0,
-                });
-            }
+        y += 52.0;
+    } else {
+        for item in &rows {
             let rr = Rect::new(cx, y, cw, 54.0);
             draw_card_frame(dc, rr, c)?;
-            if state.selected_widget == Some(item.id) {
-                let sel_bd = make_brush(dc, c.accent)?;
-                stroke_rr(dc, rr, CARD_RADIUS, &sel_bd, 1.3);
-            }
 
-            // Show drag grip ONLY when reordering is active (enabled + not filtered).
-            let can_drag = side_opt.is_some() && state.widget_search.trim().is_empty();
-            if can_drag {
-                let grip_r = Rect::new(rr.x + 6.0, rr.y + 8.0, 22.0, rr.h - 16.0);
-                let grip_b = make_brush(dc, c.dim)?;
-                for row_i in 0..3 {
-                    for col_i in 0..2 {
-                        unsafe {
-                            dc.FillEllipse(
-                                &D2D1_ELLIPSE {
-                                    point: Vector2 {
-                                        X: rr.x + 14.0 + col_i as f32 * 5.0,
-                                        Y: rr.y + 20.0 + row_i as f32 * 6.0,
-                                    },
-                                    radiusX: 1.3,
-                                    radiusY: 1.3,
-                                },
-                                &grip_b,
-                            );
-                        }
-                    }
-                }
-                hits.push(SettingsHit {
-                    rect: grip_r,
-                    action: SettingsAction::StartDragWidget(item.id),
-                });
-            }
-
-            let tile_r = Rect::new(rr.x + 32.0, rr.y + 11.0, 32.0, 32.0);
+            let tile_r = Rect::new(rr.x + 14.0, rr.y + 11.0, 32.0, 32.0);
             let tb = make_brush(dc, c.control_bg)?;
             fill_rr(dc, tile_r, 8.0, &tb);
-            draw_catalog_icon(
-                dc,
-                factory,
-                item.icon_key,
-                tile_r.x + 8.5,
-                tile_r.y + 8.5,
-                15.0,
-                if item.enabled { &fg } else { &dim },
-            );
+            if item.id == "notifications" {
+                crate::widgets::render::notif_icons::draw_bell_bar_icon(
+                    dc,
+                    factory,
+                    text,
+                    tile_r.x + 16.0,
+                    tile_r.y + 16.0,
+                    15.0,
+                    if item.enabled {
+                        Rgba::new(0x4A, 0xDE, 0x80, 255)
+                    } else {
+                        c.dim
+                    },
+                    false,
+                    0.0,
+                    None,
+                    1.0,
+                )?;
+            } else {
+                draw_catalog_icon(
+                    dc,
+                    factory,
+                    item.icon_key,
+                    tile_r.x + 8.5,
+                    tile_r.y + 8.5,
+                    15.0,
+                    if item.enabled { &fg } else { &dim },
+                );
+            }
 
             text.draw_text(
                 dc,
                 item.label,
                 D2D_RECT_F {
-                    left: rr.x + 76.0,
+                    left: rr.x + 58.0,
                     top: rr.y + 9.0,
-                    right: rr.right() - 224.0,
+                    right: rr.right() - 112.0,
                     bottom: rr.y + 29.0,
                 },
                 if item.enabled { &fg } else { &dim },
@@ -529,9 +439,9 @@ pub(super) fn draw_menubar_page(
                 dc,
                 item.description,
                 D2D_RECT_F {
-                    left: rr.x + 76.0,
+                    left: rr.x + 58.0,
                     top: rr.y + 28.0,
-                    right: rr.right() - 224.0,
+                    right: rr.right() - 112.0,
                     bottom: rr.y + 46.0,
                 },
                 if item.enabled { &muted } else { &dim },
@@ -542,64 +452,6 @@ pub(super) fn draw_menubar_page(
                     centered: false,
                 },
             )?;
-
-            hits.push(SettingsHit {
-                rect: Rect::new(rr.x + 28.0, rr.y, rr.w - 240.0, rr.h),
-                action: SettingsAction::SelectWidget(item.id),
-            });
-
-            // Left | Right selector: muted & non-interactive when widget is OFF.
-            let lr_box = Rect::new(rr.right() - 204.0, rr.y + 13.0, 96.0, 28.0);
-            fill_rr(dc, lr_box, CTRL_RADIUS, &sb_bg);
-            stroke_rr(dc, lr_box, CTRL_RADIUS, &sb_bd, 1.0);
-            let l_btn = Rect::new(lr_box.x + 2.0, lr_box.y + 2.0, 45.0, 24.0);
-            let r_btn = Rect::new(lr_box.x + 49.0, lr_box.y + 2.0, 45.0, 24.0);
-            for (br, lbl, target_side) in [
-                (l_btn, "Left", WidgetSide::Left),
-                (r_btn, "Right", WidgetSide::Right),
-            ] {
-                let is_sel = item.enabled && item.side == target_side;
-                if is_sel {
-                    let ab = make_brush(dc, c.control_bg)?;
-                    fill_rr(dc, br, 5.0, &ab);
-                    let ul = make_brush(dc, c.accent)?;
-                    fill_rr(
-                        dc,
-                        Rect::new(br.x + 6.0, br.bottom() - 2.0, br.w - 12.0, 2.0),
-                        1.0,
-                        &ul,
-                    );
-                }
-                text.draw_text(
-                    dc,
-                    lbl,
-                    D2D_RECT_F {
-                        left: br.x,
-                        top: br.y,
-                        right: br.right(),
-                        bottom: br.bottom(),
-                    },
-                    if !item.enabled {
-                        &dim
-                    } else if is_sel {
-                        &fg
-                    } else {
-                        &muted
-                    },
-                    TextStyle {
-                        family: DEFAULT_FONT_FAMILY,
-                        size_dip: FONT_CAPTION,
-                        semibold: is_sel,
-                        centered: true,
-                    },
-                )?;
-                if item.enabled {
-                    hits.push(SettingsHit {
-                        rect: br,
-                        action: SettingsAction::SetWidgetSide(item.id, target_side),
-                    });
-                }
-            }
 
             text.draw_text(
                 dc,
@@ -627,24 +479,23 @@ pub(super) fn draw_menubar_page(
 
             y += 62.0;
         }
-        if let Some(s) = side_opt {
-            drop_targets.push(WidgetDropTarget {
-                side: s,
-                index: rows.len(),
-                line_y: y - 3.0,
-            });
-        }
-        y += 10.0;
+        y += 8.0;
     }
 
-    // Bottom Undo & Restore Defaults row.
-    let undo_r = Rect::new(cx, y + 4.0, 96.0, 32.0);
-    let def_r = Rect::new(cx + 106.0, y + 4.0, 146.0, 32.0);
+    // Bottom Undo & Reset Layout row (Undo is scoped strictly to layout + side assignments).
+    let undo_text = if state.can_undo() {
+        format!("Undo: {}", state.undo_label())
+    } else {
+        "Undo".to_owned()
+    };
+    let undo_w = (undo_text.chars().count() as f32 * 6.8 + 26.0).clamp(96.0, 220.0);
+    let undo_r = Rect::new(cx, y + 4.0, undo_w, 32.0);
+    let def_r = Rect::new(undo_r.right() + 10.0, y + 4.0, 126.0, 32.0);
     draw_pill_btn(
         dc,
         text,
         undo_r,
-        "Undo",
+        &undo_text,
         false,
         !state.can_undo(),
         hovered_action == Some(&SettingsAction::Undo),
@@ -654,10 +505,10 @@ pub(super) fn draw_menubar_page(
         dc,
         text,
         def_r,
-        "Restore Defaults",
+        "Reset Layout",
         false,
         false,
-        hovered_action == Some(&SettingsAction::RestoreDefaults),
+        hovered_action == Some(&SettingsAction::ResetLayout),
         c,
     )?;
     if state.can_undo() {
@@ -668,7 +519,7 @@ pub(super) fn draw_menubar_page(
     }
     hits.push(SettingsHit {
         rect: def_r,
-        action: SettingsAction::RestoreDefaults,
+        action: SettingsAction::ResetLayout,
     });
 
     Ok(y + 44.0)

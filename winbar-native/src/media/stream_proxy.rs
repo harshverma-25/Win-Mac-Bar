@@ -692,7 +692,7 @@ pub fn parse_range_header(raw: Option<&str>) -> (u64, Option<u64>) {
     (start, end)
 }
 
-/// Splits an HTTP/HTTPS URL into `(is_https, host, port, path_and_query)`.
+/// Splits an HTTP/HTTPS URL into `(is_https, host, port, path_and_query)` (supports IPv6 & query-only roots).
 pub fn parse_url_parts(url: &str) -> Option<(bool, String, u16, String)> {
     let (is_https, rest) = if let Some(r) = url.strip_prefix("https://") {
         (true, r)
@@ -700,20 +700,41 @@ pub fn parse_url_parts(url: &str) -> Option<(bool, String, u16, String)> {
         let r = url.strip_prefix("http://")?;
         (false, r)
     };
-    let (host_port, path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/"),
+    let rest = rest.split('#').next().unwrap_or(rest);
+    let (host_port, path) = match (rest.find('/'), rest.find('?')) {
+        (Some(s), Some(q)) if q < s => (&rest[..q], format!("/{}", &rest[q..])),
+        (Some(s), _) => (&rest[..s], rest[s..].to_owned()),
+        (None, Some(q)) => (&rest[..q], format!("/{}", &rest[q..])),
+        (None, None) => (rest, "/".to_owned()),
     };
     if host_port.is_empty() {
         return None;
     }
-    let (host, port) = match host_port.rsplit_once(':') {
-        Some((h, p)) if !h.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => {
-            (h.to_owned(), p.parse::<u16>().ok()?)
+    let default_port = if is_https { 443 } else { 80 };
+    let (host, port) = if let Some(after_open) = host_port.strip_prefix('[') {
+        let close = after_open.find(']')?;
+        let h = &after_open[..close];
+        if h.is_empty() {
+            return None;
         }
-        _ => (host_port.to_owned(), if is_https { 443 } else { 80 }),
+        let tail = &after_open[close + 1..];
+        let p = if let Some(ps) = tail.strip_prefix(':') {
+            ps.parse::<u16>().ok()?
+        } else if tail.is_empty() {
+            default_port
+        } else {
+            return None;
+        };
+        (h.to_owned(), p)
+    } else {
+        match host_port.rsplit_once(':') {
+            Some((h, p)) if !h.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => {
+                (h.to_owned(), p.parse::<u16>().ok()?)
+            }
+            _ => (host_port.to_owned(), default_port),
+        }
     };
-    Some((is_https, host, port, path.to_owned()))
+    Some((is_https, host, port, path))
 }
 
 fn parse_content_range_total(header_val: &str) -> Option<u64> {
@@ -911,6 +932,15 @@ mod tests {
         assert_eq!(host, "rr1.googlevideo.com");
         assert_eq!(port, 443);
         assert_eq!(path, "/videoplayback?itag=251");
+        let (https6, host6, port6, path6) =
+            parse_url_parts("http://[::1]:8080/chunk?a=1#frag").unwrap();
+        assert!(!https6);
+        assert_eq!(host6, "::1");
+        assert_eq!(port6, 8080);
+        assert_eq!(path6, "/chunk?a=1");
+        let (_, host_q, _, path_q) = parse_url_parts("https://example.com?foo=bar").unwrap();
+        assert_eq!(host_q, "example.com");
+        assert_eq!(path_q, "/?foo=bar");
     }
 
     #[test]

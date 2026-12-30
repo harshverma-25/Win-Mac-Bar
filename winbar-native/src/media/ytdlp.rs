@@ -107,14 +107,22 @@ pub fn is_valid_http_url(url: &str) -> bool {
     !rest.is_empty() && !rest.starts_with('/')
 }
 
-/// Extracts an 11-character YouTube video ID from `watch?v=`, `youtu.be/`, or `/shorts/`.
+/// Extracts an 11-character YouTube video ID from `youtube.com`/`youtu.be` URLs only.
 pub fn extract_video_id(url: &str) -> Option<String> {
-    for marker in ["v=", "youtu.be/", "/shorts/"] {
+    let lower = url.to_ascii_lowercase();
+    let is_yt = lower.contains("://youtube.com/")
+        || lower.contains("://www.youtube.com/")
+        || lower.contains("://m.youtube.com/")
+        || lower.contains("://music.youtube.com/")
+        || lower.contains("://youtu.be/");
+    if !is_yt {
+        return None;
+    }
+    for marker in ["?v=", "&v=", "youtu.be/", "/shorts/"] {
         if let Some(idx) = url.find(marker) {
             let tail = &url[idx + marker.len()..];
             let id: String = tail
                 .chars()
-                .take(11)
                 .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
                 .collect();
             if id.len() == 11 {
@@ -644,6 +652,8 @@ mod tests {
             Some("abcdefghijk")
         );
         assert!(extract_video_id("https://example.com/no-id").is_none());
+        assert!(extract_video_id("https://evil.example/?v=dQw4w9WgXcQ").is_none());
+        assert!(extract_video_id("https://www.youtube.com/watch?prev=dQw4w9WgXcQ").is_none());
     }
 
     #[test]

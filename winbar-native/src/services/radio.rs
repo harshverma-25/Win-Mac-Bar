@@ -395,28 +395,31 @@ pub fn list_paired_bluetooth_devices() -> ServiceOutcome<Vec<BluetoothDeviceInfo
     let aqs = HSTRING::from(
         "System.Devices.Aep.ProtocolId:=\"{e0cbf06c-cd8b-4647-bb8a-263b43f0f974}\" OR System.Devices.Aep.ProtocolId:=\"{bb7bb05e-5972-42b5-94fc-76eaa7084d49}\"",
     );
+    let classic_fallback =
+        |items: Vec<(u64, String, bool)>| -> ServiceOutcome<Vec<BluetoothDeviceInfo>> {
+            let mut out: Vec<BluetoothDeviceInfo> = items
+                .into_iter()
+                .map(|(addr, name, connected)| BluetoothDeviceInfo {
+                    id: format!("bt-addr:{addr:012x}"),
+                    kind: classify_bt_device(&name),
+                    name,
+                    paired: true,
+                    connected,
+                    address: Some(addr),
+                })
+                .collect();
+            out.sort_by(|a, b| {
+                b.connected
+                    .cmp(&a.connected)
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            });
+            ServiceOutcome::Success(out)
+        };
     let op = match DeviceInformation::FindAllAsyncAqsFilterAndAdditionalProperties(&aqs, &props) {
         Ok(o) => o,
         Err(err) => {
-            // If WinRT query fails, still surface Win32 Classic devices honestly.
             if !classic.is_empty() {
-                let mut out: Vec<BluetoothDeviceInfo> = classic
-                    .into_iter()
-                    .map(|(addr, name, connected)| BluetoothDeviceInfo {
-                        id: format!("bt-addr:{addr:012x}"),
-                        kind: classify_bt_device(&name),
-                        name,
-                        paired: true,
-                        connected,
-                        address: Some(addr),
-                    })
-                    .collect();
-                out.sort_by(|a, b| {
-                    b.connected
-                        .cmp(&a.connected)
-                        .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-                });
-                return ServiceOutcome::Success(out);
+                return classic_fallback(classic);
             }
             return ServiceOutcome::Failure {
                 code: Some(err.code().0),
@@ -426,22 +429,29 @@ pub fn list_paired_bluetooth_devices() -> ServiceOutcome<Vec<BluetoothDeviceInfo
     };
     let col = match await_winrt_op!(op, BT_QUERY_TIMEOUT) {
         Ok(c) => c,
-        Err(ServiceOutcome::Timeout) => return ServiceOutcome::Timeout,
-        Err(ServiceOutcome::Cancelled) => return ServiceOutcome::Cancelled,
-        Err(ServiceOutcome::Failure { code, message }) => {
-            return ServiceOutcome::Failure { code, message };
-        }
-        Err(_) => {
-            return ServiceOutcome::Failure {
-                code: None,
-                message: "Bluetooth device query wait failed".to_owned(),
+        Err(other) => {
+            // Surface Win32 Classic paired/connected devices even when WinRT times out or is cancelled.
+            if !classic.is_empty() {
+                return classic_fallback(classic);
+            }
+            return match other {
+                ServiceOutcome::Timeout => ServiceOutcome::Timeout,
+                ServiceOutcome::Cancelled => ServiceOutcome::Cancelled,
+                ServiceOutcome::Failure { code, message } => {
+                    ServiceOutcome::Failure { code, message }
+                }
+                _ => ServiceOutcome::Failure {
+                    code: None,
+                    message: "Bluetooth device query wait failed".to_owned(),
+                },
             };
         }
     };
 
     let mut out = Vec::new();
     let mut seen_ids = std::collections::HashSet::new();
-    let mut seen_names = std::collections::HashSet::new();
+    let mut seen_addrs = std::collections::HashSet::new();
+    let mut seen_names_no_addr = std::collections::HashSet::new();
     for info in col {
         let name = info.Name().map(|s| s.to_string()).unwrap_or_default();
         if name.trim().is_empty() {
@@ -489,12 +499,15 @@ pub fn list_paired_bluetooth_devices() -> ServiceOutcome<Vec<BluetoothDeviceInfo
             if let Some((_, c_conn)) = classic_by_addr.get(&a) {
                 connected |= *c_conn;
             }
+            seen_addrs.insert(a);
         } else if let Some((c_addr, c_conn)) = classic_by_name.get(&name.to_ascii_lowercase()) {
             addr = Some(*c_addr);
             connected |= *c_conn;
+            seen_addrs.insert(*c_addr);
+        } else {
+            seen_names_no_addr.insert(name.to_ascii_lowercase());
         }
 
-        seen_names.insert(name.to_ascii_lowercase());
         out.push(BluetoothDeviceInfo {
             id,
             kind: classify_bt_device(&name),
@@ -505,18 +518,23 @@ pub fn list_paired_bluetooth_devices() -> ServiceOutcome<Vec<BluetoothDeviceInfo
         });
     }
 
-    // Add any Win32 Classic paired devices not returned by the WinRT query.
+    // Add any Win32 Classic paired devices not returned by the WinRT query (dedup by address first).
     for (addr, name, connected) in classic {
-        if seen_names.insert(name.to_ascii_lowercase()) {
-            out.push(BluetoothDeviceInfo {
-                id: format!("bt-addr:{addr:012x}"),
-                kind: classify_bt_device(&name),
-                name,
-                paired: true,
-                connected,
-                address: Some(addr),
-            });
+        if seen_addrs.contains(&addr) {
+            continue;
         }
+        if seen_names_no_addr.contains(&name.to_ascii_lowercase()) {
+            continue;
+        }
+        seen_addrs.insert(addr);
+        out.push(BluetoothDeviceInfo {
+            id: format!("bt-addr:{addr:012x}"),
+            kind: classify_bt_device(&name),
+            name,
+            paired: true,
+            connected,
+            address: Some(addr),
+        });
     }
 
     out.sort_by(|a, b| {
@@ -619,6 +637,19 @@ pub fn toggle_bluetooth_device_connection(
         BLUETOOTH_SERVICE_DISABLE
     };
 
+    // Only toggle Classic BT audio services for audio devices (WB-04).
+    if !matches!(
+        device.kind,
+        BtDeviceKind::Headphones | BtDeviceKind::Speaker
+    ) {
+        return BtConnectResult {
+            ok: false,
+            connected: device.connected,
+            needs_settings: true,
+            message: format!("Open Bluetooth Settings to manage {}.", device.name),
+        };
+    }
+
     let mut any_ok = false;
     for svc in [&AUDIO_SINK_GUID, &HANDSFREE_GUID, &HEADSET_GUID] {
         let rc = unsafe { BluetoothSetServiceState(None, &info, svc, flag) };
@@ -637,34 +668,37 @@ pub fn toggle_bluetooth_device_connection(
     }
 
     // Verify actual Windows connection state quickly (up to ~3.6 s at 180 ms poll).
+    let mut last_observed = device.connected;
     let deadline = std::time::Instant::now() + Duration::from_millis(3600);
     while std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(180));
         let classic = enum_win32_classic_bt();
-        if let Some((_, _, conn)) = classic.iter().find(|(a, _, _)| *a == addr)
-            && *conn == target_connect
-        {
-            return BtConnectResult {
-                ok: true,
-                connected: *conn,
-                needs_settings: false,
-                message: if *conn {
-                    format!("Connected to {}.", device.name)
-                } else {
-                    format!("Disconnected {}.", device.name)
-                },
-            };
+        if let Some((_, _, conn)) = classic.iter().find(|(a, _, _)| *a == addr) {
+            last_observed = *conn;
+            if *conn == target_connect {
+                return BtConnectResult {
+                    ok: true,
+                    connected: *conn,
+                    needs_settings: false,
+                    message: if *conn {
+                        format!("Connected to {}.", device.name)
+                    } else {
+                        format!("Disconnected {}.", device.name)
+                    },
+                };
+            }
         }
     }
 
+    // Return last observed Windows state instead of guessing `!target_connect` (WB-05).
     BtConnectResult {
-        ok: true,
-        connected: target_connect,
+        ok: false,
+        connected: last_observed,
         needs_settings: false,
         message: if target_connect {
-            format!("Connecting to {}…", device.name)
+            format!("Could not verify connection to {}.", device.name)
         } else {
-            format!("Disconnecting {}…", device.name)
+            format!("Could not verify disconnect from {}.", device.name)
         },
     }
 }

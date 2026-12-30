@@ -46,7 +46,7 @@ pub const WIDGET_REGISTRY: &[WidgetMeta] = &[
     WidgetMeta {
         id: "sys_stats",
         label: "System Stats",
-        desc: "Compact CPU, RAM & disk summary + popover",
+        desc: "Live CPU & RAM rings + detailed stats popover",
         icon_key: "activity",
         default_zone: "right",
         priority: 40,
@@ -54,7 +54,7 @@ pub const WIDGET_REGISTRY: &[WidgetMeta] = &[
     WidgetMeta {
         id: "screenshot",
         label: "Screenshot",
-        desc: "Region snip, Snipping Tool & recorder",
+        desc: "Region snip, gallery & Snipping Tool",
         icon_key: "camera",
         default_zone: "disabled",
         priority: 20,
@@ -62,7 +62,7 @@ pub const WIDGET_REGISTRY: &[WidgetMeta] = &[
     WidgetMeta {
         id: "clipboard",
         label: "Clipboard",
-        desc: "Last 20 copied text items with click-to-copy",
+        desc: "30-item DPAPI-encrypted history, pins & images",
         icon_key: "clipboard",
         default_zone: "disabled",
         priority: 25,
@@ -78,7 +78,7 @@ pub const WIDGET_REGISTRY: &[WidgetMeta] = &[
     WidgetMeta {
         id: "notes",
         label: "Quick Notes",
-        desc: "Auto-saved local markdown scratchpad",
+        desc: "Multi-note scratchpad & file drop shelf",
         icon_key: "notes",
         default_zone: "disabled",
         priority: 15,
@@ -98,6 +98,14 @@ pub const WIDGET_REGISTRY: &[WidgetMeta] = &[
         icon_key: "search",
         default_zone: "right",
         priority: 80,
+    },
+    WidgetMeta {
+        id: "notifications",
+        label: "Notifications",
+        desc: "Bell icon, toast banner & DND center",
+        icon_key: "bell",
+        default_zone: "right",
+        priority: 85,
     },
     WidgetMeta {
         id: "control_center",
@@ -121,11 +129,12 @@ pub fn find_widget(id: &str) -> Option<&'static WidgetMeta> {
     WIDGET_REGISTRY.iter().find(|w| w.id == id)
 }
 
-/// Resolved visual groups for rendering (clock is always promoted to `center`).
+/// Resolved visual groups for rendering (`clock` auto-centers when `layout.center` is empty).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedBarGroups {
     pub left: Vec<&'static str>,
     pub center: Option<&'static str>,
+    pub center_items: Vec<&'static str>,
     pub right: Vec<&'static str>,
 }
 
@@ -136,48 +145,62 @@ pub fn is_tools_member(wid: &str) -> bool {
     TOOLS_GROUP_IDS.contains(&wid)
 }
 
-/// Splits `LayoutConfig` into render groups, promoting `clock` to dead center whenever enabled
-/// and collapsing any visible utility widgets (`screenshot`, `clipboard`, `timer`, `notes`)
-/// into a single `tools` capsule placed at the first member's position.
+/// Splits `LayoutConfig` into render groups, collapsing any visible utility widgets
+/// (`screenshot`, `clipboard`, `timer`, `notes`) into a single `tools` capsule.
+/// When `layout.center` is empty, `clock` is automatically promoted to dead center.
+/// When the user drags widgets directly on the bar into `layout.center`, every section
+/// renders its exact ordered list.
 pub fn resolve_bar_groups(layout: &LayoutConfig) -> ResolvedBarGroups {
     let mut left = Vec::new();
+    let mut center_items = Vec::new();
     let mut right = Vec::new();
     let mut center = None;
     let mut tools_placed = false;
+    let custom_center = !layout.center.is_empty();
+
+    let push_item = |target: &mut Vec<&'static str>, tools_placed: &mut bool, id: &'static str| {
+        if is_tools_member(id) {
+            if !*tools_placed {
+                target.push("tools");
+                *tools_placed = true;
+            }
+        } else {
+            target.push(id);
+        }
+    };
 
     for wid in &layout.left {
         if let Some(meta) = find_widget(wid) {
+            if meta.id == "clock" && !custom_center {
+                center = Some("clock");
+                center_items.push("clock");
+            } else {
+                push_item(&mut left, &mut tools_placed, meta.id);
+            }
+        }
+    }
+    for wid in &layout.center {
+        if let Some(meta) = find_widget(wid) {
             if meta.id == "clock" {
                 center = Some("clock");
-            } else if is_tools_member(meta.id) {
-                if !tools_placed {
-                    left.push("tools");
-                    left.push("notifications");
-                    tools_placed = true;
-                }
-            } else {
-                left.push(meta.id);
             }
+            push_item(&mut center_items, &mut tools_placed, meta.id);
         }
     }
     for wid in &layout.right {
         if let Some(meta) = find_widget(wid) {
-            if meta.id == "clock" {
+            if meta.id == "clock" && !custom_center {
                 center = Some("clock");
-            } else if is_tools_member(meta.id) {
-                if !tools_placed {
-                    right.push("tools");
-                    right.push("notifications");
-                    tools_placed = true;
-                }
+                center_items.push("clock");
             } else {
-                right.push(meta.id);
+                push_item(&mut right, &mut tools_placed, meta.id);
             }
         }
     }
     ResolvedBarGroups {
         left,
         center,
+        center_items,
         right,
     }
 }
@@ -188,22 +211,40 @@ mod tests {
 
     #[test]
     fn clock_is_always_centered_regardless_of_stored_side() {
-        assert_eq!(WIDGET_REGISTRY.len(), 12);
+        assert_eq!(WIDGET_REGISTRY.len(), 13);
         let l = LayoutConfig {
             left: vec!["clock".into(), "active_app".into()],
+            center: Vec::new(),
             right: vec!["control_center".into()],
             disabled: Vec::new(),
         };
         let g = resolve_bar_groups(&l);
         assert_eq!(g.center, Some("clock"));
+        assert_eq!(g.center_items, vec!["clock"]);
         assert_eq!(g.left, vec!["active_app"]);
         assert_eq!(g.right, vec!["control_center"]);
 
         let off = LayoutConfig {
             left: vec!["active_app".into()],
+            center: Vec::new(),
             right: vec!["control_center".into()],
             disabled: vec!["clock".into()],
         };
         assert_eq!(resolve_bar_groups(&off).center, None);
+        assert!(resolve_bar_groups(&off).center_items.is_empty());
+    }
+
+    #[test]
+    fn custom_center_zone_preserves_arbitrary_widget_order() {
+        let l = LayoutConfig {
+            left: vec!["user".into(), "active_app".into()],
+            center: vec!["media".into(), "clock".into()],
+            right: vec!["control_center".into()],
+            disabled: Vec::new(),
+        };
+        let g = resolve_bar_groups(&l);
+        assert_eq!(g.left, vec!["user", "active_app"]);
+        assert_eq!(g.center_items, vec!["media", "clock"]);
+        assert_eq!(g.right, vec!["control_center"]);
     }
 }

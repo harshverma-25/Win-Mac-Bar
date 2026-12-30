@@ -2,9 +2,14 @@ use super::*;
 
 impl UnifiedBarState {
     pub(super) fn spawn_widget_drives_refresh(&mut self) {
-        if self.widget_drives_loading {
+        if self.widget_drives_loading
+            || self
+                .widget_drives_last_refresh
+                .is_some_and(|last| last.elapsed() < std::time::Duration::from_secs(5))
+        {
             return;
         }
+        self.widget_drives_last_refresh = Some(Instant::now());
         self.widget_drives_loading = true;
         let tx = self.widget_tx.clone();
         let hwnd_raw = self.bar_hwnd.0 as isize;
@@ -12,7 +17,7 @@ impl UnifiedBarState {
             .name("winbar-v3-drives".to_owned())
             .spawn(move || {
                 let drives = crate::services::stats::query_drives();
-                let _ = tx.try_send(WidgetAsyncEvent::Drives(drives));
+                let _ = tx.send(WidgetAsyncEvent::Drives(drives));
                 unsafe {
                     let _ = PostMessageW(
                         Some(HWND(hwnd_raw as *mut _)),
@@ -94,7 +99,9 @@ impl UnifiedBarState {
         });
     }
 
-    pub(super) fn save_shelf_async(&self) {
+    pub(super) fn save_shelf_async(&mut self) {
+        // Reject an older disk snapshot if the user edits before loading completes.
+        self.widget_load_generation = self.widget_load_generation.wrapping_add(1);
         let snap = self.widget_shelf.clone();
         let path = self.runtime.data_dir.join("shelf.json");
         let _ = self.bg_pool.spawn(move || {
@@ -201,6 +208,51 @@ impl UnifiedBarState {
             || cfg.layout.right.iter().any(|w| w == "weather")
     }
 
+    /// Single unified animation frame scheduler (Phase 2 of WINBAR_UI_AUDIT.md).
+    /// Runs at 16 ms when any fast channel is active, throttles to 80 ms when only ambient
+    /// weather is drifting, and stops completely (0 wakeups) when all animations are idle.
+    pub(super) fn sync_master_anim_timer(&mut self) {
+        let any_fast = self.bar_anim_active
+            || self.cc_anim_active
+            || self.media_spin_active
+            || self.spot_anim_active
+            || self.sys_stats_anim_active
+            || self.clip_anim_active
+            || self.timer_anim_active
+            || self.clock_anim_active
+            || (self.notif_anim_active
+                && (self.notif_anim.bell_swing_t < 1.0
+                    || self.notif_anim.badge_pop_t < 1.0
+                    || (self.notif_state.active_toast.is_some() && self.notif_anim.toast_t < 1.0)
+                    || (self.notif_state.active_toast.is_none() && self.notif_anim.toast_t > 0.0)))
+            || self.user_spin_t < 1.0
+            || (self.weather_anim_active && self.weather_anim_fast);
+        let desired_ms: u32 = if any_fast {
+            16
+        } else if self.weather_anim_active {
+            80
+        } else if self.notif_anim_active {
+            250 // Countdown has no visible progress indicator; no frame-rate polling needed.
+        } else {
+            0
+        };
+        if desired_ms != self.anim_frame_interval_ms {
+            self.anim_frame_interval_ms = desired_ms;
+            if desired_ms > 0 {
+                unsafe {
+                    let _ = SetTimer(Some(self.bar_hwnd), TIMER_ANIM_FRAME, desired_ms, None);
+                }
+            } else {
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(
+                        Some(self.bar_hwnd),
+                        TIMER_ANIM_FRAME,
+                    );
+                }
+            }
+        }
+    }
+
     pub(super) fn sync_weather_anim_timer(&mut self) {
         let mode = self.effective_motion_mode();
         let popup_open = self.popups.active_widget() == Some("weather");
@@ -213,22 +265,14 @@ impl UnifiedBarState {
         );
         let want_fast = popup_open || self.weather_ui.is_refreshing || self.weather_ui.search_open;
         if want && (!self.weather_anim_active || self.weather_anim_fast != want_fast) {
-            let interval = if want_fast { 16 } else { 80 };
-            unsafe {
-                let _ = SetTimer(Some(self.bar_hwnd), TIMER_WEATHER_ANIM, interval, None);
-            }
             self.weather_anim_active = true;
             self.weather_anim_fast = want_fast;
+            self.sync_master_anim_timer();
         } else if !want && self.weather_anim_active {
             self.weather_ui.anim.reset_tick();
-            unsafe {
-                let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(
-                    Some(self.bar_hwnd),
-                    TIMER_WEATHER_ANIM,
-                );
-            }
             self.weather_anim_active = false;
             self.weather_anim_fast = false;
+            self.sync_master_anim_timer();
         }
     }
 
@@ -236,6 +280,31 @@ impl UnifiedBarState {
         let mut dirty = false;
         while let Ok(ev) = self.widget_rx.try_recv() {
             match ev {
+                WidgetAsyncEvent::Gallery { generation, items } => {
+                    if generation == self.widget_load_generation {
+                        self.screenshot_ui.recent = items;
+                        dirty |= self.popups.active_widget() == Some("screenshot");
+                    }
+                }
+                WidgetAsyncEvent::Shelf { generation, state } => {
+                    if generation == self.widget_load_generation
+                        && self.popups.active_widget() == Some("notes")
+                    {
+                        self.widget_shelf = state;
+                        dirty = true;
+                    }
+                }
+                WidgetAsyncEvent::CaptureFinished(region) => {
+                    self.capture_loading = false;
+                    if !self.fullscreen_hidden {
+                        unsafe {
+                            let _ = ShowWindow(self.bar_hwnd, SW_SHOWNOACTIVATE);
+                        }
+                    }
+                    if let Some(region) = region {
+                        self.launch_capture_fly_and_save(region);
+                    }
+                }
                 WidgetAsyncEvent::Drives(drives) => {
                     self.widget_drives_loading = false;
                     self.widget_drives_cache = drives;
@@ -262,15 +331,18 @@ impl UnifiedBarState {
                 WidgetAsyncEvent::Notifications { access, items } => {
                     let prev_count = self.notif_state.items.len();
                     let prev_access = self.notif_state.access;
-                    let suppress = self.popups.active_widget() == Some("notifications");
+                    let suppress = self.popups.active_widget() == Some("notifications")
+                        || self.fullscreen_hidden;
                     let arrived = self.notif_state.apply_poll(access, items, suppress);
                     if arrived.is_some() {
                         self.notif_anim.trigger_arrival();
+                        self.sync_toast_window();
                         self.sync_notif_anim_timer();
                         let _ = self.render_bar();
                     } else if prev_count != self.notif_state.items.len()
                         || prev_access != self.notif_state.access
                     {
+                        self.sync_toast_window();
                         let _ = self.render_bar();
                     }
                     if self.popups.active_widget() == Some("notifications") {
@@ -348,7 +420,48 @@ impl UnifiedBarState {
         dirty
     }
 
+    /// Starts a smooth compositor `OutCubic` exit transition for user-initiated popup dismissals
+    /// (click-outside, Escape, toggle off). Falls back to immediate close under Reduced motion.
+    pub(super) fn begin_close_popup(&mut self) {
+        if self.popup_hwnd.is_none() {
+            return;
+        }
+        if self.popup_closing {
+            return;
+        }
+        let mode = self.effective_motion_mode();
+        let dur_ms = mode.scaled_ms(110);
+        if dur_ms == 0 {
+            self.close_popup();
+            let _ = self.render_bar();
+            return;
+        }
+        if let Some(ref host) = self.popup_host
+            && host.play_exit(mode).is_ok()
+        {
+            self.popup_closing = true;
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::SetTimer(
+                    Some(self.bar_hwnd),
+                    TIMER_POPUP_EXIT,
+                    dur_ms,
+                    None,
+                );
+            }
+            return;
+        }
+        self.close_popup();
+        let _ = self.render_bar();
+    }
+
     pub(super) fn close_popup(&mut self) {
+        self.popup_closing = false;
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(
+                Some(self.bar_hwnd),
+                TIMER_POPUP_EXIT,
+            );
+        }
         if self.cc_dragging.is_some() || self.media_dragging.is_some() {
             unsafe {
                 let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
@@ -377,13 +490,8 @@ impl UnifiedBarState {
         self.spot_state.native_edit_active = false;
         self.spot_state.anim.close_active = false;
         if self.spot_anim_active {
-            unsafe {
-                let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(
-                    Some(self.bar_hwnd),
-                    TIMER_SPOT_ANIM,
-                );
-            }
             self.spot_anim_active = false;
+            self.sync_master_anim_timer();
         }
         if let Some(c) = self.spot_cancel.take() {
             c.store(true, std::sync::atomic::Ordering::Release);
@@ -400,6 +508,18 @@ impl UnifiedBarState {
         self.clock_cursor = crate::ui::CursorKind::Arrow;
         self.sys_stats_ui.hovered_action = None;
         self.sys_stats_cursor = crate::ui::CursorKind::Arrow;
+        self.notes_hovered = None;
+        self.tools_hovered = None;
+        self.notif_state.hovered_id = None;
+        self.notif_state.hovered_dismiss_id = None;
+        self.notif_state.hovered_header = None;
+        self.weather_ui.hovered_action = None;
+        self.clipboard_ui.hovered_action = None;
+        self.timer_ui.hovered_action = None;
+        self.screenshot_ui.hovered_action = None;
+        self.pending_ss_drag = None;
+        self.pending_clip_drag = None;
+        self.pending_shelf_drag = None;
         self.cc_state.reset_on_close();
         self.cc_hits.clear();
         self.cc_hovered = None;
@@ -408,7 +528,6 @@ impl UnifiedBarState {
         self.popup_opened_at = None;
         self.popups.close();
         self.popup_host = None;
-        crate::render::cache::clear_brush_cache();
         if let Some(ph) = self.popup_hwnd.take() {
             crate::render::win32_blur::forget_window_blur_state(ph);
             unsafe {
@@ -428,10 +547,6 @@ impl UnifiedBarState {
     }
 
     pub(super) fn render_widget_for(&mut self, wid: &str) -> Result<()> {
-        if wid == "sys_stats" && self.widget_drives_tick.is_multiple_of(8) {
-            self.spawn_widget_drives_refresh();
-        }
-        self.widget_drives_tick = self.widget_drives_tick.wrapping_add(1);
         let Some(host) = self.popup_host.as_mut() else {
             return Ok(());
         };
@@ -484,7 +599,8 @@ impl UnifiedBarState {
         let pop_radius_dip = Self::popup_corner_radius(self.runtime.config().corner_style);
         let mut bundle = WidgetPreviewBundle {
             widget_id: wid.to_owned(),
-            user: UserState::with_name(self.runtime.user_name.clone(), false),
+            user: UserState::with_name(self.runtime.user_name.clone(), false)
+                .with_avatar(self.user_avatar_bytes.clone()),
             active_app: aa,
             sys_stats: self.widget_sys_history.clone(),
             sys_stats_ui: self.sys_stats_ui.clone(),
@@ -588,13 +704,27 @@ impl UnifiedBarState {
                     .find(|n| n.id == id)
                     .map(|n| n.app_id.clone())
                     .unwrap_or_default();
-                self.notif_state.dismiss(id);
-                if !app_id.is_empty() {
+                let launched = if !app_id.is_empty() {
                     let target = format!("shell:AppsFolder\\{app_id}");
-                    let _ = open_shell_target(&target);
+                    open_shell_target(&target)
+                } else {
+                    false
+                };
+                if launched {
+                    self.notif_state.dismiss(id);
+                    let _ = std::thread::Builder::new()
+                        .name("winbar-v3-notif-open-rm".to_owned())
+                        .spawn(move || {
+                            let _apt =
+                                crate::platform::com::ApartmentGuard::init_mta("notif-open-rm")
+                                    .ok();
+                            crate::widgets::notifications_winrt::remove_windows_notification(id);
+                        });
+                    self.close_popup();
+                    let _ = self.render_bar();
+                } else {
+                    tracing::warn!(notification_id = id, "could not open notification app");
                 }
-                self.close_popup();
-                let _ = self.render_bar();
             }
             WidgetAction::NotifOpenPrivacySettings => {
                 let _ = open_shell_target("ms-settings:privacy-notifications");
@@ -748,50 +878,67 @@ impl UnifiedBarState {
                 self.close_popup();
                 let _ = self.render_bar();
             }
-            WidgetAction::CaptureRegion => {
+            WidgetAction::CaptureRegion | WidgetAction::CaptureFullscreen => {
+                if self.capture_loading {
+                    return;
+                }
                 self.close_popup();
-                let bar = self.bar_hwnd;
+                self.capture_loading = true;
+                let bar = self.bar_hwnd.0 as isize;
                 let mon = self.monitor_bounds;
                 let dpi = self.dpi;
                 let tok = self.runtime.tokens();
                 let accent = (tok.accent.r, tok.accent.g, tok.accent.b);
-                // Hide WinBar cleanly before the instant frozen-frame capture (`~10 ms`).
+                let region_mode = matches!(action, WidgetAction::CaptureRegion);
+                let tx = self.widget_tx.clone();
                 unsafe {
-                    let _ = ShowWindow(bar, windows::Win32::UI::WindowsAndMessaging::SW_HIDE);
+                    let _ = ShowWindow(
+                        self.bar_hwnd,
+                        windows::Win32::UI::WindowsAndMessaging::SW_HIDE,
+                    );
                 }
-                std::thread::sleep(std::time::Duration::from_millis(45));
-                let captured =
-                    crate::widgets::capture_overlay::run_capture_overlay(mon, dpi, accent);
-                unsafe {
-                    let _ = ShowWindow(bar, SW_SHOWNOACTIVATE);
-                }
-                if let Some(region) = captured {
-                    self.launch_capture_fly_and_save(region);
-                }
-            }
-            WidgetAction::CaptureFullscreen => {
-                self.close_popup();
-                let bar = self.bar_hwnd;
-                let mon = self.monitor_bounds;
-                unsafe {
-                    let _ = ShowWindow(bar, windows::Win32::UI::WindowsAndMessaging::SW_HIDE);
-                }
-                std::thread::sleep(std::time::Duration::from_millis(55));
-                let cap = crate::widgets::screenshot::capture_monitor_bgra(
-                    mon.left,
-                    mon.top,
-                    mon.right - mon.left,
-                    mon.bottom - mon.top,
-                );
-                unsafe {
-                    let _ = ShowWindow(bar, SW_SHOWNOACTIVATE);
-                }
-                match cap {
-                    Ok(region) => self.launch_capture_fly_and_save(region),
-                    Err(e) => {
-                        tracing::warn!(error = %e, "Fullscreen screenshot failed");
-                        self.screenshot_ui.status_hint = Some("Capture failed".to_owned());
+                let result =
+                    thread::Builder::new()
+                        .name("winbar-capture".into())
+                        .spawn(move || {
+                            // The capture overlay owns its window/message loop on this worker.
+                            // Waiting for desktop composition never blocks the bar message loop.
+                            std::thread::sleep(std::time::Duration::from_millis(55));
+                            let captured = std::panic::catch_unwind(|| {
+                                if region_mode {
+                                    crate::widgets::capture_overlay::run_capture_overlay(
+                                        mon, dpi, accent,
+                                    )
+                                } else {
+                                    crate::widgets::screenshot::capture_monitor_bgra(
+                                        mon.left,
+                                        mon.top,
+                                        mon.right - mon.left,
+                                        mon.bottom - mon.top,
+                                    )
+                                    .map_err(|e| tracing::warn!(error = %e, "Capture failed"))
+                                    .ok()
+                                }
+                            })
+                            .ok()
+                            .flatten();
+                            if tx.send(WidgetAsyncEvent::CaptureFinished(captured)).is_ok() {
+                                unsafe {
+                                    let _ = PostMessageW(
+                                        Some(HWND(bar as *mut _)),
+                                        WM_APP_WIDGET_UPDATE,
+                                        WPARAM(0),
+                                        LPARAM(0),
+                                    );
+                                }
+                            }
+                        });
+                if let Err(err) = result {
+                    self.capture_loading = false;
+                    unsafe {
+                        let _ = ShowWindow(self.bar_hwnd, SW_SHOWNOACTIVATE);
                     }
+                    tracing::warn!(error = %err, "Failed starting capture worker");
                 }
             }
             WidgetAction::CaptureOpenFolder => {
@@ -1173,22 +1320,89 @@ impl UnifiedBarState {
         }
     }
 
+    pub(super) fn reposition_for_display_change(&mut self) {
+        let monitors = enumerate_monitors();
+        let target_key = self.runtime.config().display_target.clone();
+        let Some(target) = select_target_monitor(&monitors, &target_key) else {
+            return;
+        };
+        let new_dpi = target.dpi.max(96);
+        let scale = new_dpi as f32 / 96.0;
+        let screen_w_px = (target.bounds.right - target.bounds.left).max(1);
+        let win_h_px = (self.window_height * scale).round().max(1.0) as i32;
+        let new_screen_w = screen_w_px as f32 / scale;
+        let changed = self.dpi != new_dpi
+            || self.monitor_bounds.left != target.bounds.left
+            || self.monitor_bounds.top != target.bounds.top
+            || self.monitor_bounds.right != target.bounds.right
+            || self.monitor_bounds.bottom != target.bounds.bottom;
+        if !changed {
+            return;
+        }
+        self.dpi = new_dpi;
+        self.monitor_bounds = target.bounds;
+        self.screen_w = new_screen_w;
+        self.screen_y = target.bounds.top;
+        self.work_area = Rect::new(
+            0.0,
+            self.window_height,
+            new_screen_w,
+            (target.bounds.bottom - target.bounds.top).max(1) as f32 / scale - self.window_height,
+        );
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
+                self.bar_hwnd,
+                None,
+                target.bounds.left,
+                target.bounds.top,
+                screen_w_px,
+                win_h_px,
+                windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER
+                    | windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
+            );
+        }
+        let _ = self.host.resize(screen_w_px as u32, win_h_px as u32, 0.0);
+        if let Some(ref ab) = self._appbar {
+            ab.update_pos(target.bounds, win_h_px);
+        }
+    }
+
     pub(super) fn apply_reloaded_settings(&mut self) {
+        let prev_theme = self.runtime.config().theme_mode;
+        let prev_hotkey = self.runtime.config().spotlight_hotkey;
+        let prev_display = self.runtime.config().display_target.clone();
         self.runtime.store.reload();
         self.runtime.bar_style_override = None;
+        let (new_theme, new_h, reserve_want, new_hotkey, new_display, recents_on, weather_u) = {
+            let cfg = self.runtime.config();
+            (
+                cfg.theme_mode,
+                cfg.bar_height.clamp(22, 48) as f32,
+                !self.disable_appbar && !self.safe_mode && cfg.reserve_screen_space,
+                cfg.spotlight_hotkey,
+                cfg.display_target.clone(),
+                cfg.spotlight_recents,
+                cfg.weather_unit,
+            )
+        };
+        if new_theme != prev_theme {
+            self.runtime.theme_mode_override = None;
+        }
         self.runtime.invalidate_theme_cache();
-        let cfg = self.runtime.config();
-        let new_h = cfg.bar_height.clamp(22, 48) as f32;
         let new_pad = match self.runtime.effective_bar_style() {
             BarStyle::Docked => 0.0,
             BarStyle::Floating | BarStyle::Islands => 4.0,
         };
         let new_win_h = new_h + new_pad * 2.0;
-        self.widget_weather_unit = match cfg.weather_unit {
+        self.widget_weather_unit = match weather_u {
             crate::config::schema::WeatherUnit::C => WeatherUnit::Celsius,
             crate::config::schema::WeatherUnit::F => WeatherUnit::Fahrenheit,
         };
-        if (new_h - self.bar_height).abs() > 0.1 || (new_pad - self.top_pad).abs() > 0.1 {
+        let scale = self.dpi.max(96) as f32 / 96.0;
+        let h_px = (new_win_h * scale).round().max(1.0) as i32;
+        let size_changed =
+            (new_h - self.bar_height).abs() > 0.1 || (new_pad - self.top_pad).abs() > 0.1;
+        if size_changed {
             self.bar_height = new_h;
             self.top_pad = new_pad;
             self.window_height = new_win_h;
@@ -1196,16 +1410,15 @@ impl UnifiedBarState {
                 self.work_area.x,
                 new_win_h,
                 self.work_area.w,
-                self.work_area.h,
+                (self.monitor_bounds.bottom - self.monitor_bounds.top).max(1) as f32 / scale
+                    - new_win_h,
             );
-            let scale = self.dpi.max(96) as f32 / 96.0;
             let w_px = (self.screen_w * scale).round().max(1.0) as i32;
-            let h_px = (new_win_h * scale).round().max(1.0) as i32;
             unsafe {
                 let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
                     self.bar_hwnd,
                     None,
-                    0,
+                    self.monitor_bounds.left,
                     self.screen_y,
                     w_px,
                     h_px,
@@ -1216,13 +1429,130 @@ impl UnifiedBarState {
             }
             let _ = self.host.resize(w_px as u32, h_px as u32, 0.0);
         }
+        if new_display != prev_display {
+            self.reposition_for_display_change();
+        }
+        match (reserve_want, self._appbar.as_mut()) {
+            (true, Some(ab)) if size_changed => {
+                ab.update_pos(self.monitor_bounds, h_px);
+            }
+            (true, None) => {
+                self._appbar = Some(AppBarReservation::register(
+                    self.bar_hwnd,
+                    self.monitor_bounds,
+                    h_px,
+                ));
+            }
+            (false, Some(_)) => {
+                self._appbar = None;
+            }
+            _ => {}
+        }
+        if new_hotkey != prev_hotkey && !self.safe_mode && !self.disable_tray {
+            let (ok, label, conflict) =
+                super::startup::register_spotlight_hotkey(self.bar_hwnd, new_hotkey);
+            self.spot_hotkey_registered = ok;
+            self.spot_state.hotkey_label = label.to_owned();
+            self.spot_state.hotkey_conflict = conflict;
+        }
+        if !recents_on {
+            self.spot_state.recent_launches.clear();
+        }
         self.last_clock = self.runtime.clock_parts();
         self.sync_media_spin_timer();
         let _ = self.render_bar();
     }
 
+    /// Computes the target bar zone (`left` / `center` / `right`), insertion index, and
+    /// drop indicator X coordinate (in DIPs) for direct on-bar widget drag-and-rearrange.
+    pub(super) fn compute_bar_drop_target(&self, cursor_x: f32) -> (&'static str, usize, f32) {
+        let groups = crate::bar::resolve_bar_groups(&self.runtime.config().layout);
+        let third = self.screen_w / 3.0;
+        let (zone, list) = if cursor_x < third {
+            ("left", &groups.left)
+        } else if cursor_x > third * 2.0 {
+            ("right", &groups.right)
+        } else {
+            ("center", &groups.center_items)
+        };
+        let mut idx = 0usize;
+        let mut drop_x = match zone {
+            "left" => 12.0,
+            "right" => (self.screen_w - 12.0).max(12.0),
+            _ => self.screen_w * 0.5,
+        };
+        for (i, wid) in list.iter().enumerate() {
+            if let Some(hit) = self.hits.iter().find(|h| h.wid == *wid) {
+                let mid = hit.rect.x + hit.rect.w * 0.5;
+                if cursor_x < mid {
+                    idx = i;
+                    drop_x = hit.rect.x - 3.0;
+                    return (zone, idx, drop_x);
+                }
+                idx = i + 1;
+                drop_x = hit.rect.right() + 3.0;
+            }
+        }
+        (zone, idx, drop_x)
+    }
+
+    /// Moves a dragged widget (or all 4 grouped `Tools` members atomically) into `zone`
+    /// (`"left"` / `"center"` / `"right"`) at `target_idx`, persisting `config.json`.
+    pub(super) fn move_bar_widget_to(&mut self, wid: &str, zone: &str, target_idx: usize) {
+        let moving_ids: Vec<String> = if wid == "tools" {
+            let l = &self.runtime.config().layout;
+            l.left
+                .iter()
+                .chain(l.center.iter())
+                .chain(l.right.iter())
+                .filter(|id| crate::bar::is_tools_member(id))
+                .cloned()
+                .collect()
+        } else {
+            vec![wid.to_owned()]
+        };
+        if moving_ids.is_empty() {
+            return;
+        }
+        let mut layout = self.runtime.config().layout.clone();
+        // Materialize implicit centered clock into `layout.center` on first custom center move
+        // so dragging into Center never accidentally pulls clock out of Center.
+        if layout.center.is_empty() && zone == "center" {
+            let clock_in_left = layout.left.iter().position(|id| id == "clock");
+            let clock_in_right = layout.right.iter().position(|id| id == "clock");
+            if let Some(p) = clock_in_left {
+                let c = layout.left.remove(p);
+                layout.center.push(c);
+            } else if let Some(p) = clock_in_right {
+                let c = layout.right.remove(p);
+                layout.center.push(c);
+            }
+        }
+        layout.left.retain(|id| !moving_ids.contains(id));
+        layout.center.retain(|id| !moving_ids.contains(id));
+        layout.right.retain(|id| !moving_ids.contains(id));
+        layout.disabled.retain(|id| !moving_ids.contains(id));
+
+        let dest = match zone {
+            "left" => &mut layout.left,
+            "center" => &mut layout.center,
+            _ => &mut layout.right,
+        };
+        let insert_at = target_idx.min(dest.len());
+        for (offset, id) in moving_ids.into_iter().enumerate() {
+            dest.insert(insert_at + offset, id);
+        }
+        let mut next = self.runtime.config().clone();
+        next.layout = layout;
+        self.runtime.store.apply_change(next, Instant::now());
+        if let Err(err) = self.runtime.store.save_now() {
+            tracing::warn!(error = %err, "Failed saving rearranged bar layout");
+        }
+        let _ = self.render_bar();
+    }
+
     pub(super) fn popup_dimensions_for(&self, wid: &str) -> (f32, f32) {
-        match wid {
+        let (raw_w, raw_h) = match wid {
             "control_center" => (CC_POPUP_W_DIP, CC_POPUP_H_DIP),
             "media" => (
                 MEDIA_POPUP_W_DIP,
@@ -1231,60 +1561,89 @@ impl UnifiedBarState {
             "search" => (SPOTLIGHT_W_DIP, SPOTLIGHT_H_DIP),
             "clock" => (340.0, 496.0),
             "sys_stats" => (356.0, 476.0),
-            "user" => (250.0, 302.0),
+            "user" => (
+                296.0,
+                crate::widgets::render::user_popup::user_popup_height(),
+            ),
             "active_app" => (246.0, 271.0),
-            "screenshot" => {
-                let h = if self.screenshot_ui.recent.is_empty() {
-                    182.0
-                } else {
-                    252.0
-                };
-                (310.0, h)
-            }
+            "screenshot" => (310.0, 252.0),
             "clipboard" => (660.0, 214.0),
             "timer" => (300.0, 386.0),
             "notes" => (600.0, 380.0),
             "weather" => (320.0, 456.0),
             "tools" => (300.0, 288.0),
-            "notifications" => (340.0, 420.0),
+            "notifications" => (380.0, 440.0),
             _ => (320.0, 180.0),
-        }
+        };
+        let scale = self.dpi.max(96) as f32 / 96.0;
+        let work_w = (self.monitor_bounds.right - self.monitor_bounds.left).max(1) as f32 / scale;
+        let work_h = (self.monitor_bounds.bottom - self.monitor_bounds.top).max(1) as f32 / scale;
+        crate::bar::geometry::clamp_popup_dimensions(
+            raw_w,
+            raw_h,
+            work_w,
+            work_h,
+            self.window_height,
+        )
     }
 
     /// Centralized `PopupRouter`: opens the REAL widget popup fed by live `AppRuntime` snapshots.
     pub(super) fn toggle_popup_for(&mut self, wid: &str, anchor: Rect) -> Result<()> {
         if self.popups.toggle(wid).is_none() {
-            self.close_popup();
-            self.render_bar()?;
+            self.begin_close_popup();
             return Ok(());
         }
-        self.destroy_pw_edit();
-        self.cc_hits.clear();
-        self.cc_hovered = None;
-        self.cc_dragging = None;
-        if let Some(old) = self.popup_hwnd.take() {
-            self.popup_host = None;
-            crate::render::win32_blur::forget_window_blur_state(old);
-            crate::render::cache::clear_brush_cache();
-            unsafe {
-                let _ = DestroyWindow(old);
-            }
+        // Cleanly close any previously open popup (flushes notes, destroys edits, kills timers, clears drag state).
+        if self.popup_hwnd.is_some() {
+            self.close_popup();
+            self.popups.toggle(wid);
         }
 
-        // Pre-scan recent screenshots BEFORE sizing the popup window so the
-        // 2-column gallery never clips on open.
+        self.widget_load_generation = self.widget_load_generation.wrapping_add(1);
+        // Display cached content immediately; refresh disk-backed content off-thread.
         if wid == "notes" {
             self.sync_bar_anim_timer();
+        }
+        if wid == "notifications" {
+            self.notif_state.mark_all_read();
+            self.destroy_toast_window();
+        }
+        if wid == "user" {
+            if self.effective_motion_mode() != crate::render::anim::MotionMode::Reduced {
+                self.user_spin_t = 0.0;
+                self.sync_master_anim_timer();
+            } else {
+                self.user_spin_t = 1.0;
+            }
         }
         if wid == "screenshot" {
             self.screenshot_ui.hovered_action = None;
             self.screenshot_ui.confirm_delete_idx = None;
             self.screenshot_ui.status_hint = None;
-            let dir = crate::widgets::screenshot::screenshots_dir();
-            self.screenshot_ui.recent = crate::widgets::screenshot::scan_recent_screenshots(
-                &dir,
-                crate::widgets::screenshot::RECENT_GALLERY_LIMIT,
-            );
+            let tx = self.widget_tx.clone();
+            let worker_hwnd = self.bar_hwnd.0 as isize;
+            let generation = self.widget_load_generation;
+            let _ = self.bg_pool.spawn(move || {
+                let _apt = ApartmentGuard::init_mta("gallery-decode").ok();
+                let items = crate::widgets::screenshot::scan_recent_screenshots(
+                    &crate::widgets::screenshot::screenshots_dir(),
+                    crate::widgets::screenshot::RECENT_GALLERY_LIMIT,
+                );
+                for item in &items {
+                    if let Some(bytes) = &item.bytes {
+                        let _ = crate::media::art::extract_dominant_color(bytes);
+                    }
+                }
+                let _ = tx.try_send(WidgetAsyncEvent::Gallery { generation, items });
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(worker_hwnd as *mut _)),
+                        WM_APP_WIDGET_UPDATE,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            });
         }
         let (pw, ph) = self.popup_dimensions_for(wid);
         let scale = self.dpi.max(96) as f32 / 96.0;
@@ -1301,11 +1660,7 @@ impl UnifiedBarState {
         } else {
             place_popup_below(anchor, pw, ph, self.work_area, 8.0)
         };
-        let x_px = if wid == "search" {
-            self.monitor_bounds.left + (placed.x * scale).round() as i32
-        } else {
-            (placed.x * scale).round() as i32
-        };
+        let x_px = self.monitor_bounds.left + (placed.x * scale).round() as i32;
         let y_px = self.screen_y + (placed.y * scale).round() as i32;
         let w_px = (placed.w * scale).round().max(1.0) as u32;
         let h_px = (placed.h * scale).round().max(1.0) as u32;
@@ -1380,7 +1735,6 @@ impl UnifiedBarState {
         self.popup_h_dip = lh;
         self.popup_opened_at = Some(Instant::now());
         if wid == "sys_stats" {
-            self.widget_drives_tick = 0;
             self.spawn_widget_drives_refresh();
         } else if wid == "notes" {
             self.notes_hovered = None;
@@ -1388,9 +1742,22 @@ impl UnifiedBarState {
             self.tools_hovered = None;
             self.widget_shelf.confirm_clear = false;
             self.widget_notes_cache.confirm_delete_id = None;
-            self.widget_shelf = crate::widgets::shelf::ShelfState::load_from(
-                &self.runtime.data_dir.join("shelf.json"),
-            );
+            let path = self.runtime.data_dir.join("shelf.json");
+            let tx = self.widget_tx.clone();
+            let worker_hwnd = self.bar_hwnd.0 as isize;
+            let generation = self.widget_load_generation;
+            let _ = self.bg_pool.spawn(move || {
+                let state = crate::widgets::shelf::ShelfState::load_from(&path);
+                let _ = tx.try_send(WidgetAsyncEvent::Shelf { generation, state });
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(worker_hwnd as *mut _)),
+                        WM_APP_WIDGET_UPDATE,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            });
             self.spawn_notes_load();
             unsafe {
                 #[link(name = "shell32")]
@@ -1555,18 +1922,11 @@ impl UnifiedBarState {
             .is_idle(mode, tc, tr, tg, td, bar_hov, popup_open);
         if want && !self.sys_stats_anim_active {
             self.sys_stats_anim_active = true;
-            unsafe {
-                let _ = SetTimer(Some(self.bar_hwnd), TIMER_STATS_ANIM, 16, None);
-            }
+            self.sync_master_anim_timer();
         } else if !want && self.sys_stats_anim_active {
             self.sys_stats_anim_active = false;
             self.sys_stats_ui.anim.reset_tick();
-            unsafe {
-                let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(
-                    Some(self.bar_hwnd),
-                    TIMER_STATS_ANIM,
-                );
-            }
+            self.sync_master_anim_timer();
         }
     }
 
@@ -1655,23 +2015,11 @@ impl UnifiedBarState {
                 .anim
                 .needs_tick(mode, self.clipboard_ui.search_focused);
         if want && !self.clip_anim_active {
-            unsafe {
-                let _ = windows::Win32::UI::WindowsAndMessaging::SetTimer(
-                    Some(self.bar_hwnd),
-                    TIMER_CLIP_ANIM,
-                    16,
-                    None,
-                );
-            }
             self.clip_anim_active = true;
+            self.sync_master_anim_timer();
         } else if !want && self.clip_anim_active {
-            unsafe {
-                let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(
-                    Some(self.bar_hwnd),
-                    TIMER_CLIP_ANIM,
-                );
-            }
             self.clip_anim_active = false;
+            self.sync_master_anim_timer();
         }
     }
 
@@ -1704,24 +2052,12 @@ impl UnifiedBarState {
             .anim
             .needs_tick(mode, prog, col, running, expired);
         if want && !self.timer_anim_active {
-            unsafe {
-                let _ = windows::Win32::UI::WindowsAndMessaging::SetTimer(
-                    Some(self.bar_hwnd),
-                    TIMER_TIMER_ANIM,
-                    16,
-                    None,
-                );
-            }
             self.timer_anim_active = true;
+            self.sync_master_anim_timer();
         } else if !want && self.timer_anim_active {
             self.timer_ui.anim.reset_tick();
-            unsafe {
-                let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(
-                    Some(self.bar_hwnd),
-                    TIMER_TIMER_ANIM,
-                );
-            }
             self.timer_anim_active = false;
+            self.sync_master_anim_timer();
         }
     }
 
@@ -1735,18 +2071,11 @@ impl UnifiedBarState {
         let want = !self.clock_ui.anim.is_idle(mode, bar_hov, popup_open);
         if want && !self.clock_anim_active {
             self.clock_anim_active = true;
-            unsafe {
-                let _ = SetTimer(Some(self.bar_hwnd), TIMER_CLOCK_ANIM, 16, None);
-            }
+            self.sync_master_anim_timer();
         } else if !want && self.clock_anim_active {
             self.clock_anim_active = false;
             self.clock_ui.anim.reset_tick();
-            unsafe {
-                let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(
-                    Some(self.bar_hwnd),
-                    TIMER_CLOCK_ANIM,
-                );
-            }
+            self.sync_master_anim_timer();
         }
     }
 
@@ -1756,35 +2085,44 @@ impl UnifiedBarState {
             .is_idle(self.notif_state.active_toast.is_some());
         if want && !self.notif_anim_active {
             self.notif_anim_active = true;
-            unsafe {
-                let _ = SetTimer(Some(self.bar_hwnd), TIMER_NOTIF_ANIM, 16, None);
-            }
+            self.sync_master_anim_timer();
         } else if !want && self.notif_anim_active {
             self.notif_anim_active = false;
             self.notif_anim.reset_tick();
-            unsafe {
-                let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(
-                    Some(self.bar_hwnd),
-                    TIMER_NOTIF_ANIM,
-                );
-            }
+            self.sync_master_anim_timer();
         }
+        self.sync_master_anim_timer();
     }
 
     /// Spawns the dedicated MTA Windows `UserNotificationListener` poller (`1.5s` cadence,
     /// exponential backoff when denied/unavailable, clean exit when bar window closes).
     pub(super) fn spawn_notif_listener(&self) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static NOTIF_RUNNING: AtomicBool = AtomicBool::new(false);
+        static NOTIF_RETRY_NOW: AtomicBool = AtomicBool::new(false);
+
+        if NOTIF_RUNNING.swap(true, Ordering::AcqRel) {
+            NOTIF_RETRY_NOW.store(true, Ordering::Release);
+            return;
+        }
         let tx = self.widget_tx.clone();
         let hwnd_raw = self.bar_hwnd.0 as isize;
         let _ = std::thread::Builder::new()
             .name("winbar-v3-notif-mta".to_owned())
             .spawn(move || {
+                struct ResetFlag(&'static AtomicBool);
+                impl Drop for ResetFlag {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let _guard = ResetFlag(&NOTIF_RUNNING);
                 let _apt = crate::platform::com::ApartmentGuard::init_mta("notif-mta").ok();
                 let mut listener_opt = None;
                 let mut last_access = crate::widgets::notifications::NotifAccessState::Pending;
                 let mut backoff_secs: u64 = 5;
                 let mut next_retry = std::time::Instant::now();
-                let mut last_sig = String::new();
+                let mut last_sig: Option<Vec<(u32, u64, u64)>> = None;
 
                 loop {
                     if !unsafe {
@@ -1794,6 +2132,10 @@ impl UnifiedBarState {
                         .as_bool()
                     } {
                         break;
+                    }
+                    if NOTIF_RETRY_NOW.swap(false, Ordering::AcqRel) {
+                        next_retry = std::time::Instant::now();
+                        backoff_secs = 5;
                     }
                     if listener_opt.is_none() && std::time::Instant::now() >= next_retry {
                         let (access, listener) =
@@ -1826,18 +2168,37 @@ impl UnifiedBarState {
                     if let Some(ref l) = listener_opt {
                         match crate::widgets::notifications_winrt::poll_toast_notifications(l) {
                             Ok(items) => {
-                                let sig: String = items
+                                // Typed FNV-1a snapshot signature (zero full-body String joining per poll).
+                                let sig: Vec<(u32, u64, u64)> = items
                                     .iter()
-                                    .map(|n| format!("{}:{}", n.id, n.title))
-                                    .collect::<Vec<_>>()
-                                    .join("|");
-                                if sig != last_sig {
-                                    last_sig = sig;
-                                    let _ = tx.try_send(WidgetAsyncEvent::Notifications {
-                                        access:
-                                            crate::widgets::notifications::NotifAccessState::Allowed,
-                                        items,
-                                    });
+                                    .map(|n| {
+                                        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                                        for s in [
+                                            n.app_name.as_bytes(),
+                                            n.title.as_bytes(),
+                                            n.body.as_bytes(),
+                                        ] {
+                                            for &b in s {
+                                                h ^= b as u64;
+                                                h = h.wrapping_mul(0x0100_0000_01b3);
+                                            }
+                                            h ^= 0xFF;
+                                            h = h.wrapping_mul(0x0100_0000_01b3);
+                                        }
+                                        (n.id, n.created_epoch_sec, h)
+                                    })
+                                    .collect();
+                                if last_sig.as_deref() != Some(sig.as_slice())
+                                    && tx
+                                        .try_send(WidgetAsyncEvent::Notifications {
+                                            access:
+                                                crate::widgets::notifications::NotifAccessState::Allowed,
+                                            items,
+                                        })
+                                        .is_ok()
+                                {
+                                    // Only advance signature after confirmed delivery so a full queue retries.
+                                    last_sig = Some(sig);
                                     unsafe {
                                         let _ = PostMessageW(
                                             Some(HWND(hwnd_raw as *mut _)),

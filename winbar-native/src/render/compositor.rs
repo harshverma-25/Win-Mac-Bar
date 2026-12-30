@@ -824,7 +824,6 @@ impl CompositionHost {
     }
 
     /// Plays a fast compositor `OutCubic` fade-out transition (for smooth popup dismissal).
-    #[allow(dead_code)]
     pub fn play_exit(&self, mode: MotionMode) -> Result<()> {
         let _ = self
             .root
@@ -880,6 +879,7 @@ impl CompositionHost {
     where
         F: FnOnce(&ID2D1DeviceContext, f32, f32) -> Result<()>,
     {
+        let frame_started = std::time::Instant::now();
         let back_buf: IDXGISurface =
             unsafe { self.swap_chain.GetBuffer(0) }.map_err(|err| WinBarError::ComInit {
                 hresult: err.code().0,
@@ -908,6 +908,7 @@ impl CompositionHost {
         let scale = dpi_f / 96.0;
         let logical_w = self.width_px / scale;
         let logical_h = self.height_px / scale;
+        let draw_started = std::time::Instant::now();
 
         let draw_res = {
             unsafe {
@@ -937,7 +938,17 @@ impl CompositionHost {
         end_res?;
 
         // Vsync-paced swap chain present (prevents tearing and wasted frames).
+        let present_started = std::time::Instant::now();
         let hr = unsafe { self.swap_chain.Present(1, DXGI_PRESENT(0)) };
+        let elapsed = frame_started.elapsed();
+        if elapsed > std::time::Duration::from_millis(20) {
+            tracing::debug!(
+                setup_us = draw_started.duration_since(frame_started).as_micros() as u64,
+                draw_us = present_started.duration_since(draw_started).as_micros() as u64,
+                present_us = present_started.elapsed().as_micros() as u64,
+                "Slow composition frame"
+            );
+        }
         if hr.is_err() {
             return Err(WinBarError::ComInit {
                 hresult: hr.0,
@@ -972,5 +983,13 @@ fn comp_err(context: &'static str) -> impl Fn(windows::core::Error) -> WinBarErr
     move |err| WinBarError::ComInit {
         hresult: err.code().0,
         context,
+    }
+}
+
+impl Drop for CompositionHost {
+    fn drop(&mut self) {
+        use windows::core::Interface;
+        crate::render::cache::clear_brush_cache_for(&self.d2d_dc);
+        crate::media::art::clear_art_cache_for_dc(self.d2d_dc.as_raw() as usize);
     }
 }

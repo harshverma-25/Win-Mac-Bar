@@ -237,6 +237,7 @@ impl BarIconAnimState {
                 dirty = true;
             }
             self.volume_pop_t = 1.0;
+            self.screenshot_capturing = false;
             self.screenshot_catch_t = 1.0;
             self.screenshot_saved_t = 1.0;
             self.clipboard_pop_t = 1.0;

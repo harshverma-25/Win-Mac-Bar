@@ -270,12 +270,16 @@ pub fn copy_text_to_clipboard(hwnd: windows::Win32::Foundation::HWND, text: &str
         };
         let ptr = GlobalLock(hmem) as *mut u16;
         if ptr.is_null() {
+            let _ = windows::Win32::Foundation::GlobalFree(Some(hmem));
             let _ = CloseClipboard();
             return false;
         }
         std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
         let _ = GlobalUnlock(hmem);
         let ok = SetClipboardData(CF_UNICODETEXT, Some(HANDLE(HGLOBAL(hmem.0).0))).is_ok();
+        if !ok {
+            let _ = windows::Win32::Foundation::GlobalFree(Some(hmem));
+        }
         let _ = CloseClipboard();
         ok
     }
@@ -306,8 +310,18 @@ pub fn open_shell_target(target: &str) -> bool {
         return false;
     }
     let low = t.to_ascii_lowercase();
-    if low.starts_with("javascript:") || low.starts_with("vbscript:") || low.starts_with("data:") {
-        return false;
+    for blocked in [
+        "javascript:",
+        "vbscript:",
+        "data:",
+        "ms-msdt:",
+        "search-ms:",
+        "mhtml:",
+        "hta:",
+    ] {
+        if low.starts_with(blocked) {
+            return false;
+        }
     }
     let verb = HSTRING::from("open");
     let tgt = HSTRING::from(t);
@@ -394,8 +408,10 @@ pub fn match_commands(query: &str) -> Vec<SpotlightResult> {
     }
     let ql = q.to_ascii_lowercase();
     let mut out = Vec::new();
-    if let Some(rest) = ql.strip_prefix("play ") {
-        let song = q[q.len() - rest.len()..].trim();
+    if let Some(prefix) = q.get(..5)
+        && prefix.eq_ignore_ascii_case("play ")
+    {
+        let song = q[5..].trim();
         if !song.is_empty() {
             out.push(SpotlightResult {
                 kind: SpotlightKind::Music,

@@ -8,7 +8,7 @@ use serde_json::Value;
 /// Current native configuration schema version.
 pub const SCHEMA_VERSION: u32 = 1;
 
-/// Exact 12 active widget IDs matching `WIDGET_CATALOG` in `winbar/config.py`.
+/// Exact 13 active widget IDs (including `notifications`).
 pub const ACTIVE_WIDGET_IDS: &[&str] = &[
     "active_app",
     "user",
@@ -20,6 +20,7 @@ pub const ACTIVE_WIDGET_IDS: &[&str] = &[
     "notes",
     "weather",
     "search",
+    "notifications",
     "control_center",
     "clock",
 ];
@@ -127,6 +128,8 @@ pub enum SpotlightHotkey {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LayoutConfig {
     pub left: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub center: Vec<String>,
     pub right: Vec<String>,
     pub disabled: Vec<String>,
 }
@@ -135,9 +138,11 @@ impl Default for LayoutConfig {
     fn default() -> Self {
         Self {
             left: vec!["user".into(), "active_app".into(), "media".into()],
+            center: Vec::new(),
             right: vec![
                 "sys_stats".into(),
                 "search".into(),
+                "notifications".into(),
                 "control_center".into(),
                 "clock".into(),
             ],
@@ -166,7 +171,13 @@ pub const LAYOUT_PRESETS: &[LayoutPreset] = &[
         name: "Win11 Tray",
         desc: "Balanced tray & status",
         left: &["user", "active_app", "media"],
-        right: &["sys_stats", "search", "control_center", "clock"],
+        right: &[
+            "sys_stats",
+            "search",
+            "notifications",
+            "control_center",
+            "clock",
+        ],
         disabled: &["timer", "notes", "clipboard", "screenshot", "weather"],
     },
     LayoutPreset {
@@ -179,6 +190,7 @@ pub const LAYOUT_PRESETS: &[LayoutPreset] = &[
             "media",
             "sys_stats",
             "search",
+            "notifications",
             "screenshot",
             "clipboard",
             "timer",
@@ -194,6 +206,7 @@ pub const LAYOUT_PRESETS: &[LayoutPreset] = &[
         disabled: &[
             "control_center",
             "search",
+            "notifications",
             "screenshot",
             "clipboard",
             "timer",
@@ -208,7 +221,13 @@ pub const LAYOUT_PRESETS: &[LayoutPreset] = &[
         name: "Work",
         desc: "Focus & system stats",
         left: &["active_app", "user"],
-        right: &["sys_stats", "search", "control_center", "clock"],
+        right: &[
+            "sys_stats",
+            "search",
+            "notifications",
+            "control_center",
+            "clock",
+        ],
         disabled: &[
             "screenshot",
             "clipboard",
@@ -226,6 +245,7 @@ pub const LAYOUT_PRESETS: &[LayoutPreset] = &[
         disabled: &[
             "user",
             "sys_stats",
+            "notifications",
             "screenshot",
             "clipboard",
             "timer",

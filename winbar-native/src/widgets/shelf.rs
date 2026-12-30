@@ -121,13 +121,17 @@ pub fn format_file_size(bytes: u64) -> String {
 
 impl ShelfState {
     pub fn load_from(path: &Path) -> Self {
-        let Ok(raw) = fs::read_to_string(path) else {
+        let try_parse = |p: &Path| -> Option<Self> {
+            let raw = fs::read_to_string(p).ok()?;
+            serde_json::from_str::<Self>(&raw).ok()
+        };
+        let Some(mut st) = try_parse(path).or_else(|| try_parse(&path.with_extension("json.bak")))
+        else {
             return Self {
                 next_id: 1,
                 ..Default::default()
             };
         };
-        let mut st: Self = serde_json::from_str(&raw).unwrap_or_default();
         let max_id = st.items.iter().map(|i| i.id).max().unwrap_or(0);
         if st.next_id <= max_id {
             st.next_id = max_id + 1;

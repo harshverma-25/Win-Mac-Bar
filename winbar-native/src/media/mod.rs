@@ -308,6 +308,28 @@ impl PlaybackQueue {
         }
     }
 
+    fn shuffle_step(len: usize) -> usize {
+        if len <= 2 {
+            return 1;
+        }
+        fn gcd(mut a: usize, mut b: usize) -> usize {
+            while b != 0 {
+                let t = a % b;
+                a = b;
+                b = t;
+            }
+            a
+        }
+        let mut step = (len / 2).max(1);
+        while gcd(step, len) != 1 {
+            step = (step + 1) % len;
+            if step == 0 {
+                return 1;
+            }
+        }
+        step
+    }
+
     pub fn next(&mut self) -> Option<&TrackInfo> {
         let len = self.items.len();
         if len == 0 {
@@ -315,18 +337,17 @@ impl PlaybackQueue {
             return None;
         }
         let cur = self.current.unwrap_or(0);
+        let step = if self.shuffle && len > 1 {
+            Self::shuffle_step(len)
+        } else {
+            1
+        };
         let next_idx = match self.repeat {
             RepeatMode::One => cur,
-            RepeatMode::All => {
-                if self.shuffle && len > 1 {
-                    (cur + 1 + (len / 2).max(1)) % len
-                } else {
-                    (cur + 1) % len
-                }
-            }
+            RepeatMode::All => (cur + step) % len,
             RepeatMode::Off => {
                 if self.shuffle && len > 1 {
-                    let cand = (cur + 1 + (len / 2).max(1)) % len;
+                    let cand = (cur + step) % len;
                     if cand == cur { (cur + 1) % len } else { cand }
                 } else if cur + 1 < len {
                     cur + 1
@@ -346,15 +367,14 @@ impl PlaybackQueue {
             return None;
         }
         let cur = self.current.unwrap_or(0);
+        let step = if self.shuffle && len > 1 {
+            Self::shuffle_step(len)
+        } else {
+            1
+        };
         let prev_idx = match self.repeat {
             RepeatMode::One => cur,
-            RepeatMode::All => {
-                if cur == 0 {
-                    len - 1
-                } else {
-                    cur - 1
-                }
-            }
+            RepeatMode::All => (cur + len - step) % len,
             RepeatMode::Off => {
                 if cur > 0 {
                     cur - 1
@@ -665,6 +685,23 @@ mod tests {
         q.clear_except_current();
         assert_eq!(q.items().len(), 1);
         assert_eq!(q.current().unwrap().title, "C");
+
+        // Shuffle visits every track on len == 6 and never loops forever on len == 2.
+        q.set_items(
+            vec![mk("0"), mk("1"), mk("2"), mk("3"), mk("4"), mk("5")],
+            Some(0),
+        );
+        q.shuffle = true;
+        q.repeat = RepeatMode::All;
+        let mut seen = std::collections::HashSet::new();
+        seen.insert(q.current().unwrap().title.clone());
+        for _ in 0..5 {
+            seen.insert(q.next().unwrap().title.clone());
+        }
+        assert_eq!(seen.len(), 6, "shuffle must visit every track on len=6");
+        q.set_items(vec![mk("X"), mk("Y")], Some(0));
+        assert_eq!(q.next().unwrap().title, "Y");
+        assert_eq!(q.next().unwrap().title, "X");
         q.clear();
         assert!(q.current().is_none());
     }

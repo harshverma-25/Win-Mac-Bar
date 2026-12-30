@@ -14,11 +14,11 @@ use serde::{Deserialize, Serialize};
 
 pub const APP_ID: &str = "{8D6E4A2B-7A1E-4C4B-9F22-6D1C2B3A4E5F}";
 pub const GITHUB_RELEASES_API: &str =
-    "https://api.github.com/repos/harshverma-25/Win-Mac-Bar/releases/latest";
+    "https://api.github.com/repos/harshverma-25/infinity-bar/releases/latest";
 pub const UPDATE_MANIFEST_URL_X64: &str =
-    "https://github.com/harshverma-25/Win-Mac-Bar/releases/latest/download/update.json";
+    "https://github.com/harshverma-25/infinity-bar/releases/latest/download/update.json";
 pub const UPDATE_MANIFEST_URL_ARM64: &str =
-    "https://github.com/harshverma-25/Win-Mac-Bar/releases/latest/download/update-arm64.json";
+    "https://github.com/harshverma-25/infinity-bar/releases/latest/download/update-arm64.json";
 #[allow(dead_code)]
 pub const AUTO_CHECK_INTERVAL_SEC: f64 = 6.0 * 3600.0;
 const ALLOWED_HOSTS: &[&str] = &[
@@ -87,11 +87,14 @@ pub fn detect_install_mode_at(exe_path: &Path) -> InstallMode {
     InstallMode::Portable
 }
 
-/// Extracts numeric version components (`"v2.0.3"` → `[2, 0, 3]`).
+/// Extracts numeric core version components (`"v2.0.3-rc.1"` → `[2, 0, 3]`), ignoring
+/// SemVer prerelease (`-...`) and build metadata (`+...`) suffixes (UPD-05).
 pub fn parse_version(raw: &str) -> Vec<u64> {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    let core = trimmed.split(['-', '+']).next().unwrap_or(trimmed);
     let mut out = Vec::new();
     let mut cur = String::new();
-    for ch in raw.chars() {
+    for ch in core.chars() {
         if ch.is_ascii_digit() {
             cur.push(ch);
         } else if !cur.is_empty() {
@@ -109,7 +112,15 @@ pub fn parse_version(raw: &str) -> Vec<u64> {
     if out.is_empty() { vec![0] } else { out }
 }
 
-/// Compares release tag versions with zero-padding matching WinBar v2.
+/// Returns `true` when `raw` carries a SemVer prerelease suffix (e.g. `3.0.0-rc.1`).
+fn has_prerelease(raw: &str) -> bool {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    let no_build = trimmed.split('+').next().unwrap_or(trimmed);
+    no_build.contains('-')
+}
+
+/// Compares release tag versions with zero-padding and SemVer prerelease precedence (UPD-05):
+/// `3.0.0-rc.1` is NOT newer than `3.0.0`.
 pub fn is_newer_version(remote_tag: &str, current_ver: &str) -> bool {
     let r = parse_version(remote_tag);
     let c = parse_version(current_ver);
@@ -121,7 +132,8 @@ pub fn is_newer_version(remote_tag: &str, current_ver: &str) -> bool {
             return rv > cv;
         }
     }
-    false
+    // Equal core versions: stable release beats prerelease.
+    has_prerelease(current_ver) && !has_prerelease(remote_tag)
 }
 
 /// Validates that an update download URL uses HTTPS, an allowlisted GitHub host, and `.exe`.
@@ -144,9 +156,10 @@ pub fn validate_download_url(url: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Validates a download URL allowing plain HTTP ONLY on `127.0.0.1` loopback (for local tests).
+/// Validates a download URL allowing plain HTTP ONLY on `127.0.0.1` loopback (tests/debug builds).
 pub fn validate_download_url_allow_loopback(url: &str) -> Result<(), String> {
     let trimmed = url.trim();
+    #[cfg(any(test, debug_assertions))]
     if let Some(rest) = trimmed.strip_prefix("http://") {
         let host_port = rest.split('/').next().unwrap_or(rest);
         let host = host_port.split(':').next().unwrap_or(host_port);
@@ -167,10 +180,13 @@ pub fn verify_pe_header(bytes: &[u8]) -> Result<(), String> {
         return Err("Missing MZ DOS header".to_owned());
     }
     let pe_off = u32::from_le_bytes([bytes[0x3C], bytes[0x3D], bytes[0x3E], bytes[0x3F]]) as usize;
-    if pe_off + 4 > bytes.len() {
+    let Some(pe_end) = pe_off.checked_add(4) else {
+        return Err("PE header offset overflow".to_owned());
+    };
+    if pe_end > bytes.len() {
         return Err("PE header offset out of bounds".to_owned());
     }
-    if &bytes[pe_off..pe_off + 4] != b"PE\0\0" {
+    if &bytes[pe_off..pe_end] != b"PE\0\0" {
         return Err("Missing PE\\0\\0 signature".to_owned());
     }
     Ok(())
@@ -256,13 +272,17 @@ mod tests {
         assert!(is_newer_version("v2.1", "2.0.9"));
         assert!(!is_newer_version("v2.0.3", "2.0.3"));
         assert!(!is_newer_version("v2.0.2", "2.0.3"));
+        // SemVer prerelease precedence (UPD-05).
+        assert!(!is_newer_version("3.0.0-rc.1", "3.0.0"));
+        assert!(is_newer_version("3.0.0", "3.0.0-rc.1"));
+        assert!(!is_newer_version("3.0.0-beta.2", "3.0.0-beta.2"));
     }
 
     #[test]
     fn validates_https_github_urls_and_rejects_unsafe_ones() {
         assert!(
             validate_download_url(
-                "https://github.com/harshverma-25/Win-Mac-Bar/releases/download/v3.0.0/WinBar-Setup.exe"
+                "https://github.com/harshverma-25/infinity-bar/releases/download/v3.0.0/InfinityBar-Setup.exe"
             )
             .is_ok()
         );

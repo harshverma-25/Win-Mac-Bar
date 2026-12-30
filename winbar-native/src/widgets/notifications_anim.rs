@@ -72,7 +72,7 @@ impl NotificationsAnimState {
         let now = Instant::now();
         let dt = self
             .last_tick
-            .map(|t| now.duration_since(t).as_secs_f32().clamp(0.001, 0.05))
+            .map(|t| now.duration_since(t).as_secs_f32().max(0.0))
             .unwrap_or(0.016);
         self.last_tick = Some(now);
         self.step_dt(dt, motion, toast_active, toast_hovered)
@@ -109,9 +109,15 @@ impl NotificationsAnimState {
                 dirty = true;
             }
             let tgt_t = if toast_active { 1.0 } else { 0.0 };
-            let k = 1.0 - (-12.0 * dt).exp();
+            let base_ms = if toast_active { 300 } else { 180 };
+            let dur = motion.scaled_ms(base_ms) as f32 / 1000.0;
+            let step = dt / dur;
             if (self.toast_t - tgt_t).abs() > 0.005 {
-                self.toast_t += (tgt_t - self.toast_t) * k;
+                if self.toast_t < tgt_t {
+                    self.toast_t = (self.toast_t + step).min(tgt_t);
+                } else {
+                    self.toast_t = (self.toast_t - step).max(tgt_t);
+                }
                 dirty = true;
             } else {
                 self.toast_t = tgt_t;
@@ -120,7 +126,6 @@ impl NotificationsAnimState {
 
         if toast_active && !toast_hovered && self.toast_progress > 0.0 {
             self.toast_progress = (self.toast_progress - dt / TOAST_DURATION_SEC).max(0.0);
-            dirty = true;
             if self.toast_progress <= 0.001 {
                 expired = true;
             }
@@ -139,6 +144,21 @@ impl NotificationsAnimState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settled_countdown_does_not_dirty_visuals_and_respects_elapsed_time() {
+        let mut a = NotificationsAnimState::default();
+        a.trigger_arrival();
+        a.step_dt(1.0, MotionMode::Expressive, true, false);
+        let before = a.toast_progress;
+        let (dirty, expired) = a.step_dt(0.25, MotionMode::Expressive, true, false);
+        assert!(!dirty);
+        assert!(!expired);
+        assert!((before - a.toast_progress - 0.05).abs() < 0.0001);
+        let paused = a.toast_progress;
+        a.step_dt(0.25, MotionMode::Expressive, true, true);
+        assert_eq!(a.toast_progress, paused);
+    }
 
     #[test]
     fn bell_swing_and_toast_timer_settle_to_idle() {

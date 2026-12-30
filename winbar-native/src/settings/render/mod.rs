@@ -32,7 +32,7 @@ use crate::widgets::clock::{SimpleDate, day_of_week_sun0, month_short, weekday_s
 
 const COMBO_W: f32 = 196.0;
 const COMBO_W_WIDE: f32 = 264.0;
-const CARD_RADIUS: f32 = 12.0;
+const CARD_RADIUS: f32 = 10.0;
 const CTRL_RADIUS: f32 = 8.0;
 const ROW_H_COMPACT: f32 = 50.0;
 const ROW_H_SUB: f32 = 60.0;
@@ -45,8 +45,6 @@ pub enum SliderId {
     BarOpacity,
     BlurStrength,
     CornerRadius,
-    TaskbarPillRadius,
-    TaskbarPillPadding,
 }
 
 impl SliderId {
@@ -56,14 +54,12 @@ impl SliderId {
             Self::ItemSpacing => (0, 12),
             Self::BarOpacity => (15, 100),
             Self::BlurStrength => (0, 100),
-            Self::CornerRadius => (0, 20),
-            Self::TaskbarPillRadius => (0, 16),
-            Self::TaskbarPillPadding => (0, 24),
+            Self::CornerRadius => (0, 16),
         }
     }
 }
 
-/// Interactive hit-test actions emitted by the Settings window.
+/// Interactive hit-test actions emitted by the Settings window (100% live & wired).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SettingsAction {
     SelectPage(SettingsPage),
@@ -76,24 +72,20 @@ pub enum SettingsAction {
     SelectWidget(&'static str),
     StartDragWidget(&'static str),
     Undo,
+    UndoFullReset,
+    RetrySave,
+    ResetLayout,
     RestoreDefaults,
-    // Taskbar
-    ToggleTaskbarRestore,
-    SetTaskbarAlignment(&'static str),
-    CycleTaskbarSize,
-    ToggleTaskbarAutoHide,
-    CycleTaskbarSearch,
-    CycleTaskbarCombine,
-    CycleTaskbarTrimMode,
+    RestoreBackup,
     // Appearance
     SetThemeMode(ConfigThemeMode),
     SetAccentColor(&'static str),
     SetBarStyle(BarStyle),
+    SetDisplayMonitor(String),
     CycleDisplayMonitor,
     TogglePopupBlur,
-    ToggleReduceMotion,
+    SetMotionPref(MotionPref),
     ToggleAdvancedAppearance,
-    ToggleAdaptiveContrast,
     ToggleReactiveMediaTint,
     SetThemePreset(&'static str),
     // Date & Time
@@ -122,6 +114,7 @@ pub enum SettingsAction {
     ToggleReserveSpace,
     ToggleAutoHideFullscreen,
     ToggleLaunchAtLogin,
+    ToggleWinBarBanners,
     OpenConfigFolder,
     OpenCrashLog,
     ExportConfig,
@@ -229,9 +222,9 @@ fn palette(tok: &SemanticTokens) -> SettingsColors {
             card_bg: Rgba::new(card.0, card.1, card.2, 255),
             card_border: tok.border_subtle,
             divider: tok.divider,
-            control_bg: shift(card, 10),
-            control_hover: shift(card, 20),
-            control_border: Rgba::new(255, 255, 255, 28),
+            control_bg: tok.control_bg,
+            control_hover: tok.control_hover,
+            control_border: tok.border_subtle,
             nav_sel: shift(side, 22),
             nav_hover: shift(side, 12),
             fg: tok.fg,
@@ -258,9 +251,9 @@ fn palette(tok: &SemanticTokens) -> SettingsColors {
             card_bg: Rgba::new(card.0, card.1, card.2, 255),
             card_border: tok.border_subtle,
             divider: tok.divider,
-            control_bg: shift(win, -10),
-            control_hover: shift(win, -20),
-            control_border: Rgba::new(0, 0, 0, 30),
+            control_bg: tok.control_bg,
+            control_hover: tok.control_hover,
+            control_border: tok.border_subtle,
             nav_sel: shift(side, -16),
             nav_hover: shift(side, -8),
             fg: tok.fg,
@@ -289,6 +282,7 @@ pub fn draw_settings_window(
     lh: f32,
     state: &SettingsState,
     hovered_action: Option<&SettingsAction>,
+    focused_action: Option<&SettingsAction>,
     tok: &SemanticTokens,
 ) -> Result<SettingsFrameOutput> {
     let c = palette(tok);
@@ -325,7 +319,7 @@ pub fn draw_settings_window(
     draw_brand_badge(dc, Rect::new(16.0, 18.0, 32.0, 32.0), 8.0, &c)?;
     text.draw_text(
         dc,
-        "WinBar",
+        "Infinity Bar",
         D2D_RECT_F {
             left: 58.0,
             top: 17.0,
@@ -358,13 +352,12 @@ pub fn draw_settings_window(
         },
     )?;
 
-    // Sidebar search box with caret & clear button.
-    let search_r = Rect::new(14.0, 62.0, sidebar_w - 28.0, 32.0);
+    // Sidebar search box matching page titles, subtitles, and visible control labels.
     draw_search_box(
         dc,
         factory,
         text,
-        search_r,
+        Rect::new(12.0, 62.0, sidebar_w - 24.0, 30.0),
         &state.nav_search,
         "Search settings…",
         state.search_focus == SearchFocus::Sidebar,
@@ -373,86 +366,73 @@ pub fn draw_settings_window(
         &mut hits,
     )?;
 
-    // Grouped navigation with empty-state handling.
-    let mut ny = 114.0;
-    let mut total_pages_shown = 0usize;
-    for (group_label, items) in [
-        ("PERSONALIZATION", SettingsPage::PERSONALIZATION),
-        ("SYSTEM", SettingsPage::SYSTEM),
-    ] {
-        let visible: Vec<SettingsPage> = items
+    // PixelPerch-style clean borderless navigation filtered by sidebar search.
+    let mut ny = 104.0;
+    let mut any_nav_match = false;
+    for (gi, items) in [SettingsPage::PRIMARY, SettingsPage::SYSTEM]
+        .iter()
+        .enumerate()
+    {
+        let visible_items: Vec<SettingsPage> = items
             .iter()
             .copied()
-            .filter(|&p| state.page_matches_nav_search(p))
+            .filter(|&pg| state.page_matches_nav_search(pg))
             .collect();
-        if visible.is_empty() {
+        if visible_items.is_empty() {
             continue;
         }
-        total_pages_shown += visible.len();
-        text.draw_text(
-            dc,
-            group_label,
-            D2D_RECT_F {
-                left: 16.0,
-                top: ny,
-                right: sidebar_w - 14.0,
-                bottom: ny + 18.0,
-            },
-            &dim_b,
-            TextStyle {
-                family: DEFAULT_FONT_FAMILY,
-                size_dip: 10.5,
-                semibold: true,
-                centered: false,
-            },
-        )?;
-        ny += 22.0;
-        for pg in visible {
-            let rr = Rect::new(12.0, ny, sidebar_w - 24.0, 36.0);
+        any_nav_match = true;
+        if gi == 1 && ny > 104.0 {
+            ny += 6.0;
+            unsafe {
+                dc.DrawLine(
+                    Vector2 { X: 18.0, Y: ny },
+                    Vector2 {
+                        X: sidebar_w - 18.0,
+                        Y: ny,
+                    },
+                    &div_s,
+                    1.0,
+                    None,
+                );
+            }
+            ny += 14.0;
+        }
+        for pg in visible_items {
+            let rr = Rect::new(10.0, ny, sidebar_w - 20.0, 38.0);
             let sel = state.active_page == pg;
             let hov = hovered_action == Some(&SettingsAction::SelectPage(pg));
             if sel {
                 let sb = make_brush(dc, c.nav_sel)?;
-                fill_rr(dc, rr, 10.0, &sb);
+                fill_rr(dc, rr, 9.0, &sb);
                 let ind = make_brush(dc, c.accent)?;
-                fill_rr(
-                    dc,
-                    Rect::new(rr.x + 2.0, rr.y + 9.0, 3.0, rr.h - 18.0),
-                    1.5,
-                    &ind,
-                );
+                fill_rr(dc, Rect::new(rr.x, rr.y + 8.0, 3.0, rr.h - 16.0), 1.5, &ind);
             } else if hov {
                 let hb = make_brush(dc, c.nav_hover)?;
-                fill_rr(dc, rr, 10.0, &hb);
+                fill_rr(dc, rr, 9.0, &hb);
             }
-            // Crisp PixelPerch-style tinted rounded-square icon badge (`24 × 24 DIP`, `r = 7`).
+            // Borderless vibrant vector outline icon (matches PixelPerch reference 1:1).
             let tint = pg.icon_tint();
-            let b_rect = Rect::new(rr.x + 9.0, rr.y + 6.0, 24.0, 24.0);
-            let b_bg = make_brush(
-                dc,
-                Rgba::new(tint.r, tint.g, tint.b, if sel { 52 } else { 28 }),
-            )?;
-            let b_bd = make_brush(
-                dc,
-                Rgba::new(tint.r, tint.g, tint.b, if sel { 86 } else { 38 }),
-            )?;
-            fill_rr(dc, b_rect, 7.0, &b_bg);
-            stroke_rr(dc, b_rect, 7.0, &b_bd, 0.7);
-            let icon_b = as_brush(&make_brush(dc, tint)?)?;
+            let ic_col = if sel || hov {
+                tint
+            } else {
+                Rgba::new(tint.r, tint.g, tint.b, 215)
+            };
+            let icon_b = as_brush(&make_brush(dc, ic_col)?)?;
             draw_catalog_icon(
                 dc,
                 factory,
                 pg.icon_key(),
-                b_rect.x + 5.0,
-                b_rect.y + 5.0,
-                14.0,
+                rr.x + 14.0,
+                rr.y + (rr.h - 17.0) * 0.5,
+                17.0,
                 &icon_b,
             );
             text.draw_text(
                 dc,
                 pg.title(),
                 D2D_RECT_F {
-                    left: rr.x + 41.0,
+                    left: rr.x + 42.0,
                     top: rr.y,
                     right: rr.right() - 8.0,
                     bottom: rr.bottom(),
@@ -460,7 +440,7 @@ pub fn draw_settings_window(
                 if sel || hov { &fg_b } else { &muted_b },
                 TextStyle {
                     family: DEFAULT_FONT_FAMILY,
-                    size_dip: FONT_BODY + 0.5,
+                    size_dip: FONT_BODY + 0.75,
                     semibold: sel,
                     centered: false,
                 },
@@ -469,19 +449,18 @@ pub fn draw_settings_window(
                 rect: rr,
                 action: SettingsAction::SelectPage(pg),
             });
-            ny += 40.0;
+            ny += 42.0;
         }
-        ny += 14.0;
     }
-    if total_pages_shown == 0 {
+    if !any_nav_match {
         text.draw_text(
             dc,
-            "No matching pages",
+            "No matching settings",
             D2D_RECT_F {
                 left: 16.0,
-                top: ny + 6.0,
+                top: ny + 8.0,
                 right: sidebar_w - 16.0,
-                bottom: ny + 28.0,
+                bottom: ny + 32.0,
             },
             &dim_b,
             TextStyle {
@@ -511,7 +490,7 @@ pub fn draw_settings_window(
     }
     text.draw_text(
         dc,
-        concat!("WinBar  v", env!("CARGO_PKG_VERSION")),
+        concat!("Infinity Bar  v", env!("CARGO_PKG_VERSION")),
         D2D_RECT_F {
             left: 16.0,
             top: lh - 32.0,
@@ -548,10 +527,26 @@ pub fn draw_settings_window(
         },
     )?;
     if let Some(status) = &state.save_status {
-        let sw = (status.chars().count() as f32 * 6.4 + 22.0).clamp(64.0, 220.0);
-        let sr = Rect::new(cx + cw - sw, 29.0, sw, 24.0);
-        let sp_bg = make_brush(dc, c.control_bg)?;
-        let sp_bd = make_brush(dc, c.card_border)?;
+        let retry_w = if state.save_failed { 72.0 } else { 0.0 };
+        let retry_gap = if state.save_failed { 8.0 } else { 0.0 };
+        let sw = (status.chars().count() as f32 * 6.4 + 22.0).clamp(64.0, 260.0);
+        let sr = Rect::new(cx + cw - sw - retry_w - retry_gap, 29.0, sw, 24.0);
+        let sp_bg = make_brush(
+            dc,
+            if state.save_failed {
+                Rgba::new(0xFF, 0x45, 0x3A, 38)
+            } else {
+                c.control_bg
+            },
+        )?;
+        let sp_bd = make_brush(
+            dc,
+            if state.save_failed {
+                Rgba::new(0xFF, 0x45, 0x3A, 160)
+            } else {
+                c.card_border
+            },
+        )?;
         fill_rr(dc, sr, 12.0, &sp_bg);
         stroke_rr(dc, sr, 12.0, &sp_bd, 1.0);
         text.draw_text(
@@ -563,14 +558,31 @@ pub fn draw_settings_window(
                 right: sr.right() - 8.0,
                 bottom: sr.bottom(),
             },
-            &muted_b,
+            if state.save_failed { &fg_b } else { &muted_b },
             TextStyle {
                 family: DEFAULT_FONT_FAMILY,
                 size_dip: FONT_CAPTION,
-                semibold: false,
+                semibold: state.save_failed,
                 centered: true,
             },
         )?;
+        if state.save_failed {
+            let rr = Rect::new(sr.right() + retry_gap, 29.0, retry_w, 24.0);
+            draw_pill_btn(
+                dc,
+                text,
+                rr,
+                "Retry",
+                true,
+                false,
+                hovered_action == Some(&SettingsAction::RetrySave),
+                &c,
+            )?;
+            hits.push(SettingsHit {
+                rect: rr,
+                action: SettingsAction::RetrySave,
+            });
+        }
     }
     text.draw_text(
         dc,
@@ -610,24 +622,8 @@ pub fn draw_settings_window(
     }
 
     match state.active_page {
-        SettingsPage::MenuBar => {
-            y = draw_menubar_page(
-                dc,
-                factory,
-                text,
-                cx,
-                y,
-                cw,
-                state,
-                hovered_action,
-                &c,
-                tok,
-                &mut content_hits,
-                &mut drop_targets,
-            )?;
-        }
-        SettingsPage::Taskbar => {
-            y = draw_taskbar_page(
+        SettingsPage::General => {
+            y = draw_general_page(
                 dc,
                 text,
                 cx,
@@ -654,11 +650,24 @@ pub fn draw_settings_window(
                 &mut content_hits,
             )?;
         }
-        SettingsPage::DateTime => {
-            y = draw_datetime_page(dc, text, cx, y, cw, state, &c, tok, &mut content_hits)?;
+        SettingsPage::MenuBar => {
+            y = draw_menubar_page(
+                dc,
+                factory,
+                text,
+                cx,
+                y,
+                cw,
+                state,
+                hovered_action,
+                &c,
+                tok,
+                &mut content_hits,
+                &mut drop_targets,
+            )?;
         }
-        SettingsPage::Widgets => {
-            y = draw_widgets_page(
+        SettingsPage::Music => {
+            y = draw_music_page(
                 dc,
                 factory,
                 text,
@@ -672,8 +681,8 @@ pub fn draw_settings_window(
                 &mut content_hits,
             )?;
         }
-        SettingsPage::General => {
-            y = draw_general_page(
+        SettingsPage::Calendar => {
+            y = draw_calendar_page(
                 dc,
                 text,
                 cx,
@@ -686,8 +695,8 @@ pub fn draw_settings_window(
                 &mut content_hits,
             )?;
         }
-        SettingsPage::Updates => {
-            y = draw_updates_page(
+        SettingsPage::Search => {
+            y = draw_search_page(
                 dc,
                 text,
                 cx,
@@ -701,7 +710,7 @@ pub fn draw_settings_window(
             )?;
         }
         SettingsPage::About => {
-            y = draw_about_page(
+            y = draw_updates_about_page(
                 dc,
                 text,
                 cx,
@@ -710,6 +719,7 @@ pub fn draw_settings_window(
                 state,
                 hovered_action,
                 &c,
+                tok,
                 &mut content_hits,
             )?;
         }
@@ -752,10 +762,31 @@ pub fn draw_settings_window(
         dc.PopAxisAlignedClip();
     }
 
-    for h in content_hits {
+    for mut h in content_hits {
         if h.rect.bottom() > view_top && h.rect.y < view_bot {
-            hits.push(h);
+            // Clamp scrolled hit rects to the visible viewport so hidden rows never steal header clicks.
+            let top = h.rect.y.max(view_top);
+            let bot = h.rect.bottom().min(view_bot);
+            h.rect.y = top;
+            h.rect.h = (bot - top).max(0.0);
+            if h.rect.h > 0.5 {
+                hits.push(h);
+            }
         }
+    }
+
+    // Draw visible keyboard focus ring for Tab traversal.
+    if let Some(fa) = focused_action
+        && let Some(hit) = hits.iter().find(|h| &h.action == fa)
+    {
+        let focus_b = make_brush(dc, c.accent)?;
+        let fr = Rect::new(
+            hit.rect.x - 1.5,
+            hit.rect.y - 1.5,
+            hit.rect.w + 3.0,
+            hit.rect.h + 3.0,
+        );
+        stroke_rr(dc, fr, CTRL_RADIUS + 2.0, &focus_b, 2.0);
     }
 
     let total_h = (y - start_y) + 24.0;
@@ -827,19 +858,23 @@ mod tests {
     }
 }
 mod appearance_page;
+mod calendar_page;
 mod controls;
+mod general_page;
 mod menubar_page;
-mod other_pages;
-mod widgets_page;
+mod music_page;
+mod search_page;
+mod system_pages;
 
 use appearance_page::draw_appearance_page;
+use calendar_page::draw_calendar_page;
 use controls::{
     draw_brand_badge, draw_card_frame, draw_divider, draw_pill_btn, draw_search_box,
-    draw_section_label, draw_segmented_pill_row, draw_v2_combo_row, draw_v2_slider_row,
-    draw_v2_toggle_row, format_live_style_clock,
+    draw_section_label, draw_segmented_card, draw_slider_card, draw_toggle_card, draw_v2_combo_row,
+    format_live_style_clock,
 };
+use general_page::draw_general_page;
 use menubar_page::draw_menubar_page;
-use other_pages::{
-    draw_about_page, draw_datetime_page, draw_general_page, draw_taskbar_page, draw_updates_page,
-};
-use widgets_page::draw_widgets_page;
+use music_page::draw_music_page;
+use search_page::draw_search_page;
+use system_pages::draw_updates_about_page;

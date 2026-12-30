@@ -279,7 +279,9 @@ pub(super) fn draw_main_page(
     let br_pct = state.brightness.ok_ref().copied();
     let br_ratio = match state.slider_drag_ratio {
         Some((CcAction::DragBrightness, r)) => r,
-        _ => br_pct.map(|v| v as f32 / 100.0).unwrap_or(0.0),
+        _ => br_pct
+            .map(|v| ((v as f32 - 5.0) / 95.0).clamp(0.0, 1.0))
+            .unwrap_or(0.0),
     };
     let br_label = match state.slider_drag_ratio {
         Some((CcAction::DragBrightness, r)) => format!("{}%", (5.0 + r * 95.0).round() as u8),

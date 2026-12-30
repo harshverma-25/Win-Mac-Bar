@@ -237,27 +237,29 @@ pub fn now_unix_sec() -> f64 {
         .unwrap_or(0.0)
 }
 
-/// Loads cached weather data read-only (backward-compatible with minimal v1 JSON files).
+/// Loads cached weather data read-only, falling back to `.json.bak` if primary JSON is corrupt.
 pub fn load_weather_cache(path: &Path) -> Option<WeatherCache> {
-    let raw = fs::read_to_string(path).ok()?;
-    let cache: WeatherCache = serde_json::from_str(&raw).ok()?;
-    if cache.temp_c.is_finite() {
-        Some(cache)
-    } else {
-        None
-    }
+    let try_load = |p: &Path| -> Option<WeatherCache> {
+        let raw = fs::read_to_string(p).ok()?;
+        let cache: WeatherCache = serde_json::from_str(&raw).ok()?;
+        cache.temp_c.is_finite().then_some(cache)
+    };
+    try_load(path).or_else(|| try_load(&path.with_extension("json.bak")))
 }
 
-/// Writes `weather_cache.json` atomically via temp file + rename.
+/// Writes `weather_cache.json` atomically via `.tmp` + `.bak` + rename (never deletes target first).
 pub fn save_weather_cache(path: &Path, cache: &WeatherCache) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     let tmp = path.with_extension("json.tmp");
+    let bak = path.with_extension("json.bak");
     let json = serde_json::to_string_pretty(cache)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     fs::write(&tmp, json)?;
-    let _ = fs::remove_file(path);
+    if path.exists() {
+        let _ = fs::copy(path, &bak);
+    }
     fs::rename(&tmp, path)
 }
 

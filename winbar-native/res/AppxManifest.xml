@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Package
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:uap3="http://schemas.microsoft.com/appx/manifest/uap/windows10/3"
+  xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  IgnorableNamespaces="uap uap3 uap10 rescap">
+  <!--
+    Sparse MSIX package manifest template for WinBar V3.
+    Gives winbar-native.exe Windows Package Identity so Windows 11 displays the
+    clean one-time "Allow WinBar to access your notifications?" prompt cleanly.
+    Replace Publisher CN with your code-signing certificate subject when packaging.
+  -->
+  <Identity
+    Name="WinBar.Desktop"
+    Publisher="CN=WinBarDev"
+    Version="3.0.0.0"
+    ProcessorArchitecture="x64" />
+
+  <Properties>
+    <DisplayName>WinBar</DisplayName>
+    <PublisherDisplayName>WinBar</PublisherDisplayName>
+    <Description>Lightweight macOS-style menu bar for Windows 11</Description>
+    <Logo>res\winbar-logo.png</Logo>
+    <uap10:AllowExternalContent>true</uap10:AllowExternalContent>
+  </Properties>
+
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.19041.0" MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+
+  <Resources>
+    <Resource Language="en-us" />
+  </Resources>
+
+  <Applications>
+    <Application Id="WinBarApp" Executable="winbar-native.exe" uap10:TrustLevel="mediumIL" uap10:RuntimeBehavior="win32App">
+      <uap:VisualElements
+        DisplayName="WinBar"
+        Description="WinBar Menu Bar"
+        BackgroundColor="transparent"
+        Square150x150Logo="res\winbar-logo.png"
+        Square44x44Logo="res\winbar-logo.png" />
+    </Application>
+  </Applications>
+
+  <Capabilities>
+    <rescap:Capability Name="runFullTrust" />
+    <uap3:Capability Name="userNotificationListener" />
+  </Capabilities>
+</Package>
+

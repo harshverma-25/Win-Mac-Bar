@@ -202,7 +202,12 @@ pub(super) fn draw_bt_page(
                 },
             )?;
             y += 20.0;
-            let max_rows = (((lh - 88.0 - y) / 48.0).floor().max(1.0) as usize).min(3);
+            let bot_limit = if state.status_message.is_some() {
+                lh - 98.0
+            } else {
+                lh - 80.0
+            };
+            let max_rows = (((bot_limit - y) / 48.0).floor().max(1.0) as usize).min(3);
             let shown = state.bt_nearby.len().min(max_rows);
             let card = Rect::new(12.0, y, lw - 24.0, shown as f32 * 48.0 + 8.0);
             draw_bento_card(dc, card, 14.0, false, false, tok)?;

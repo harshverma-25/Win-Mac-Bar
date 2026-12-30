@@ -32,18 +32,11 @@ impl UnifiedBarState {
             .anim
             .needs_tick(mode, self.spot_state.is_loading, open);
         if want && !self.spot_anim_active {
-            unsafe {
-                let _ = SetTimer(Some(self.bar_hwnd), TIMER_SPOT_ANIM, 16, None);
-            }
             self.spot_anim_active = true;
+            self.sync_master_anim_timer();
         } else if !want && self.spot_anim_active {
-            unsafe {
-                let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(
-                    Some(self.bar_hwnd),
-                    TIMER_SPOT_ANIM,
-                );
-            }
             self.spot_anim_active = false;
+            self.sync_master_anim_timer();
         }
     }
 
@@ -94,11 +87,13 @@ impl UnifiedBarState {
             &self.widget_notes_cache,
             3,
         ));
-        out.extend(crate::spotlight::sources::search_clipboard_history(
-            q,
-            &self.widget_clipboard,
-            3,
-        ));
+        if self.runtime.config().spotlight_clipboard {
+            out.extend(crate::spotlight::sources::search_clipboard_history(
+                q,
+                &self.widget_clipboard,
+                3,
+            ));
+        }
         out.sort_by(|a, b| {
             b.score
                 .partial_cmp(&a.score)
@@ -116,6 +111,8 @@ impl UnifiedBarState {
         if let Some(prev_cancel) = self.spot_cancel.take() {
             prev_cancel.store(true, std::sync::atomic::Ordering::Release);
         }
+        // Invalidate any in-flight older file search token immediately.
+        let _ = self.spot_state.requests.begin();
         unsafe {
             let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(
                 Some(self.bar_hwnd),
@@ -136,11 +133,12 @@ impl UnifiedBarState {
             self.sync_spot_anim_timer();
             return;
         }
-        let mut combined = search_sync(&q_trim, &self.spot_apps, true, None);
+        let conv = self.runtime.config().spotlight_conversions;
+        let mut combined = search_sync(&q_trim, &self.spot_apps, conv, None);
         self.merge_cross_widget_results(&q_trim, &mut combined);
         self.spot_state.results = combined;
         self.update_spot_preview_meta();
-        if q_trim.chars().count() >= 2 {
+        if self.runtime.config().spotlight_files && q_trim.chars().count() >= 2 {
             // Debounce filesystem walk by 110 ms so rapid typing never spawns thread storms.
             self.spot_pending_query = Some(q_trim);
             self.spot_state.is_loading = true;
@@ -195,9 +193,28 @@ impl UnifiedBarState {
                     self.spot_apps = apps;
                     if !self.spot_state.query.trim().is_empty() {
                         let q = self.spot_state.query.clone();
-                        let mut combined = search_sync(&q, &self.spot_apps, true, None);
+                        let existing_files: Vec<SpotlightResult> = self
+                            .spot_state
+                            .results
+                            .iter()
+                            .filter(|r| {
+                                matches!(r.kind, SpotlightKind::File | SpotlightKind::Folder)
+                            })
+                            .cloned()
+                            .collect();
+                        let conv = self.runtime.config().spotlight_conversions;
+                        let mut combined = search_sync(&q, &self.spot_apps, conv, None);
+                        combined.extend(existing_files);
                         self.merge_cross_widget_results(&q, &mut combined);
                         self.spot_state.results = combined;
+                        if !self.spot_state.results.is_empty() {
+                            self.spot_state.selected = self
+                                .spot_state
+                                .selected
+                                .min(self.spot_state.results.len() - 1);
+                        } else {
+                            self.spot_state.selected = 0;
+                        }
                         self.update_spot_preview_meta();
                         dirty = true;
                     }
@@ -217,6 +234,18 @@ impl UnifiedBarState {
                             .unwrap_or(std::cmp::Ordering::Equal)
                     });
                     self.spot_state.results.truncate(10);
+                    let mode = self.effective_motion_mode();
+                    if self.spot_state.results.is_empty() {
+                        self.spot_state.selected = 0;
+                    } else {
+                        self.spot_state.selected = self
+                            .spot_state
+                            .selected
+                            .min(self.spot_state.results.len() - 1);
+                    }
+                    self.spot_state
+                        .anim
+                        .set_selection_index(self.spot_state.selected, mode);
                     self.update_spot_preview_meta();
                     self.sync_spot_anim_timer();
                     dirty = true;
@@ -227,6 +256,10 @@ impl UnifiedBarState {
     }
 
     pub(super) fn spawn_spot_recents_load(&mut self) {
+        if !self.runtime.config().spotlight_recents {
+            self.spot_state.recent_launches.clear();
+            return;
+        }
         let dir = self.runtime.data_dir.clone();
         let tx = self.widget_tx.clone();
         let hwnd_raw = self.bar_hwnd.0 as isize;
@@ -328,13 +361,17 @@ impl UnifiedBarState {
             | SpotlightKind::File
             | SpotlightKind::Folder
             | SpotlightKind::Shelf => {
-                record_recent_launch(&self.runtime.data_dir, &item);
-                self.spot_state.recent_launches = load_recent_launches(&self.runtime.data_dir);
+                if self.runtime.config().spotlight_recents {
+                    record_recent_launch(&self.runtime.data_dir, &item);
+                    self.spot_state.recent_launches = load_recent_launches(&self.runtime.data_dir);
+                }
                 let _ = open_shell_target(&item.target);
             }
             SpotlightKind::Web => {
-                record_recent_launch(&self.runtime.data_dir, &item);
-                self.spot_state.recent_launches = load_recent_launches(&self.runtime.data_dir);
+                if self.runtime.config().spotlight_recents {
+                    record_recent_launch(&self.runtime.data_dir, &item);
+                    self.spot_state.recent_launches = load_recent_launches(&self.runtime.data_dir);
+                }
                 let _ = open_shell_target(&item.target);
             }
             SpotlightKind::Note => {

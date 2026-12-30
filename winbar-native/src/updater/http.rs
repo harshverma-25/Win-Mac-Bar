@@ -5,14 +5,17 @@
 
 use std::ffi::c_void;
 
+#[cfg(test)]
 use serde_json::Value;
 
+#[cfg(test)]
+use crate::updater::validate_download_url;
 use crate::updater::verify::{
     embedded_public_key_b64, manifest_signed_text, verify_with_embedded_key,
 };
 use crate::updater::{
-    GITHUB_RELEASES_API, UpdateManifest, feed_url, is_newer_version, parse_sha256_digest,
-    validate_download_url, validate_download_url_allow_loopback,
+    UpdateManifest, feed_url, is_newer_version, parse_sha256_digest,
+    validate_download_url_allow_loopback,
 };
 
 const MAX_BODY_BYTES: usize = 256 * 1024;
@@ -38,6 +41,7 @@ pub enum UpdateCheckOutcome {
 }
 
 /// Parses GitHub Releases JSON safely and validates any `.exe` asset URL & digest.
+#[cfg(test)]
 pub fn parse_github_release_json(body: &str, current_version: &str) -> UpdateCheckOutcome {
     let val: Value = match serde_json::from_str(body) {
         Ok(v) => v,
@@ -61,7 +65,7 @@ pub fn parse_github_release_json(body: &str, current_version: &str) -> UpdateChe
     let html_url = val
         .get("html_url")
         .and_then(Value::as_str)
-        .unwrap_or("https://github.com/harshverma-25/Win-Mac-Bar/releases")
+        .unwrap_or("https://github.com/harshverma-25/infinity-bar/releases")
         .to_owned();
 
     let mut asset_url = None;
@@ -140,19 +144,32 @@ pub fn parse_signed_manifest_json(
     };
 
     let mut verified_sig = false;
-    if !manifest.signature.trim().is_empty() && embedded_public_key_b64().is_some() {
+    if require_sig {
+        let Some(_key) = embedded_public_key_b64() else {
+            // Fail closed in production when no signing key is configured (UPD-01).
+            return UpdateCheckOutcome::Error(
+                "Update signing key is not configured — refusing unsigned manifest".to_owned(),
+            );
+        };
+        if manifest.signature.trim().is_empty() {
+            return UpdateCheckOutcome::Error("Unsigned update manifest rejected".to_owned());
+        }
         let msg = manifest_signed_text(clean_ver, manifest.size, &sha_norm, manifest.url.trim());
         if let Err(e) = verify_with_embedded_key(msg.as_bytes(), &manifest.signature) {
             return UpdateCheckOutcome::Error(e);
         }
         verified_sig = true;
-    } else if require_sig && embedded_public_key_b64().is_some() {
-        return UpdateCheckOutcome::Error("Unsigned update manifest rejected".to_owned());
+    } else if !manifest.signature.trim().is_empty() && embedded_public_key_b64().is_some() {
+        let msg = manifest_signed_text(clean_ver, manifest.size, &sha_norm, manifest.url.trim());
+        if let Err(e) = verify_with_embedded_key(msg.as_bytes(), &manifest.signature) {
+            return UpdateCheckOutcome::Error(e);
+        }
+        verified_sig = true;
     }
 
     UpdateCheckOutcome::Available {
         latest_tag: format!("v{clean_ver}"),
-        html_url: "https://github.com/harshverma-25/Win-Mac-Bar/releases/latest".to_owned(),
+        html_url: "https://github.com/harshverma-25/infinity-bar/releases/latest".to_owned(),
         asset_url: Some(chosen_url.to_owned()),
         asset_size: manifest.size,
         asset_sha256: Some(sha_norm),
@@ -202,6 +219,14 @@ unsafe extern "system" {
         context: usize,
     ) -> i32;
     fn WinHttpReceiveResponse(request: *mut c_void, reserved: *mut c_void) -> i32;
+    fn WinHttpQueryHeaders(
+        request: *mut c_void,
+        info_level: u32,
+        name: *const u16,
+        buffer: *mut c_void,
+        buffer_len: *mut u32,
+        index: *mut u32,
+    ) -> i32;
     fn WinHttpQueryDataAvailable(request: *mut c_void, bytes_avail: *mut u32) -> i32;
     fn WinHttpReadData(
         request: *mut c_void,
@@ -216,18 +241,13 @@ fn wide_z(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// Checks static `update.json` first (supports `WINBAR_UPDATE_FEED`), falling back to GitHub API.
+/// Checks static signed `update.json` (supports `WINBAR_UPDATE_FEED`).
+/// Never falls back to unsigned GitHub API assets for installable updates (UPD-02).
 pub fn check_latest_release_https(current_version: &str) -> UpdateCheckOutcome {
     let manifest_url = feed_url();
-    if let Ok(body) = fetch_bounded_text(&manifest_url) {
-        let is_loopback = manifest_url.starts_with("http://127.0.0.1");
-        let parsed = parse_signed_manifest_json(&body, current_version, !is_loopback);
-        if !matches!(parsed, UpdateCheckOutcome::Error(_)) || is_loopback {
-            return parsed;
-        }
-    }
-    match fetch_bounded_text(GITHUB_RELEASES_API) {
-        Ok(body) => parse_github_release_json(&body, current_version),
+    let is_loopback = manifest_url.starts_with("http://127.0.0.1");
+    match fetch_bounded_text(&manifest_url) {
+        Ok(body) => parse_signed_manifest_json(&body, current_version, !is_loopback),
         Err(e) => UpdateCheckOutcome::Error(e),
     }
 }
@@ -241,7 +261,7 @@ fn fetch_bounded_text(url: &str) -> Result<String, String> {
         return Err("Non-HTTPS update URL forbidden".to_owned());
     }
 
-    let ua = wide_z("WinBar-V3");
+    let ua = wide_z("InfinityBar");
     let host_w = wide_z(&host);
     let verb = wide_z("GET");
     let path_w = wide_z(&path);
@@ -316,14 +336,44 @@ fn fetch_bounded_text(url: &str) -> Result<String, String> {
         return Err("Could not reach update feed (offline?)".to_owned());
     }
 
+    // Verify HTTP 2xx status code before reading JSON body (UPD-10).
+    const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
+    const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
+    let mut status_code: u32 = 0;
+    let mut status_sz: u32 = std::mem::size_of::<u32>() as u32;
+    let got_status = unsafe {
+        WinHttpQueryHeaders(
+            h_req,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            std::ptr::null(),
+            (&mut status_code as *mut u32).cast(),
+            &mut status_sz,
+            std::ptr::null_mut(),
+        )
+    };
+    if got_status != 0 && !(200..300).contains(&status_code) {
+        unsafe {
+            let _ = WinHttpCloseHandle(h_req);
+            let _ = WinHttpCloseHandle(h_conn);
+            let _ = WinHttpCloseHandle(h_session);
+        }
+        return Err(format!("Update feed returned HTTP {status_code}"));
+    }
+
     let mut body = Vec::new();
+    let mut overflow = false;
     loop {
         let mut avail = 0u32;
         if unsafe { WinHttpQueryDataAvailable(h_req, &mut avail) } == 0 || avail == 0 {
             break;
         }
+        if body.len() >= MAX_BODY_BYTES {
+            overflow = true;
+            break;
+        }
         let to_read = (avail as usize).min(MAX_BODY_BYTES.saturating_sub(body.len()));
         if to_read == 0 {
+            overflow = true;
             break;
         }
         let start = body.len();
@@ -349,6 +399,9 @@ fn fetch_bounded_text(url: &str) -> Result<String, String> {
         let _ = WinHttpCloseHandle(h_session);
     }
 
+    if overflow {
+        return Err("Update feed response exceeded maximum size".to_owned());
+    }
     Ok(String::from_utf8_lossy(&body).into_owned())
 }
 

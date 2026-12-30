@@ -3,6 +3,36 @@
 use super::window_proc::bar_wnd_proc;
 use super::*;
 
+pub(super) fn register_spotlight_hotkey(
+    hwnd: HWND,
+    pref: crate::config::schema::SpotlightHotkey,
+) -> (bool, &'static str, Option<String>) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
+    };
+    let (mod_key, hk_label) = match pref {
+        crate::config::schema::SpotlightHotkey::AltSpace => (MOD_ALT, "Alt+Space"),
+        crate::config::schema::SpotlightHotkey::CtrlSpace => (MOD_CONTROL, "Ctrl+Space"),
+    };
+    unsafe {
+        let _ = UnregisterHotKey(Some(hwnd), HOTKEY_SPOTLIGHT_ID);
+    }
+    if unsafe {
+        RegisterHotKey(
+            Some(hwnd),
+            HOTKEY_SPOTLIGHT_ID,
+            HOT_KEY_MODIFIERS(mod_key.0 | MOD_NOREPEAT.0),
+            VK_SPACE,
+        )
+    }
+    .is_ok()
+    {
+        (true, hk_label, None)
+    } else {
+        (false, hk_label, Some(format!("{hk_label} already in use")))
+    }
+}
+
 /// Runs the real unified WinBar V3 Top Menu Bar (default production entry point).
 pub fn run_winbar(data_dir: std::path::PathBuf, opts: WinBarOptions) -> Result<i32> {
     let startup_t0 = Instant::now();
@@ -144,33 +174,19 @@ pub fn run_winbar(data_dir: std::path::PathBuf, opts: WinBarOptions) -> Result<i
     let mut spot_hotkey_registered = false;
     let mut spot_state = SpotlightState::default();
     if !opts.safe_mode && !opts.disable_tray {
-        use windows::Win32::UI::Input::KeyboardAndMouse::{
-            HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey,
-        };
-        let (mod_key, hk_label) = match runtime.config().spotlight_hotkey {
-            crate::config::schema::SpotlightHotkey::AltSpace => (MOD_ALT, "Alt+Space"),
-            crate::config::schema::SpotlightHotkey::CtrlSpace => (MOD_CONTROL, "Ctrl+Space"),
-        };
+        let (ok, hk_label, conflict) =
+            register_spotlight_hotkey(hwnd, runtime.config().spotlight_hotkey);
         spot_state.hotkey_label = hk_label.to_owned();
-        if unsafe {
-            RegisterHotKey(
-                Some(hwnd),
-                HOTKEY_SPOTLIGHT_ID,
-                HOT_KEY_MODIFIERS(mod_key.0 | MOD_NOREPEAT.0),
-                VK_SPACE,
-            )
-        }
-        .is_ok()
-        {
-            spot_hotkey_registered = true;
-        } else {
-            spot_state.hotkey_conflict = Some(format!("{hk_label} already in use"));
+        spot_hotkey_registered = ok;
+        if conflict.is_some() {
+            spot_state.hotkey_conflict = conflict;
             tracing::info!(
                 hotkey = hk_label,
                 "Spotlight hotkey already registered; continuing cleanly"
             );
         }
     }
+    let taskbar_created_msg = crate::window::tray::taskbar_created_msg();
     let mut initial_cc = ControlCenterState::default();
     if let Some(ref p) = opts.cc_page {
         initial_cc.page = match p.trim().to_ascii_lowercase().as_str() {
@@ -180,6 +196,7 @@ pub fn run_winbar(data_dir: std::path::PathBuf, opts: WinBarOptions) -> Result<i
             _ => ControlCenterPage::Main,
         };
     }
+    let user_avatar_bytes = crate::widgets::user::load_windows_avatar_bytes();
     let auto_open_mode = opts.open_popup.is_some() || opts.smoke_close_ms.is_some();
 
     let mut initial_clip = ClipboardHistory::default();
@@ -191,6 +208,10 @@ pub fn run_winbar(data_dir: std::path::PathBuf, opts: WinBarOptions) -> Result<i
         host,
         _appbar: appbar,
         _tray: tray,
+        disable_appbar: opts.disable_appbar,
+        disable_tray: opts.disable_tray,
+        safe_mode: opts.safe_mode,
+        taskbar_created_msg,
         bar_hwnd: hwnd,
         bar_height: bar_h_dip,
         window_height: win_h_dip,
@@ -205,9 +226,14 @@ pub fn run_winbar(data_dir: std::path::PathBuf, opts: WinBarOptions) -> Result<i
         hovered: None,
         bar_cursor: crate::ui::CursorKind::Arrow,
         hits: Vec::new(),
+        bar_drag: None,
+        user_avatar_bytes,
+        user_spin_t: 1.0,
         popups: PopupManager::default(),
         popup_hwnd: None,
         popup_host: None,
+        popup_closing: false,
+        anim_frame_interval_ms: 0,
         popup_w_dip: CC_POPUP_W_DIP,
         popup_h_dip: CC_POPUP_H_DIP,
         cc_state: initial_cc,
@@ -287,7 +313,10 @@ pub fn run_winbar(data_dir: std::path::PathBuf, opts: WinBarOptions) -> Result<i
         bar_anim_active: false,
         last_audio_state: None,
         widget_drives_cache: Vec::new(),
-        widget_drives_tick: 0,
+        geometry_cache: None,
+        widget_load_generation: 0,
+        capture_loading: false,
+        widget_drives_last_refresh: None,
         widget_notes_cache: NotesState::default(),
         widget_shelf: crate::widgets::shelf::ShelfState::default(),
         notes_hovered: None,
@@ -296,6 +325,10 @@ pub fn run_winbar(data_dir: std::path::PathBuf, opts: WinBarOptions) -> Result<i
         notif_state: crate::widgets::notifications::NotificationsState::default(),
         notif_anim: crate::widgets::notifications_anim::NotificationsAnimState::default(),
         notif_anim_active: false,
+        toast_hwnd: None,
+        toast_host: None,
+        toast_hovered: false,
+        toast_x_hovered: false,
         pending_shelf_drag: None,
         notes_edit_hwnd: None,
         widget_weather_cache: None,
@@ -427,6 +460,57 @@ pub fn run_winbar(data_dir: std::path::PathBuf, opts: WinBarOptions) -> Result<i
     }
     if let Some(ref page_raw) = opts.open_settings {
         st.open_settings_window(SettingsPage::parse(page_raw));
+    }
+
+    if !opts.safe_mode && !opts.disable_tray && st.runtime.config().auto_check_updates {
+        let state_path = st.runtime.data_dir.join("update_state.json");
+        let _ = thread::Builder::new()
+            .name("winbar-v3-auto-update".to_owned())
+            .spawn(move || {
+                thread::sleep(std::time::Duration::from_secs(4));
+                let mut u_state = crate::updater::UpdateCheckState::load(&state_path);
+                let now_sec = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs_f64())
+                    .unwrap_or(0.0);
+                // Respect the 6-hour auto-check cadence (UPD-06); allow retry on clock rollback.
+                if u_state.last_check > 0.0
+                    && now_sec >= u_state.last_check
+                    && !u_state.should_auto_check(now_sec)
+                {
+                    tracing::debug!("Auto-update check skipped (within 6h interval)");
+                    return;
+                }
+                let out =
+                    crate::updater::http::check_latest_release_https(env!("CARGO_PKG_VERSION"));
+                match out {
+                    crate::updater::http::UpdateCheckOutcome::Available { latest_tag, .. } => {
+                        if u_state.skipped_version != latest_tag {
+                            tracing::info!(
+                                latest = %latest_tag,
+                                current = env!("CARGO_PKG_VERSION"),
+                                "WinBar update available — open Settings > Updates & About"
+                            );
+                        }
+                        u_state.last_check = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs_f64())
+                            .unwrap_or(0.0);
+                        let _ = u_state.save(&state_path);
+                    }
+                    crate::updater::http::UpdateCheckOutcome::UpToDate { latest_tag, .. } => {
+                        tracing::debug!(latest = %latest_tag, "WinBar is up to date");
+                        u_state.last_check = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs_f64())
+                            .unwrap_or(0.0);
+                        let _ = u_state.save(&state_path);
+                    }
+                    crate::updater::http::UpdateCheckOutcome::Error(err) => {
+                        tracing::debug!(error = %err, "Background auto-update check skipped");
+                    }
+                }
+            });
     }
 
     tracing::info!(

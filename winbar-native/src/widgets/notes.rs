@@ -96,8 +96,12 @@ impl NotesState {
         } else {
             path.to_path_buf()
         };
-        if let Ok(raw) = fs::read_to_string(&json_path)
-            && let Ok(mut st) = serde_json::from_str::<Self>(&raw)
+        let try_parse = |p: &Path| -> Option<Self> {
+            let raw = fs::read_to_string(p).ok()?;
+            serde_json::from_str::<Self>(&raw).ok()
+        };
+        if let Some(mut st) =
+            try_parse(&json_path).or_else(|| try_parse(&json_path.with_extension("json.bak")))
         {
             if st.notes.is_empty() {
                 st = Self::default();

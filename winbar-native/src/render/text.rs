@@ -51,6 +51,8 @@ struct FormatKey {
 pub struct TextRenderer {
     factory: IDWriteFactory,
     formats: HashMap<FormatKey, IDWriteTextFormat>,
+    widths: HashMap<(String, FormatKey), f32>,
+    utf16_scratch: Vec<u16>,
     format_order: VecDeque<FormatKey>,
     font_family_override: Option<String>,
     font_scale: f32,
@@ -70,6 +72,8 @@ impl TextRenderer {
         Self {
             factory,
             formats: HashMap::new(),
+            widths: HashMap::new(),
+            utf16_scratch: Vec::new(),
             format_order: VecDeque::new(),
             font_family_override: None,
             font_scale: 1.0,
@@ -209,11 +213,12 @@ impl TextRenderer {
         centered: bool,
     ) -> Result<()> {
         let fmt = self.get_format_weighted(family, size_dip, weight, centered)?;
-        let wide: Vec<u16> = text.encode_utf16().collect();
+        self.utf16_scratch.clear();
+        self.utf16_scratch.extend(text.encode_utf16());
         unsafe {
             dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             dc.DrawText(
-                &wide,
+                &self.utf16_scratch,
                 &fmt,
                 &rect,
                 brush,
@@ -229,6 +234,23 @@ impl TextRenderer {
         if text.is_empty() {
             return 0.0;
         }
+        let (family, size) = self.resolve_family_and_size(style.family, style.size_dip);
+        let key = (
+            text.to_owned(),
+            FormatKey {
+                family,
+                size_tenths: (size * 10.0).round() as u32,
+                weight: if style.semibold {
+                    FontWeight::SemiBold
+                } else {
+                    FontWeight::Regular
+                },
+                centered: style.centered,
+            },
+        );
+        if let Some(width) = self.widths.get(&key) {
+            return *width;
+        }
         let Ok(fmt) = self.get_format(style) else {
             return text.chars().count() as f32 * style.size_dip * 0.56;
         };
@@ -239,7 +261,12 @@ impl TextRenderer {
         };
         let mut metrics = windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
         if unsafe { layout.GetMetrics(&mut metrics) }.is_ok() {
-            metrics.widthIncludingTrailingWhitespace.max(0.0)
+            let width = metrics.widthIncludingTrailingWhitespace.max(0.0);
+            if self.widths.len() >= 512 {
+                self.widths.clear();
+            }
+            self.widths.insert(key, width);
+            width
         } else {
             text.chars().count() as f32 * style.size_dip * 0.56
         }
@@ -247,6 +274,7 @@ impl TextRenderer {
 
     /// Clears cached DirectWrite formats (e.g. on device reset).
     pub fn clear(&mut self) {
+        self.widths.clear();
         self.formats.clear();
         self.format_order.clear();
     }

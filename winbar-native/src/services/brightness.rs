@@ -16,7 +16,7 @@ use windows::Win32::System::Variant::{
 };
 use windows::Win32::System::Wmi::{
     IWbemClassObject, IWbemLocator, IWbemServices, WBEM_FLAG_FORWARD_ONLY,
-    WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_INFINITE, WbemLocator,
+    WBEM_FLAG_RETURN_IMMEDIATELY, WbemLocator,
 };
 use windows::core::BSTR;
 
@@ -283,8 +283,7 @@ fn set_wmi_brightness(svc_slot: &mut Option<IWbemServices>, target: u8) -> Servi
     };
     let mut objs = [None];
     let mut returned = 0u32;
-    if unsafe { enumerator.Next(WBEM_INFINITE, &mut objs, &mut returned) }.is_err() || returned == 0
-    {
+    if unsafe { enumerator.Next(3000, &mut objs, &mut returned) }.is_err() || returned == 0 {
         return ServiceOutcome::Unavailable(
             "Display does not support brightness control".to_owned(),
         );
@@ -448,8 +447,7 @@ fn query_wmi_brightness(svc_slot: &mut Option<IWbemServices>) -> ServiceOutcome<
 
     let mut objs = [None];
     let mut returned = 0u32;
-    if unsafe { enumerator.Next(WBEM_INFINITE, &mut objs, &mut returned) }.is_err() || returned == 0
-    {
+    if unsafe { enumerator.Next(3000, &mut objs, &mut returned) }.is_err() || returned == 0 {
         return ServiceOutcome::Unavailable("Display does not report WMI brightness".to_owned());
     }
     let Some(obj) = objs[0].as_ref() else {
@@ -471,6 +469,9 @@ fn query_wmi_brightness(svc_slot: &mut Option<IWbemServices>) -> ServiceOutcome<
             _ => None,
         }
     };
+    unsafe {
+        let _ = windows::Win32::System::Variant::VariantClear(&mut var);
+    }
     match raw_val {
         Some(v) => ServiceOutcome::Success(v.clamp(0, 100) as u8),
         None => ServiceOutcome::Failure {

@@ -42,6 +42,7 @@ impl SettingsHostState {
         let text = &mut self.text;
         let state = &self.state;
         let hovered_action = self.hovered_action.as_ref();
+        let focused_action = self.focused_action.as_ref();
         let mut frame = None;
         self.host.draw_content(dpi, |dc, _w, _h| {
             frame = Some(draw_settings_window(
@@ -52,6 +53,7 @@ impl SettingsHostState {
                 lh,
                 state,
                 hovered_action,
+                focused_action,
                 &tok,
             )?);
             Ok(())
@@ -69,14 +71,38 @@ impl SettingsHostState {
 
     pub(super) fn persist_and_notify(&mut self) {
         let cfg_path = self.data_dir.join("config.json");
-        if let Err(err) = self.state.save_to(&cfg_path) {
-            tracing::warn!(error = %err, "Settings save failed");
-            self.state.save_status = Some(format!("Save error: {err}"));
-        }
-        if let Some(target) = self.notify_hwnd {
-            unsafe {
-                let _ = PostMessageW(Some(target), WM_APP_SETTINGS_CHANGED, WPARAM(0), LPARAM(0));
+        match self.state.save_to(&cfg_path) {
+            Ok(()) => {
+                self.state.save_failed = false;
+                self.state.backup_exists = self.data_dir.join("config.json.bak").exists();
+                if let Some(target) = self.notify_hwnd {
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(target),
+                            WM_APP_SETTINGS_CHANGED,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
             }
+            Err(err) => {
+                tracing::warn!(error = %err, "Settings save failed");
+                self.state.save_failed = true;
+                self.state.save_status = Some(format!("Save failed: {err}"));
+            }
+        }
+    }
+
+    pub(super) fn current_slider_ratio(&self, id: SliderId) -> f32 {
+        match id {
+            SliderId::BarHeight => (self.state.config.bar_height.clamp(24, 40) - 24) as f32 / 16.0,
+            SliderId::ItemSpacing => self.state.config.item_spacing.clamp(0, 12) as f32 / 12.0,
+            SliderId::BarOpacity => {
+                ((self.state.config.bar_opacity * 100.0).clamp(15.0, 100.0) as f32 - 15.0) / 85.0
+            }
+            SliderId::BlurStrength => self.state.config.blur_strength.clamp(0, 100) as f32 / 100.0,
+            SliderId::CornerRadius => self.state.config.corner_radius.clamp(0, 16) as f32 / 16.0,
         }
     }
 
@@ -106,18 +132,10 @@ impl SettingsHostState {
             }
             SliderId::CornerRadius => {
                 let prev = self.state.config.corner_radius;
+                let prev_style = self.state.config.corner_style;
                 self.state.config.corner_radius = val;
-                prev != val
-            }
-            SliderId::TaskbarPillRadius => {
-                let prev = self.state.config.taskbar_pill_radius;
-                self.state.config.taskbar_pill_radius = val;
-                prev != val
-            }
-            SliderId::TaskbarPillPadding => {
-                let prev = self.state.config.taskbar_pill_padding;
-                self.state.config.taskbar_pill_padding = val;
-                prev != val
+                self.state.config.corner_style = crate::config::schema::CornerStyle::Rounded;
+                prev != val || prev_style != crate::config::schema::CornerStyle::Rounded
             }
         };
         if changed {
@@ -192,17 +210,22 @@ impl SettingsHostState {
                 self.state.selected_widget = Some(id);
             }
             SettingsAction::StartDragWidget(id) => {
-                let side = if self.state.config.layout.left.iter().any(|w| w == id) {
-                    WidgetSide::Left
+                let (side, cur_idx) = if let Some(i) =
+                    self.state.config.layout.left.iter().position(|w| w == id)
+                {
+                    (WidgetSide::Left, i)
+                } else if let Some(i) = self.state.config.layout.right.iter().position(|w| w == id)
+                {
+                    (WidgetSide::Right, i)
                 } else {
-                    WidgetSide::Right
+                    (WidgetSide::Right, 0)
                 };
                 self.state.selected_widget = Some(id);
                 self.state.drag = Some(DragState {
                     id,
                     curr_y: click_y,
                     target_side: side,
-                    target_index: 0,
+                    target_index: cur_idx,
                 });
                 unsafe {
                     let _ = SetCapture(hwnd);
@@ -211,71 +234,37 @@ impl SettingsHostState {
             SettingsAction::Undo => {
                 dirty = self.state.undo();
             }
+            SettingsAction::UndoFullReset => {
+                dirty = self.state.undo_full_reset();
+            }
+            SettingsAction::RetrySave => {
+                self.persist_and_notify();
+                let _ = self.render();
+                return;
+            }
+            SettingsAction::ResetLayout => {
+                self.state.reset_layout_defaults();
+                dirty = true;
+            }
             SettingsAction::RestoreDefaults => {
-                self.state.restore_defaults();
-                dirty = true;
-            }
-            // Taskbar (config stored; live HKCU/UIA shell integration arrives in R7)
-            SettingsAction::ToggleTaskbarRestore => {
-                self.state.config.taskbar_restore_on_exit =
-                    !self.state.config.taskbar_restore_on_exit;
-                dirty = true;
-            }
-            SettingsAction::SetTaskbarAlignment(val) => {
-                if self.state.extra_str("taskbar_alignment", "Center") != val {
-                    self.state.set_extra_str("taskbar_alignment", val);
+                let body = HSTRING::from(
+                    "This resets all Infinity Bar preferences — layout, appearance, music, calendar, clipboard, search, and update settings — to defaults.\n\nYour 'Start with Windows' setting and saved backups will not be changed.\n\nRestore defaults now?",
+                );
+                let title = HSTRING::from("Restore Default Settings");
+                let answer = unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::MessageBoxW(
+                        Some(hwnd),
+                        &body,
+                        &title,
+                        windows::Win32::UI::WindowsAndMessaging::MB_YESNO
+                            | windows::Win32::UI::WindowsAndMessaging::MB_ICONWARNING
+                            | windows::Win32::UI::WindowsAndMessaging::MB_DEFBUTTON2,
+                    )
+                };
+                if answer == windows::Win32::UI::WindowsAndMessaging::IDYES {
+                    self.state.restore_defaults();
                     dirty = true;
                 }
-            }
-            SettingsAction::CycleTaskbarSize => {
-                let next = match self.state.extra_str("taskbar_size", "Normal").as_str() {
-                    "Small" => "Normal",
-                    "Normal" => "Large",
-                    _ => "Small",
-                };
-                self.state.set_extra_str("taskbar_size", next);
-                dirty = true;
-            }
-            SettingsAction::ToggleTaskbarAutoHide => {
-                let cur = self.state.extra_bool("taskbar_auto_hide", true);
-                self.state.set_extra_bool("taskbar_auto_hide", !cur);
-                dirty = true;
-            }
-            SettingsAction::CycleTaskbarSearch => {
-                let next = match self
-                    .state
-                    .extra_str("taskbar_search_mode", "Full box")
-                    .as_str()
-                {
-                    "Full box" => "Icon & label",
-                    "Icon & label" => "Icon only",
-                    "Icon only" => "Hide",
-                    _ => "Full box",
-                };
-                self.state.set_extra_str("taskbar_search_mode", next);
-                dirty = true;
-            }
-            SettingsAction::CycleTaskbarCombine => {
-                let next = match self.state.extra_str("taskbar_combine", "Always").as_str() {
-                    "Always" => "When full",
-                    "When full" => "Never",
-                    _ => "Always",
-                };
-                self.state.set_extra_str("taskbar_combine", next);
-                dirty = true;
-            }
-            SettingsAction::CycleTaskbarTrimMode => {
-                let next = match self
-                    .state
-                    .extra_str("taskbar_trim_mode", "Floating pill (Apps only)")
-                    .as_str()
-                {
-                    "Floating pill (Apps only)" => "Docked full width",
-                    "Docked full width" => "Off",
-                    _ => "Floating pill (Apps only)",
-                };
-                self.state.set_extra_str("taskbar_trim_mode", next);
-                dirty = true;
             }
             // Appearance
             SettingsAction::SetThemeMode(m) => {
@@ -291,6 +280,12 @@ impl SettingsHostState {
             SettingsAction::SetBarStyle(s) => {
                 if self.state.config.bar_style != s {
                     self.state.config.bar_style = s;
+                    dirty = true;
+                }
+            }
+            SettingsAction::SetDisplayMonitor(key) => {
+                if !self.state.config.display_target.eq_ignore_ascii_case(&key) {
+                    self.state.config.display_target = key;
                     dirty = true;
                 }
             }
@@ -313,21 +308,14 @@ impl SettingsHostState {
                 self.state.config.popup_blur = !self.state.config.popup_blur;
                 dirty = true;
             }
-            SettingsAction::ToggleReduceMotion => {
-                self.state.config.motion_mode =
-                    if self.state.config.motion_mode == MotionPref::Reduced {
-                        MotionPref::Expressive
-                    } else {
-                        MotionPref::Reduced
-                    };
-                dirty = true;
+            SettingsAction::SetMotionPref(mp) => {
+                if self.state.config.motion_mode != mp {
+                    self.state.config.motion_mode = mp;
+                    dirty = true;
+                }
             }
             SettingsAction::ToggleAdvancedAppearance => {
                 self.state.show_advanced_appearance = !self.state.show_advanced_appearance;
-            }
-            SettingsAction::ToggleAdaptiveContrast => {
-                self.state.config.adaptive_contrast = !self.state.config.adaptive_contrast;
-                dirty = true;
             }
             SettingsAction::ToggleReactiveMediaTint => {
                 self.state.config.reactive_media_tint = !self.state.config.reactive_media_tint;
@@ -404,21 +392,20 @@ impl SettingsHostState {
                 }
             }
             SettingsAction::AddMusicFolder => {
-                let default_music = std::env::var("USERPROFILE")
-                    .map(|p| format!("{p}\\Music"))
-                    .unwrap_or_else(|_| "C:\\Music".to_owned());
-                if !self
-                    .state
-                    .config
-                    .music_folders
-                    .iter()
-                    .any(|f| f.eq_ignore_ascii_case(&default_music))
-                {
-                    self.state.config.music_folders.push(default_music);
-                    self.state.save_status = Some("Added Music folder".to_owned());
-                    dirty = true;
-                } else {
-                    self.state.save_status = Some("Default Music folder already listed".to_owned());
+                if let Some(folder) = pick_folder_dialog(hwnd, "Choose a Music Folder") {
+                    if !self
+                        .state
+                        .config
+                        .music_folders
+                        .iter()
+                        .any(|f| f.eq_ignore_ascii_case(&folder))
+                    {
+                        self.state.config.music_folders.push(folder);
+                        self.state.save_status = Some("Added Music folder".to_owned());
+                        dirty = true;
+                    } else {
+                        self.state.save_status = Some("Folder already listed".to_owned());
+                    }
                 }
             }
             SettingsAction::RemoveMusicFolder(idx) => {
@@ -454,6 +441,11 @@ impl SettingsHostState {
                 dirty = true;
             }
             // General
+            SettingsAction::ToggleWinBarBanners => {
+                let cur = self.state.extra_bool("show_notif_banners", true);
+                self.state.set_extra_bool("show_notif_banners", !cur);
+                dirty = true;
+            }
             SettingsAction::ToggleReserveSpace => {
                 self.state.config.reserve_screen_space = !self.state.config.reserve_screen_space;
                 dirty = true;
@@ -463,9 +455,22 @@ impl SettingsHostState {
                 dirty = true;
             }
             SettingsAction::ToggleLaunchAtLogin => {
-                let cur = self.state.extra_bool("launch_at_login", false);
-                self.state.set_extra_bool("launch_at_login", !cur);
-                dirty = true;
+                let target = !is_launch_at_login_enabled();
+                match set_launch_at_login(target) {
+                    Ok(()) => {
+                        self.state.launch_at_login = target;
+                        self.state.set_extra_bool("launch_at_login", target);
+                        self.state.save_status = Some(if target {
+                            "Starts with Windows".to_owned()
+                        } else {
+                            "Removed from startup".to_owned()
+                        });
+                        dirty = true;
+                    }
+                    Err(e) => {
+                        self.state.save_status = Some(format!("Startup update failed: {e}"));
+                    }
+                }
             }
             SettingsAction::OpenConfigFolder => {
                 open_path_shell(&self.data_dir);
@@ -482,29 +487,88 @@ impl SettingsHostState {
                 let dst = self
                     .data_dir
                     .join("backups")
-                    .join(format!("config-export-{ts}.json"));
+                    .join(format!("config-backup-{ts}.json"));
                 match serde_json::to_string_pretty(&self.state.config)
                     .map_err(|e| e.to_string())
                     .and_then(|j| atomic_write_text(&dst, &j, false).map_err(|e| e.to_string()))
                 {
                     Ok(()) => {
-                        self.state.save_status = Some(format!("Exported config-export-{ts}.json"));
+                        self.state.last_backup_path = Some(dst.display().to_string());
+                        self.state.save_status = Some(format!("Backup: config-backup-{ts}.json"));
                     }
                     Err(e) => {
-                        self.state.save_status = Some(format!("Export failed: {e}"));
+                        self.state.save_status = Some(format!("Backup failed: {e}"));
+                    }
+                }
+            }
+            SettingsAction::RestoreBackup => {
+                let bak = self.data_dir.join("config.json.bak");
+                if !bak.exists() {
+                    self.state.backup_exists = false;
+                    self.state.save_status = Some("No backup file found".to_owned());
+                    let _ = self.render();
+                    return;
+                }
+                match std::fs::read_to_string(&bak) {
+                    Ok(raw) => {
+                        let parsed = crate::config::migrate::parse_and_migrate(&raw)
+                            .map(|(cfg, _)| cfg)
+                            .or_else(|_| {
+                                serde_json::from_str::<WinBarConfig>(&raw)
+                                    .map_err(|e| e.to_string())
+                            });
+                        match parsed {
+                            Ok(cfg) => {
+                                self.state.push_full_undo();
+                                self.state.config = cfg;
+                                self.state.save_status =
+                                    Some("Restored config.json.bak".to_owned());
+                                dirty = true;
+                            }
+                            Err(e) => {
+                                self.state.save_status = Some(format!("Invalid backup: {e}"));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        self.state.save_status = Some(format!("Could not read backup: {e}"));
                     }
                 }
             }
             SettingsAction::ImportConfig => {
-                let bak = self.data_dir.join("config.json.bak");
-                if let Ok(raw) = std::fs::read_to_string(&bak)
-                    && let Ok(parsed) = serde_json::from_str::<WinBarConfig>(&raw)
-                {
-                    self.state.config = parsed;
-                    self.state.save_status = Some("Restored from config.json.bak".to_owned());
-                    dirty = true;
-                } else {
-                    self.state.save_status = Some("No config.json.bak found".to_owned());
+                let Some(path) = pick_json_file_dialog(hwnd, "Import Infinity Bar Configuration")
+                else {
+                    self.state.save_status = Some("Import cancelled".to_owned());
+                    let _ = self.render();
+                    return;
+                };
+                match std::fs::read_to_string(&path) {
+                    Ok(raw) => {
+                        let parsed = crate::config::migrate::parse_and_migrate(&raw)
+                            .map(|(cfg, _)| cfg)
+                            .or_else(|_| {
+                                serde_json::from_str::<WinBarConfig>(&raw)
+                                    .map_err(|e| e.to_string())
+                            });
+                        match parsed {
+                            Ok(cfg) => {
+                                self.state.push_full_undo();
+                                self.state.config = cfg;
+                                let fname = path
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| "config.json".to_owned());
+                                self.state.save_status = Some(format!("Imported {fname}"));
+                                dirty = true;
+                            }
+                            Err(e) => {
+                                self.state.save_status = Some(format!("Invalid config: {e}"));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        self.state.save_status = Some(format!("Could not read file: {e}"));
+                    }
                 }
             }
             // Updates
@@ -556,6 +620,7 @@ impl SettingsHostState {
                 self.state.update_progress = Some(0.0);
                 self.state.update_status = Some(format!("Downloading {tag}…"));
                 let hwnd_raw = hwnd.0 as isize;
+                let bar_raw = self.notify_hwnd.map(|h| h.0 as isize).unwrap_or(0);
                 let tx = self.update_tx.clone();
                 let _ = std::thread::Builder::new()
                     .name("winbar-v3-updater-download".to_owned())
@@ -572,6 +637,15 @@ impl SettingsHostState {
                         match res {
                             Ok(path) => match crate::updater::apply::apply_verified_update(&path) {
                                 Ok(true) => unsafe {
+                                    // Close main bar first so portable update can replace the running .exe cleanly.
+                                    if bar_raw != 0 {
+                                        let _ = PostMessageW(
+                                            Some(HWND(bar_raw as *mut _)),
+                                            WM_CLOSE,
+                                            WPARAM(0),
+                                            LPARAM(0),
+                                        );
+                                    }
                                     let _ = PostMessageW(
                                         Some(HWND(hwnd_raw as *mut _)),
                                         WM_CLOSE,
@@ -639,5 +713,140 @@ impl SettingsHostState {
             self.persist_and_notify();
         }
         let _ = self.render();
+    }
+}
+
+fn open_file_dialog(hwnd: HWND, title: &str, folders_only: bool) -> Option<std::path::PathBuf> {
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+        CoTaskMemFree, CoUninitialize,
+    };
+    use windows::Win32::UI::Shell::{
+        FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog,
+        SIGDN_FILESYSPATH,
+    };
+
+    unsafe {
+        let init_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let should_uninit = init_hr.is_ok();
+        let out = (|| -> Option<std::path::PathBuf> {
+            let dialog: IFileOpenDialog =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+            let mut opts = FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST;
+            if folders_only {
+                opts |= FOS_PICKFOLDERS;
+            }
+            let _ = dialog.SetOptions(opts);
+            let title_w = HSTRING::from(title);
+            let _ = dialog.SetTitle(&title_w);
+            dialog.Show(Some(hwnd)).ok()?;
+            let item = dialog.GetResult().ok()?;
+            let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+            let path_str = pwstr.to_string().ok();
+            CoTaskMemFree(Some(pwstr.0.cast()));
+            path_str.map(std::path::PathBuf::from)
+        })();
+        if should_uninit {
+            CoUninitialize();
+        }
+        out
+    }
+}
+
+fn pick_folder_dialog(hwnd: HWND, title: &str) -> Option<String> {
+    open_file_dialog(hwnd, title, true).map(|p| p.to_string_lossy().into_owned())
+}
+
+fn pick_json_file_dialog(hwnd: HWND, title: &str) -> Option<std::path::PathBuf> {
+    open_file_dialog(hwnd, title, false)
+}
+
+const RUN_KEY_PATH: &str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run";
+const RUN_VALUE_NAME: &str = "WinBar";
+
+/// Queries the real Windows HKCU Run key so the Start-with-Windows toggle always tells the truth.
+pub fn is_launch_at_login_enabled() -> bool {
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_READ, RRF_RT_REG_SZ, RegCloseKey, RegGetValueW, RegOpenKeyExW,
+    };
+    let subkey = HSTRING::from(RUN_KEY_PATH);
+    let name = HSTRING::from(RUN_VALUE_NAME);
+    let mut hkey = HKEY::default();
+    unsafe {
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            Some(0),
+            KEY_READ,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let mut size = 0u32;
+        let ok = RegGetValueW(
+            hkey,
+            PCWSTR::null(),
+            PCWSTR(name.as_ptr()),
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            Some(&mut size),
+        )
+        .is_ok()
+            && size > 2;
+        let _ = RegCloseKey(hkey);
+        ok
+    }
+}
+
+/// Registers or removes the current executable in `HKCU\...\Run` (zero admin rights needed).
+fn set_launch_at_login(enabled: bool) -> std::result::Result<(), String> {
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
+        RegCreateKeyExW, RegDeleteValueW, RegSetValueExW,
+    };
+    let subkey = HSTRING::from(RUN_KEY_PATH);
+    let name = HSTRING::from(RUN_VALUE_NAME);
+    let mut hkey = HKEY::default();
+    unsafe {
+        let res = RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            Some(0),
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            None,
+            &mut hkey,
+            None,
+        );
+        if res.is_err() {
+            return Err(format!("Registry open error {}", res.0));
+        }
+        let op_res = if enabled {
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            let quoted = format!("\"{}\"", exe.display());
+            let mut wide: Vec<u16> = quoted.encode_utf16().collect();
+            wide.push(0);
+            let bytes = std::slice::from_raw_parts(wide.as_ptr().cast::<u8>(), wide.len() * 2);
+            let rc = RegSetValueExW(hkey, PCWSTR(name.as_ptr()), Some(0), REG_SZ, Some(bytes));
+            if rc.is_ok() {
+                Ok(())
+            } else {
+                Err(format!("Registry write error {}", rc.0))
+            }
+        } else {
+            let rc = RegDeleteValueW(hkey, PCWSTR(name.as_ptr()));
+            // Ignore ERROR_FILE_NOT_FOUND (2) when already removed.
+            if rc.is_ok() || rc.0 == 2 {
+                Ok(())
+            } else {
+                Err(format!("Registry delete error {}", rc.0))
+            }
+        };
+        let _ = RegCloseKey(hkey);
+        op_res
     }
 }

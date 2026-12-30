@@ -1,11 +1,36 @@
 use super::*;
 
+const INFINITY_BAR_LOGO_PNG: &[u8] = include_bytes!("../../../../assets/infinity-bar-obsidian.png");
+
 pub(super) fn draw_brand_badge(
     dc: &ID2D1DeviceContext,
     r: Rect,
     rad: f32,
     c: &SettingsColors,
 ) -> Result<()> {
+    if let Some(bmp) = crate::media::art::get_or_decode_bitmap(
+        dc,
+        "infinity-bar-obsidian-logo",
+        INFINITY_BAR_LOGO_PNG,
+    ) {
+        let dst = D2D_RECT_F {
+            left: r.x,
+            top: r.y,
+            right: r.right(),
+            bottom: r.bottom(),
+        };
+        unsafe {
+            dc.DrawBitmap(
+                &bmp,
+                Some(&dst),
+                1.0,
+                windows::Win32::Graphics::Direct2D::D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                None,
+                None,
+            );
+        }
+        return Ok(());
+    }
     let bbg = make_brush(dc, c.brand_bg)?;
     let bbd = make_brush(dc, c.card_border)?;
     fill_rr(dc, r, rad, &bbg);
@@ -558,6 +583,235 @@ pub(super) fn format_live_style_clock(state: &SettingsState) -> String {
     }
 }
 
+/// Renders a crisp **PixelPerch-style standalone setting toggle card** (`r = 10 DIP`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_toggle_card(
+    dc: &ID2D1DeviceContext,
+    text: &mut TextRenderer,
+    x: f32,
+    y: f32,
+    w: f32,
+    title: &str,
+    subtitle: Option<&str>,
+    on: bool,
+    hovered: bool,
+    c: &SettingsColors,
+    tok: &SemanticTokens,
+) -> Result<(f32, Rect)> {
+    let rh = if subtitle.is_some() { 62.0 } else { 52.0 };
+    let r = Rect::new(x, y, w, rh);
+    let bg = make_brush(dc, if hovered { c.control_bg } else { c.card_bg })?;
+    let bd = make_brush(dc, c.card_border)?;
+    fill_rr(dc, r, CARD_RADIUS, &bg);
+    stroke_rr(dc, r, CARD_RADIUS, &bd, 1.0);
+    let (_, hit) = draw_v2_toggle_row(dc, text, x, y, w, title, subtitle, on, c, tok)?;
+    Ok((rh, Rect::new(hit.x, hit.y, hit.w, rh)))
+}
+
+/// Renders a **PixelPerch-style standalone segmented card** with **bottom accent underline indicator**.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_segmented_card(
+    dc: &ID2D1DeviceContext,
+    text: &mut TextRenderer,
+    x: f32,
+    y: f32,
+    w: f32,
+    title: &str,
+    subtitle: Option<&str>,
+    options: &[(&str, bool, SettingsAction)],
+    hovered: Option<&SettingsAction>,
+    c: &SettingsColors,
+    hits: &mut Vec<SettingsHit>,
+) -> Result<f32> {
+    let rh = if subtitle.is_some() { 62.0 } else { 52.0 };
+    let r = Rect::new(x, y, w, rh);
+    draw_card_frame(dc, r, c)?;
+
+    let fg = as_brush(&make_brush(dc, c.fg)?)?;
+    let muted = as_brush(&make_brush(dc, c.muted)?)?;
+    let pill_h = 32.0_f32;
+    let total_w = (options.len() as f32 * 88.0).clamp(164.0, 340.0);
+    let px = x + w - 18.0 - total_w;
+    let py = y + (rh - pill_h) * 0.5;
+    let right_limit = px - 16.0;
+
+    if let Some(sub) = subtitle {
+        text.draw_text(
+            dc,
+            title,
+            D2D_RECT_F {
+                left: x + 18.0,
+                top: y + 11.0,
+                right: right_limit,
+                bottom: y + 31.0,
+            },
+            &fg,
+            TextStyle {
+                family: DEFAULT_FONT_FAMILY,
+                size_dip: FONT_SUBHEAD,
+                semibold: true,
+                centered: false,
+            },
+        )?;
+        text.draw_text(
+            dc,
+            sub,
+            D2D_RECT_F {
+                left: x + 18.0,
+                top: y + 31.0,
+                right: right_limit,
+                bottom: y + 52.0,
+            },
+            &muted,
+            TextStyle {
+                family: DEFAULT_FONT_FAMILY,
+                size_dip: FONT_CAPTION + 0.5,
+                semibold: false,
+                centered: false,
+            },
+        )?;
+    } else {
+        text.draw_text(
+            dc,
+            title,
+            D2D_RECT_F {
+                left: x + 18.0,
+                top: y,
+                right: right_limit,
+                bottom: y + rh,
+            },
+            &fg,
+            TextStyle {
+                family: DEFAULT_FONT_FAMILY,
+                size_dip: FONT_SUBHEAD,
+                semibold: true,
+                centered: false,
+            },
+        )?;
+    }
+
+    draw_underline_segmented(
+        dc,
+        text,
+        Rect::new(px, py, total_w, pill_h),
+        options,
+        hovered,
+        c,
+        hits,
+    )?;
+    Ok(rh)
+}
+
+/// Draws PixelPerch's signature flat segmented track with a crisp **bottom accent bar** under the active tab.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_underline_segmented(
+    dc: &ID2D1DeviceContext,
+    text: &mut TextRenderer,
+    track: Rect,
+    options: &[(&str, bool, SettingsAction)],
+    hovered: Option<&SettingsAction>,
+    c: &SettingsColors,
+    hits: &mut Vec<SettingsHit>,
+) -> Result<()> {
+    let fg = as_brush(&make_brush(dc, c.fg)?)?;
+    let dim = as_brush(&make_brush(dc, c.muted)?)?;
+    let track_bg = make_brush(
+        dc,
+        if c.is_dark {
+            Rgba::new(255, 255, 255, 10)
+        } else {
+            Rgba::new(0, 0, 0, 10)
+        },
+    )?;
+    let track_bd = make_brush(dc, c.control_border)?;
+    fill_rr(dc, track, 8.0, &track_bg);
+    stroke_rr(dc, track, 8.0, &track_bd, 0.9);
+
+    let pad = 3.0_f32;
+    let seg_w = (track.w - pad * 2.0) / (options.len().max(1) as f32);
+    for (i, (opt_lbl, active, action)) in options.iter().enumerate() {
+        let sx = track.x + pad + i as f32 * seg_w;
+        let seg_r = Rect::new(sx, track.y + pad, seg_w, track.h - pad * 2.0);
+        let is_hov = hovered == Some(action);
+        if *active {
+            let abg = make_brush(
+                dc,
+                if c.is_dark {
+                    Rgba::new(255, 255, 255, 22)
+                } else {
+                    Rgba::new(255, 255, 255, 235)
+                },
+            )?;
+            fill_rr(dc, seg_r, 6.0, &abg);
+            // Signature PixelPerch crisp bottom accent underline bar!
+            let bar_w = (seg_r.w * 0.42).clamp(16.0, 26.0);
+            let acc_b = make_brush(dc, c.accent)?;
+            fill_rr(
+                dc,
+                Rect::new(
+                    seg_r.x + (seg_r.w - bar_w) * 0.5,
+                    seg_r.bottom() - 2.5,
+                    bar_w,
+                    2.5,
+                ),
+                1.25,
+                &acc_b,
+            );
+        } else if is_hov {
+            let hbg = make_brush(
+                dc,
+                if c.is_dark {
+                    Rgba::new(255, 255, 255, 12)
+                } else {
+                    Rgba::new(0, 0, 0, 10)
+                },
+            )?;
+            fill_rr(dc, seg_r, 6.0, &hbg);
+        }
+        text.draw_text(
+            dc,
+            opt_lbl,
+            D2D_RECT_F {
+                left: seg_r.x + 2.0,
+                top: seg_r.y - if *active { 1.0 } else { 0.0 },
+                right: seg_r.right() - 2.0,
+                bottom: seg_r.bottom() - if *active { 1.0 } else { 0.0 },
+            },
+            if *active || is_hov { &fg } else { &dim },
+            TextStyle {
+                family: DEFAULT_FONT_FAMILY,
+                size_dip: FONT_CAPTION + 0.3,
+                semibold: *active,
+                centered: true,
+            },
+        )?;
+        hits.push(SettingsHit {
+            rect: seg_r,
+            action: action.clone(),
+        });
+    }
+    Ok(())
+}
+
+/// Renders a standalone PixelPerch slider card (`r = 10 DIP`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_slider_card(
+    dc: &ID2D1DeviceContext,
+    text: &mut TextRenderer,
+    x: f32,
+    y: f32,
+    w: f32,
+    title: &str,
+    left_lbl: &str,
+    value_lbl: &str,
+    ratio: f32,
+    c: &SettingsColors,
+) -> Result<(f32, Rect)> {
+    let r = Rect::new(x, y, w, ROW_H_COMPACT);
+    draw_card_frame(dc, r, c)?;
+    draw_v2_slider_row(dc, text, x, y, w, title, left_lbl, value_lbl, ratio, c)
+}
+
 /// Renders a crisp **PixelPerch-style segmented pill selector row** where every option
 /// is visible directly instead of hidden behind a blind click-to-cycle combo box.
 #[allow(clippy::too_many_arguments)]
@@ -574,8 +828,6 @@ pub(super) fn draw_segmented_pill_row(
     hits: &mut Vec<SettingsHit>,
 ) -> Result<f32> {
     let fg = as_brush(&make_brush(dc, c.fg)?)?;
-    let dim = as_brush(&make_brush(dc, c.muted)?)?;
-
     text.draw_text(
         dc,
         label,
@@ -594,81 +846,18 @@ pub(super) fn draw_segmented_pill_row(
         },
     )?;
 
-    let pill_h = 30.0_f32;
-    let total_w = (options.len() as f32 * 80.0).clamp(160.0, 320.0);
-    let px = x + w - 16.0 - total_w;
+    let pill_h = 32.0_f32;
+    let total_w = (options.len() as f32 * 84.0).clamp(164.0, 332.0);
+    let px = x + w - 18.0 - total_w;
     let py = y + (ROW_H_COMPACT - pill_h) * 0.5;
-    let track = Rect::new(px, py, total_w, pill_h);
-
-    let track_bg = make_brush(
+    draw_underline_segmented(
         dc,
-        if c.is_dark {
-            Rgba::new(255, 255, 255, 14)
-        } else {
-            Rgba::new(0, 0, 0, 12)
-        },
+        text,
+        Rect::new(px, py, total_w, pill_h),
+        options,
+        hovered,
+        c,
+        hits,
     )?;
-    let track_bd = make_brush(dc, c.control_border)?;
-    fill_rr(dc, track, pill_h * 0.5, &track_bg);
-    stroke_rr(dc, track, pill_h * 0.5, &track_bd, 0.85);
-
-    let pad = 3.0_f32;
-    let seg_w = (total_w - pad * 2.0) / (options.len().max(1) as f32);
-    for (i, (opt_lbl, active, action)) in options.iter().enumerate() {
-        let sx = px + pad + i as f32 * seg_w;
-        let seg_r = Rect::new(sx, py + pad, seg_w, pill_h - pad * 2.0);
-        let is_hov = hovered == Some(action);
-        if *active {
-            let abg = make_brush(
-                dc,
-                if c.is_dark {
-                    Rgba::new(c.accent.r, c.accent.g, c.accent.b, 62)
-                } else {
-                    Rgba::new(255, 255, 255, 235)
-                },
-            )?;
-            let abd = make_brush(
-                dc,
-                if c.is_dark {
-                    Rgba::new(c.accent.r, c.accent.g, c.accent.b, 130)
-                } else {
-                    Rgba::new(0, 0, 0, 26)
-                },
-            )?;
-            fill_rr(dc, seg_r, seg_r.h * 0.5, &abg);
-            stroke_rr(dc, seg_r, seg_r.h * 0.5, &abd, 0.8);
-        } else if is_hov {
-            let hbg = make_brush(
-                dc,
-                if c.is_dark {
-                    Rgba::new(255, 255, 255, 18)
-                } else {
-                    Rgba::new(0, 0, 0, 10)
-                },
-            )?;
-            fill_rr(dc, seg_r, seg_r.h * 0.5, &hbg);
-        }
-        text.draw_text(
-            dc,
-            opt_lbl,
-            D2D_RECT_F {
-                left: seg_r.x,
-                top: seg_r.y,
-                right: seg_r.right(),
-                bottom: seg_r.bottom(),
-            },
-            if *active || is_hov { &fg } else { &dim },
-            TextStyle {
-                family: DEFAULT_FONT_FAMILY,
-                size_dip: FONT_CAPTION + 0.25,
-                semibold: *active,
-                centered: true,
-            },
-        )?;
-        hits.push(SettingsHit {
-            rect: seg_r,
-            action: action.clone(),
-        });
-    }
     Ok(ROW_H_COMPACT)
 }

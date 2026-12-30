@@ -38,7 +38,7 @@ mod tests {
 
     #[test]
     fn all_twelve_active_widgets_are_implemented_and_removed_ones_stay_excluded() {
-        assert_eq!(ACTIVE_WIDGET_IDS.len(), 12);
+        assert_eq!(ACTIVE_WIDGET_IDS.len(), 13);
         for id in ACTIVE_WIDGET_IDS {
             assert!(is_implemented_widget(id), "missing widget: {id}");
         }

@@ -195,7 +195,6 @@ impl UnifiedBarState {
                     wifi_snap,
                 } => {
                     if !self.cc_state.wifi_req.is_fresh(token) {
-                        self.cc_state.wifi_busy = false;
                         continue;
                     }
                     self.cc_state.wifi_busy = false;
@@ -232,7 +231,6 @@ impl UnifiedBarState {
                     wifi_snap,
                 } => {
                     if !self.cc_state.wifi_req.is_fresh(token) {
-                        self.cc_state.wifi_busy = false;
                         continue;
                     }
                     self.cc_state.wifi_busy = false;
@@ -278,7 +276,6 @@ impl UnifiedBarState {
                 }
                 CcAsyncEvent::BtNearby { token, nearby } => {
                     if !self.cc_state.bt_req.is_fresh(token) {
-                        self.cc_state.bt_scanning = false;
                         continue;
                     }
                     self.cc_state.bt_scanning = false;
@@ -305,7 +302,6 @@ impl UnifiedBarState {
                     paired,
                 } => {
                     if !self.cc_state.bt_req.is_fresh(token) {
-                        self.cc_state.bt_busy = false;
                         continue;
                     }
                     self.cc_state.bt_busy = false;
@@ -326,12 +322,12 @@ impl UnifiedBarState {
                     result,
                     paired,
                 } => {
-                    self.cc_suspend_dismiss = false;
-                    self.cc_state.bt_busy = false;
-                    self.cc_state.connecting_bt_id = None;
                     if !self.cc_state.bt_req.is_fresh(token) {
                         continue;
                     }
+                    self.cc_suspend_dismiss = false;
+                    self.cc_state.bt_busy = false;
+                    self.cc_state.connecting_bt_id = None;
                     if result.ok {
                         match paired {
                             ServiceOutcome::Success(list) => {
@@ -364,11 +360,11 @@ impl UnifiedBarState {
                     result,
                     paired,
                 } => {
-                    self.cc_state.bt_busy = false;
-                    self.cc_state.connecting_bt_id = None;
                     if !self.cc_state.bt_req.is_fresh(token) {
                         continue;
                     }
+                    self.cc_state.bt_busy = false;
+                    self.cc_state.connecting_bt_id = None;
                     if let ServiceOutcome::Success(list) = paired {
                         let new_conn = list.iter().filter(|d| d.connected).count() as u32;
                         if new_conn > self.last_bt_connected_count {
@@ -1002,18 +998,11 @@ impl UnifiedBarState {
         );
         if want && !self.bar_anim_active {
             self.bar_anim_active = true;
-            unsafe {
-                let _ = SetTimer(Some(self.bar_hwnd), TIMER_BAR_ANIM, 16, None);
-            }
+            self.sync_master_anim_timer();
         } else if !want && self.bar_anim_active {
             self.bar_anim_active = false;
             self.bar_anim.reset_tick();
-            unsafe {
-                let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(
-                    Some(self.bar_hwnd),
-                    TIMER_BAR_ANIM,
-                );
-            }
+            self.sync_master_anim_timer();
         }
     }
 
@@ -1045,18 +1034,11 @@ impl UnifiedBarState {
         );
         if want && !self.cc_anim_active {
             self.cc_anim_active = true;
-            unsafe {
-                let _ = SetTimer(Some(self.bar_hwnd), TIMER_CC_ANIM, 16, None);
-            }
+            self.sync_master_anim_timer();
         } else if !want && self.cc_anim_active {
             self.cc_anim_active = false;
             self.cc_state.anim.reset_tick();
-            unsafe {
-                let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(
-                    Some(self.bar_hwnd),
-                    TIMER_CC_ANIM,
-                );
-            }
+            self.sync_master_anim_timer();
         }
     }
 }

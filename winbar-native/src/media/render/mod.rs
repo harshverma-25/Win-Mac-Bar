@@ -421,7 +421,14 @@ pub fn draw_media_popup(
     // Animated linear-gradient shimmer sweep during online YouTube search.
     if state.online_searching {
         let bar_y = search_r.bottom() + 2.0;
-        let track_b = make_brush(dc, Rgba::new(255, 255, 255, 18))?;
+        let track_b = make_brush(
+            dc,
+            if tok.is_dark {
+                Rgba::new(255, 255, 255, 18)
+            } else {
+                Rgba::new(0, 0, 0, 16)
+            },
+        )?;
         fill_rr(dc, Rect::new(pad, bar_y, content_w, 2.5), 1.25, &track_b);
         let seg_w = content_w * 0.40;
         let phase = state.anim.shimmer_phase.rem_euclid(1.0);

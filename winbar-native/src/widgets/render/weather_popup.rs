@@ -138,7 +138,14 @@ pub(super) fn draw_weather(
     let city_name = cache.map(WeatherCache::display_city).unwrap_or("Set City");
     let city_r = Rect::new(pad, 12.0, city_max_w, 26.0);
     if ui.hovered_action == Some(WidgetAction::WeatherToggleSearch) {
-        let hb = make_brush(dc, Rgba::new(255, 255, 255, 26))?;
+        let hb = make_brush(
+            dc,
+            if tok.is_dark {
+                Rgba::new(255, 255, 255, 26)
+            } else {
+                Rgba::new(0, 0, 0, 18)
+            },
+        )?;
         fill_rr(dc, city_r, 9.0, &hb);
     }
     draw_location_pin(dc, factory, city_r.x + 9.0, city_r.y + 13.0, 13.0, fg_col)?;

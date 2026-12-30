@@ -25,7 +25,7 @@ pub(super) fn draw_screenshot(
         D2D_RECT_F {
             left: pad,
             top: 12.0,
-            right: pad + 120.0,
+            right: pad + 92.0,
             bottom: 34.0,
         },
         &fg,

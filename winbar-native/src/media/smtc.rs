@@ -247,11 +247,23 @@ pub fn query_smtc_snapshot_with_manager(
 }
 
 /// Acquires the SMTC session manager once for a long-lived MTA worker thread.
+/// Logs `WARN` only once per outage transition to avoid spamming logs when `NPSMSvc` hangs.
 pub fn request_smtc_manager() -> Option<GlobalSystemMediaTransportControlsSessionManager> {
+    static SMTC_OUTAGE_LOGGED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
     match request_manager() {
-        Ok(m) => Some(m),
+        Ok(m) => {
+            if SMTC_OUTAGE_LOGGED.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                tracing::info!("SMTC session manager recovered");
+            }
+            Some(m)
+        }
         Err(other) => {
-            tracing::warn!(outcome = %other.user_message(), "SMTC RequestAsync failed");
+            if !SMTC_OUTAGE_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tracing::warn!(outcome = %other.user_message(), "SMTC RequestAsync failed (using CoreAudio fallback; further retries logged at debug)");
+            } else {
+                tracing::debug!(outcome = %other.user_message(), "SMTC RequestAsync still failing");
+            }
             None
         }
     }

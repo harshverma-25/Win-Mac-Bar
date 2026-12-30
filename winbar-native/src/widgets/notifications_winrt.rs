@@ -12,6 +12,8 @@ use crate::await_winrt_op;
 use crate::widgets::notifications::{NotifAccessState, NotificationItem};
 
 const NOTIF_TIMEOUT: Duration = Duration::from_secs(3);
+/// Generous timeout for the interactive first-time Windows notification permission dialog.
+const PROMPT_TIMEOUT: Duration = Duration::from_secs(60);
 const WINDOWS_TO_UNIX_EPOCH_TICKS: i64 = 116_444_736_000_000_000;
 
 fn winrt_dt_to_unix_sec(universal_ticks: i64) -> u64 {
@@ -24,25 +26,45 @@ fn winrt_dt_to_unix_sec(universal_ticks: i64) -> u64 {
 
 /// Acquires `UserNotificationListener::Current()` and checks/requests toast access.
 pub fn request_listener() -> (NotifAccessState, Option<UserNotificationListener>) {
-    let Ok(listener) = UserNotificationListener::Current() else {
-        return (NotifAccessState::Unavailable, None);
+    let listener = match UserNotificationListener::Current() {
+        Ok(l) => l,
+        Err(err) => {
+            tracing::warn!(error = %err, "UserNotificationListener::Current() unavailable");
+            return (NotifAccessState::Unavailable, None);
+        }
     };
     let status = listener.GetAccessStatus().ok();
     if status == Some(UserNotificationListenerAccessStatus::Allowed) {
         return (NotifAccessState::Allowed, Some(listener));
     }
     if status == Some(UserNotificationListenerAccessStatus::Denied) {
+        tracing::info!("Windows notification listener access is Denied");
         return (NotifAccessState::Denied, None);
     }
-    let Ok(op) = listener.RequestAccessAsync() else {
-        return (NotifAccessState::Unavailable, None);
+    let op = match listener.RequestAccessAsync() {
+        Ok(o) => o,
+        Err(err) => {
+            tracing::warn!(error = %err, "RequestAccessAsync() failed (may require sparse MSIX identity)");
+            return (NotifAccessState::Unavailable, None);
+        }
     };
-    match await_winrt_op!(op, NOTIF_TIMEOUT) {
+    match await_winrt_op!(op, PROMPT_TIMEOUT) {
         Ok(UserNotificationListenerAccessStatus::Allowed) => {
+            tracing::info!("Windows notification listener access granted");
             (NotifAccessState::Allowed, Some(listener))
         }
-        Ok(UserNotificationListenerAccessStatus::Denied) => (NotifAccessState::Denied, None),
-        _ => (NotifAccessState::Unavailable, None),
+        Ok(UserNotificationListenerAccessStatus::Denied) => {
+            tracing::info!("Windows notification listener access denied by user");
+            (NotifAccessState::Denied, None)
+        }
+        Ok(other) => {
+            tracing::warn!(status = ?other, "Unexpected notification listener access status");
+            (NotifAccessState::Unavailable, None)
+        }
+        Err(err) => {
+            tracing::warn!(error = ?err, "Notification permission prompt timed out or failed");
+            (NotifAccessState::Unavailable, None)
+        }
     }
 }
 
@@ -54,8 +76,8 @@ pub fn poll_toast_notifications(
         .GetNotificationsAsync(NotificationKinds::Toast)
         .map_err(|_| ())?;
     let list = await_winrt_op!(op, NOTIF_TIMEOUT).map_err(|_| ())?;
-    let count = list.Size().map_err(|_| ())?;
-    let mut out = Vec::with_capacity(count.min(64) as usize);
+    let count = list.Size().map_err(|_| ())?.min(128);
+    let mut out = Vec::with_capacity(count as usize);
 
     for i in 0..count {
         let Ok(un) = list.GetAt(i) else {
@@ -131,14 +153,18 @@ pub fn poll_toast_notifications(
 
 /// Removes a single notification from Windows Action Center (best-effort).
 pub fn remove_windows_notification(id: u32) {
-    if let (NotifAccessState::Allowed, Some(listener)) = request_listener() {
-        let _ = listener.RemoveNotification(id);
+    if let (NotifAccessState::Allowed, Some(listener)) = request_listener()
+        && let Err(error) = listener.RemoveNotification(id)
+    {
+        tracing::warn!(notification_id = id, error = %error, "could not remove Windows notification");
     }
 }
 
 /// Clears all toast notifications from Windows Action Center (best-effort).
 pub fn clear_windows_notifications() {
-    if let (NotifAccessState::Allowed, Some(listener)) = request_listener() {
-        let _ = listener.ClearNotifications();
+    if let (NotifAccessState::Allowed, Some(listener)) = request_listener()
+        && let Err(error) = listener.ClearNotifications()
+    {
+        tracing::warn!(error = %error, "could not clear Windows notifications");
     }
 }

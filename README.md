@@ -1,10 +1,10 @@
 <div align="center">
-  <img src="assets/winbar.png" alt="WinBar Logo" width="96" height="96" />
-  <h1>WinBar</h1>
+  <img src="assets/infinity-bar-obsidian.png" alt="Infinity Bar Logo" width="96" height="96" />
+  <h1>Infinity Bar</h1>
   <p><strong>A clean, smooth macOS-style top menu bar for Windows 11.</strong></p>
   <p>
-    <a href="https://github.com/harshverma-25/Win-Mac-Bar/releases/latest">
-      <img src="https://img.shields.io/github/v/release/harshverma-25/Win-Mac-Bar?style=flat-square&color=007AFF" alt="Latest Release" />
+    <a href="https://github.com/harshverma-25/infinity-bar/releases/latest">
+      <img src="https://img.shields.io/github/v/release/harshverma-25/infinity-bar?style=flat-square&color=007AFF" alt="Latest Release" />
     </a>
     <a href="LICENSE">
       <img src="https://img.shields.io/badge/license-MIT-green?style=flat-square" alt="MIT License" />
@@ -33,9 +33,9 @@ No Python installation required. Pick either option below:
 
 | Edition | Best For | Direct Download |
 | :--- | :--- | :--- |
-| **Windows Installer** | Most users (Start Menu shortcut, optional auto-start, uninstaller, in-app auto-updates) | [**Download WinBar-Setup-v2.0.3.exe**](https://github.com/harshverma-25/Win-Mac-Bar/releases/latest/download/WinBar-Setup-v2.0.3.exe) |
-| **Portable `.exe`** | Running without installing (single executable) | [**Download WinBar-Portable.exe**](https://github.com/harshverma-25/Win-Mac-Bar/releases/latest/download/WinBar-Portable.exe) |
-| **All Releases** | Release notes & older versions | [**GitHub Releases**](https://github.com/harshverma-25/Win-Mac-Bar/releases/latest) |
+| **Windows Installer** | Most users (Start Menu shortcut, optional auto-start, uninstaller, in-app auto-updates) | [**Download InfinityBar-Setup.exe**](https://github.com/harshverma-25/infinity-bar/releases/latest) |
+| **Portable `.exe`** | Running without installing (single executable) | [**Download InfinityBar-Portable.exe**](https://github.com/harshverma-25/infinity-bar/releases/latest) |
+| **All Releases** | Release notes & older versions | [**GitHub Releases**](https://github.com/harshverma-25/infinity-bar/releases/latest) |
 
 > **Built-in Auto-Updater:** WinBar checks GitHub Releases on launch and shows a macOS-style **Software Update** popup (plus a blue dot badge in **Settings → General**) so you can update in-place without uninstalling.
 
@@ -76,8 +76,8 @@ WinBar is built with **Python + PyQt6** and tuned to stay light in the backgroun
 ## Run from Source (Developers)
 
 ```powershell
-git clone https://github.com/harshverma-25/Win-Mac-Bar.git
-cd Win-Mac-Bar
+git clone https://github.com/harshverma-25/infinity-bar.git
+cd infinity-bar
 python -m venv .venv
 .venv\Scripts\python.exe -m pip install -r requirements.txt
 .venv\Scripts\pythonw.exe winbar.py

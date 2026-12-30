@@ -32,8 +32,9 @@ thread_local! {
 
 /// Returns a cached `ID2D1SolidColorBrush` for `(dc, c)` or creates and caches one.
 pub fn get_or_create_brush(dc: &ID2D1DeviceContext, c: Rgba) -> Result<ID2D1SolidColorBrush> {
+    use windows::core::Interface;
     let key = BrushKey {
-        dc_ptr: dc as *const ID2D1DeviceContext as usize,
+        dc_ptr: dc.as_raw() as usize,
         r: c.r,
         g: c.g,
         b: c.b,
@@ -65,7 +66,8 @@ pub fn get_or_create_brush(dc: &ID2D1DeviceContext, c: Rgba) -> Result<ID2D1Soli
 
 /// Releases all cached brushes for a specific `ID2D1DeviceContext` (e.g. popup closed).
 pub fn clear_brush_cache_for(dc: &ID2D1DeviceContext) {
-    let ptr = dc as *const ID2D1DeviceContext as usize;
+    use windows::core::Interface;
+    let ptr = dc.as_raw() as usize;
     BRUSH_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
         cache.entries.retain(|k, _| k.dc_ptr != ptr);

@@ -274,8 +274,20 @@ fn migrate_layout(raw: &Map<String, Value>, report: &mut MigrationReport) -> Lay
         }
     }
 
+    let mut center = Vec::new();
+    if let Some(arr) = raw.get("center").and_then(Value::as_array) {
+        for v in arr {
+            if let Some(s) = v.as_str() {
+                let s = s.trim();
+                if valid.contains(s) && seen.insert(s.to_owned()) {
+                    center.push(s.to_owned());
+                }
+            }
+        }
+    }
     LayoutConfig {
         left,
+        center,
         right,
         disabled,
     }
@@ -313,7 +325,13 @@ fn clamp_i32(
     let Some(val) = obj.get(key) else {
         return default;
     };
-    let Some(n) = val.as_i64() else {
+    let Some(n) = val.as_i64().or_else(|| {
+        val.as_f64()
+            .filter(|f| {
+                f.is_finite() && f.fract() == 0.0 && *f >= i64::MIN as f64 && *f <= i64::MAX as f64
+            })
+            .map(|f| f as i64)
+    }) else {
         report.clamped_keys.push(key);
         return default;
     };

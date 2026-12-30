@@ -13,6 +13,16 @@ use windows::core::HSTRING;
 
 pub const WM_TRAY_CALLBACK: u32 = WM_USER + 212;
 
+/// Registers the shell `TaskbarCreated` broadcast message so tray icons recover after Explorer restarts.
+pub fn taskbar_created_msg() -> u32 {
+    let name = HSTRING::from("TaskbarCreated");
+    unsafe {
+        windows::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW(windows::core::PCWSTR(
+            name.as_ptr(),
+        ))
+    }
+}
+
 /// Tray context menu actions matching WinBar v2 (`bar_window.py::_setup_tray_icon`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
@@ -24,7 +34,7 @@ pub enum TrayAction {
 }
 
 pub const TRAY_MENU_ITEMS: &[(TrayAction, &str)] = &[
-    (TrayAction::OpenSettings, "WinBar Settings…"),
+    (TrayAction::OpenSettings, "Infinity Bar Settings…"),
     (TrayAction::FocusMenuBar, "Focus Menu Bar"),
     (TrayAction::CheckUpdates, "Check for Updates…"),
     (TrayAction::Restart, "Restart"),
@@ -35,7 +45,7 @@ pub const TRAY_MENU_ITEMS: &[(TrayAction, &str)] = &[
 pub fn show_tray_context_menu(hwnd: HWND) -> Option<TrayAction> {
     let menu = unsafe { CreatePopupMenu() }.ok()?;
     unsafe {
-        let _ = AppendMenuW(menu, MF_STRING, 1, &HSTRING::from("WinBar Settings…"));
+        let _ = AppendMenuW(menu, MF_STRING, 1, &HSTRING::from("Infinity Bar Settings…"));
         let _ = AppendMenuW(menu, MF_STRING, 2, &HSTRING::from("Focus Menu Bar"));
         let _ = AppendMenuW(menu, MF_STRING, 3, &HSTRING::from("Check for Updates…"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
@@ -54,6 +64,13 @@ pub fn show_tray_context_menu(hwnd: HWND) -> Option<TrayAction> {
             None,
         );
         let _ = DestroyMenu(menu);
+        // Win32 requirement: post WM_NULL so clicking outside dismisses tray menus cleanly.
+        let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+            Some(hwnd),
+            windows::Win32::UI::WindowsAndMessaging::WM_NULL,
+            windows::Win32::Foundation::WPARAM(0),
+            windows::Win32::Foundation::LPARAM(0),
+        );
         match cmd.0 {
             1 => Some(TrayAction::OpenSettings),
             2 => Some(TrayAction::FocusMenuBar),
@@ -73,19 +90,47 @@ pub struct TrayIconGuard {
 }
 
 impl TrayIconGuard {
-    pub fn add(hwnd: HWND, id: u32, tooltip: &str) -> Self {
+    fn add_icon(hwnd: HWND, id: u32, tooltip: &str) -> bool {
+        let hicon = unsafe {
+            let hmod = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).ok();
+            let app_icon = hmod.and_then(|m| {
+                windows::Win32::UI::WindowsAndMessaging::LoadIconW(
+                    Some(m.into()),
+                    windows::core::PCWSTR(std::ptr::without_provenance::<u16>(1)),
+                )
+                .ok()
+            });
+            app_icon.or_else(|| {
+                windows::Win32::UI::WindowsAndMessaging::LoadIconW(
+                    None,
+                    windows::Win32::UI::WindowsAndMessaging::IDI_APPLICATION,
+                )
+                .ok()
+            })
+        }
+        .unwrap_or_default();
         let mut nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,
             uID: id,
-            uFlags: NIF_MESSAGE | NIF_TIP,
+            uFlags: NIF_MESSAGE | NIF_TIP | windows::Win32::UI::Shell::NIF_ICON,
             uCallbackMessage: WM_TRAY_CALLBACK,
+            hIcon: hicon,
             ..Default::default()
         };
         let utf16: Vec<u16> = tooltip.encode_utf16().take(nid.szTip.len() - 1).collect();
         nid.szTip[..utf16.len()].copy_from_slice(&utf16);
-        let added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) }.as_bool();
+        unsafe { Shell_NotifyIconW(NIM_ADD, &nid) }.as_bool()
+    }
+
+    pub fn add(hwnd: HWND, id: u32, tooltip: &str) -> Self {
+        let added = Self::add_icon(hwnd, id, tooltip);
         Self { hwnd, id, added }
+    }
+
+    /// Re-adds the tray icon after an Explorer restart (`TaskbarCreated`).
+    pub fn re_add(&mut self, tooltip: &str) {
+        self.added = Self::add_icon(self.hwnd, self.id, tooltip);
     }
 }
 

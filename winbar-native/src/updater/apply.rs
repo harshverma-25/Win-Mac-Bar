@@ -34,8 +34,9 @@ pub fn download_and_verify_update(
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-')
         .collect();
-    let dest = std::env::temp_dir().join(format!("WinBar-update-{safe_ver}.exe"));
-    let part = std::env::temp_dir().join(format!("WinBar-update-{safe_ver}.exe.part"));
+    let pid = std::process::id();
+    let dest = std::env::temp_dir().join(format!("WinBar-update-{safe_ver}-{pid}.exe"));
+    let part = std::env::temp_dir().join(format!("WinBar-update-{safe_ver}-{pid}.exe.part"));
     let _ = fs::remove_file(&part);
 
     let (is_https, host, port, path) = crate::media::stream_proxy::parse_url_parts(url)
@@ -223,14 +224,19 @@ pub fn apply_verified_update(verified_exe: &Path) -> Result<bool, String> {
             let script = format!(
                 "Wait-Process -Id {pid} -Timeout 15 -ErrorAction SilentlyContinue\n\
                  Start-Sleep -Milliseconds 350\n\
+                 $replaced = $false\n\
                  try {{\n\
                    if (Test-Path '{bak_s}') {{ Remove-Item '{bak_s}' -Force }}\n\
-                   Move-Item -Path '{cur_s}' -Destination '{bak_s}' -Force\n\
-                   Move-Item -Path '{new_s}' -Destination '{cur_s}' -Force\n\
-                   Start-Process -FilePath '{cur_s}'\n\
+                   Move-Item -Path '{cur_s}' -Destination '{bak_s}' -Force -ErrorAction Stop\n\
+                   Move-Item -Path '{new_s}' -Destination '{cur_s}' -Force -ErrorAction Stop\n\
+                   $replaced = $true\n\
+                   Start-Process -FilePath '{cur_s}' -ErrorAction Stop | Out-Null\n\
                  }} catch {{\n\
+                   if ($replaced -and (Test-Path '{cur_s}')) {{\n\
+                     Remove-Item '{cur_s}' -Force -ErrorAction SilentlyContinue\n\
+                   }}\n\
                    if ((Test-Path '{bak_s}') -and !(Test-Path '{cur_s}')) {{\n\
-                     Move-Item -Path '{bak_s}' -Destination '{cur_s}' -Force\n\
+                     Move-Item -Path '{bak_s}' -Destination '{cur_s}' -Force -ErrorAction SilentlyContinue\n\
                    }}\n\
                  }}\n\
                  Remove-Item -Path $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue\n"

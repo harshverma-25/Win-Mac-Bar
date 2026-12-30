@@ -11,7 +11,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic,
-    IsWindowVisible, WM_USER,
+    IsWindowVisible, IsZoomed, WM_USER,
 };
 
 pub const WM_APPBAR_CALLBACK: u32 = WM_USER + 211;
@@ -54,6 +54,30 @@ impl AppBarReservation {
         }
     }
 
+    /// Re-queries and updates the AppBar reservation when bar height, monitor, or DPI changes.
+    pub fn update_pos(&self, bounds: RECT, height_px: i32) {
+        if !self.registered {
+            return;
+        }
+        let mut abd = APPBARDATA {
+            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+            hWnd: self.hwnd,
+            uEdge: ABE_TOP,
+            rc: RECT {
+                left: bounds.left,
+                top: bounds.top,
+                right: bounds.right,
+                bottom: bounds.top + height_px.max(1),
+            },
+            ..Default::default()
+        };
+        unsafe {
+            SHAppBarMessage(ABM_QUERYPOS, &mut abd);
+            abd.rc.bottom = abd.rc.top + height_px.max(1);
+            SHAppBarMessage(ABM_SETPOS, &mut abd);
+        }
+    }
+
     pub fn remove(&mut self) {
         if self.registered {
             let mut abd = APPBARDATA {
@@ -77,18 +101,14 @@ impl Drop for AppBarReservation {
 }
 
 /// Checks whether a fullscreen app/game/video (e.g. YouTube F11/fullscreen) covers `monitor_bounds`.
-/// Ignores desktop shell surfaces (`Progman`, `WorkerW`, `Shell_TrayWnd`) and WinBar's own windows.
+/// Ignores desktop shell surfaces (`Progman`, `WorkerW`, `Shell_TrayWnd`), maximized windows, and WinBar's own windows.
 pub fn is_fullscreen_active(monitor_bounds: RECT, ignore_hwnd: HWND) -> bool {
-    if let Ok(state) = unsafe { SHQueryUserNotificationState() }
-        && (state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE)
-    {
-        return true;
-    }
     let fg = unsafe { GetForegroundWindow() };
     if fg.is_invalid()
         || fg == ignore_hwnd
         || !unsafe { IsWindowVisible(fg) }.as_bool()
         || unsafe { IsIconic(fg) }.as_bool()
+        || unsafe { IsZoomed(fg) }.as_bool()
     {
         return false;
     }
@@ -116,10 +136,19 @@ pub fn is_fullscreen_active(monitor_bounds: RECT, ignore_hwnd: HWND) -> bool {
     if unsafe { GetWindowRect(fg, &mut rc) }.is_err() {
         return false;
     }
-    // 2 px tolerance handles fractional DPI rounding (e.g. 125% scaling on Chromium/YouTube).
+    // Verify the foreground window actually covers THIS monitor (avoids cross-monitor false hides).
     let tol = 2;
-    rc.left <= monitor_bounds.left + tol
+    let covers_this_mon = rc.left <= monitor_bounds.left + tol
         && rc.top <= monitor_bounds.top + tol
         && rc.right >= monitor_bounds.right - tol
-        && rc.bottom >= monitor_bounds.bottom - tol
+        && rc.bottom >= monitor_bounds.bottom - tol;
+    if !covers_this_mon {
+        return false;
+    }
+    if let Ok(state) = unsafe { SHQueryUserNotificationState() }
+        && (state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE)
+    {
+        return true;
+    }
+    true
 }

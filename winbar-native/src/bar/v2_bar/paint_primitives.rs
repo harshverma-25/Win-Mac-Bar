@@ -585,7 +585,7 @@ pub(super) fn draw_v2_battery_pill(
             D2D_RECT_F {
                 left: sx + bw + 8.5,
                 top: y,
-                right: sx + bw + 44.0,
+                right: sx + bw + 51.0,
                 bottom: y + h,
             },
             &ink_b,

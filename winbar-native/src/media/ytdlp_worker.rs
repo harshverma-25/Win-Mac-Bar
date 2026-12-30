@@ -377,6 +377,22 @@ fn call_worker(mut payload: Value) -> ServiceOutcome<Value> {
             message: "Invalid response from yt_dlp worker".to_owned(),
         };
     };
+    if let Some(resp_id) = val.get("id").and_then(|v| v.as_u64())
+        && resp_id != rid
+    {
+        tracing::warn!(
+            expected = rid,
+            got = resp_id,
+            "Mismatched yt_dlp JSON-RPC id"
+        );
+        let mut dead = guard.conn.take().unwrap();
+        let _ = dead.child.kill();
+        let _ = dead.child.wait();
+        return ServiceOutcome::Failure {
+            code: None,
+            message: "YouTube worker desynchronized — retrying…".to_owned(),
+        };
+    }
     // Successful round-trip resets respawn budget so transient crashes don't permanently disable worker.
     guard.respawns = 0;
     if val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {

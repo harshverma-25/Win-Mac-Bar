@@ -3,19 +3,13 @@ use super::*;
 
 impl UnifiedBarState {
     pub(super) fn active_app_short(&self) -> String {
-        let name = self
-            .runtime
+        self.runtime
             .active_app
             .ok_ref()
             .map(|a| a.app_name.as_str())
             .filter(|s| !s.is_empty())
-            .unwrap_or("Desktop");
-        if name.chars().count() <= 22 {
-            name.to_owned()
-        } else {
-            let cut: String = name.chars().take(21).collect();
-            format!("{}…", cut.trim_end())
-        }
+            .unwrap_or("Desktop")
+            .to_owned()
     }
 
     pub(super) fn widget_width(&mut self, wid: &str) -> f32 {
@@ -23,16 +17,14 @@ impl UnifiedBarState {
             "user" => 28.0,
             "active_app" => {
                 let name = self.active_app_short();
-                let tw = self.text.measure_width(
-                    &name,
-                    TextStyle {
-                        family: DEFAULT_FONT_FAMILY,
-                        size_dip: FONT_BODY,
-                        semibold: true,
-                        centered: false,
-                    },
-                );
-                (20.0 + tw + 10.0).clamp(64.0, 184.0)
+                let style = TextStyle {
+                    family: DEFAULT_FONT_FAMILY,
+                    size_dip: FONT_BODY,
+                    semibold: true,
+                    centered: false,
+                };
+                let tw = self.text.measure_width(&name, style).min(156.0);
+                (8.0 + tw + 8.0).clamp(52.0, 172.0)
             }
             "media" => {
                 let style = self.runtime.config().media_bar_style;
@@ -223,17 +215,50 @@ impl UnifiedBarState {
         self.host.apply_glass(&glass)?;
 
         let groups = resolve_bar_groups(&self.runtime.config().layout);
+        let drag_bar_h = self.bar_height;
+        let drag_bar_w = self.screen_w;
+        let drag_overlay = self
+            .bar_drag
+            .as_ref()
+            .filter(|d| d.dragging)
+            .map(|d| (d.wid, d.anchor, d.cur_x, d.drop_x));
         let left_w = self.group_width(&groups.left);
-        let center_w = groups.center.map(|id| self.widget_width(id)).unwrap_or(0.0);
+        let center_w = self.group_width(&groups.center_items);
         let right_w = self.group_width(&groups.right);
-        let geom: BarGeometry = compute_bar_geometry(
+        let geometry_key = (
             style,
-            self.screen_w,
-            self.bar_height,
-            left_w,
-            center_w,
-            right_w,
+            [
+                self.screen_w.to_bits(),
+                self.bar_height.to_bits(),
+                left_w.to_bits(),
+                center_w.to_bits(),
+                right_w.to_bits(),
+            ],
         );
+        let geom = if let Some((key, geom)) = &self.geometry_cache {
+            if *key == geometry_key {
+                geom.clone()
+            } else {
+                compute_bar_geometry(
+                    style,
+                    self.screen_w,
+                    self.bar_height,
+                    left_w,
+                    center_w,
+                    right_w,
+                )
+            }
+        } else {
+            compute_bar_geometry(
+                style,
+                self.screen_w,
+                self.bar_height,
+                left_w,
+                center_w,
+                right_w,
+            )
+        };
+        self.geometry_cache = Some((geometry_key, geom.clone()));
 
         let dpi = self.dpi;
         let scale = dpi.max(96) as f32 / 96.0;
@@ -330,11 +355,13 @@ impl UnifiedBarState {
             .ok_ref()
             .map(|p| p.mic_active || p.cam_active)
             .unwrap_or(false);
+        let user_avatar = self.user_avatar_bytes.clone();
+        let user_spin_t = self.user_spin_t;
         let factory = self.gpu.d2d_factory.clone();
         let widget_widths: Vec<(&'static str, f32)> = groups
             .left
             .iter()
-            .chain(groups.center.iter())
+            .chain(groups.center_items.iter())
             .chain(groups.right.iter())
             .map(|&id| (id, self.widget_width(id)))
             .collect();
@@ -501,15 +528,56 @@ impl UnifiedBarState {
                 let cy = rect.y + rect.h * 0.5;
                 match wid {
                     "user" => {
+                        let av_cx = rect.x + rect.w * 0.5;
                         let av_r = (pill_h * 0.44).clamp(9.0, 11.0);
-                        let av_bg = make_brush(
-                            dc,
-                            if is_open {
-                                Rgba::new(tok.accent.r, tok.accent.g, tok.accent.b, 60)
-                            } else {
-                                tok.control_bg
-                            },
-                        )?;
+                        let drew_photo = user_avatar.as_deref().is_some_and(|b| {
+                            crate::widgets::render::user_popup::draw_circular_avatar(
+                                dc,
+                                &factory,
+                                "win-user-avatar",
+                                b,
+                                av_cx,
+                                cy,
+                                av_r,
+                            )
+                        });
+                        if !drew_photo {
+                            let av_bg = make_brush(
+                                dc,
+                                if is_open {
+                                    Rgba::new(tok.accent.r, tok.accent.g, tok.accent.b, 60)
+                                } else {
+                                    tok.control_bg
+                                },
+                            )?;
+                            unsafe {
+                                dc.FillEllipse(
+                                    &D2D1_ELLIPSE {
+                                        point: Vector2 { X: av_cx, Y: cy },
+                                        radiusX: av_r,
+                                        radiusY: av_r,
+                                    },
+                                    &av_bg,
+                                );
+                            }
+                            text.draw_text(
+                                dc,
+                                &user_initials,
+                                D2D_RECT_F {
+                                    left: rect.x,
+                                    top: rect.y,
+                                    right: rect.right(),
+                                    bottom: rect.bottom(),
+                                },
+                                &fg,
+                                TextStyle {
+                                    family: DEFAULT_FONT_FAMILY,
+                                    size_dip: 9.5,
+                                    semibold: true,
+                                    centered: true,
+                                },
+                            )?;
+                        }
                         let av_bd = make_brush(
                             dc,
                             if is_open {
@@ -519,71 +587,70 @@ impl UnifiedBarState {
                             },
                         )?;
                         unsafe {
-                            dc.FillEllipse(
-                                &D2D1_ELLIPSE {
-                                    point: Vector2 {
-                                        X: rect.x + rect.w * 0.5,
-                                        Y: cy,
-                                    },
-                                    radiusX: av_r,
-                                    radiusY: av_r,
-                                },
-                                &av_bg,
-                            );
                             dc.DrawEllipse(
                                 &D2D1_ELLIPSE {
-                                    point: Vector2 {
-                                        X: rect.x + rect.w * 0.5,
-                                        Y: cy,
-                                    },
+                                    point: Vector2 { X: av_cx, Y: cy },
                                     radiusX: av_r,
                                     radiusY: av_r,
                                 },
                                 &av_bd,
-                                1.0,
+                                1.1,
                                 None,
                             );
                         }
-                        text.draw_text(
-                            dc,
-                            &user_initials,
-                            D2D_RECT_F {
-                                left: rect.x,
-                                top: rect.y,
-                                right: rect.right(),
-                                bottom: rect.bottom(),
-                            },
-                            &fg,
-                            TextStyle {
-                                family: DEFAULT_FONT_FAMILY,
-                                size_dip: 9.5,
-                                semibold: true,
-                                centered: true,
-                            },
-                        )?;
+                        // Smooth 360° spinning accent halo when profile avatar is clicked.
+                        if user_spin_t < 1.0 {
+                            let eased = 1.0 - (1.0 - user_spin_t.clamp(0.0, 1.0)).powi(3);
+                            let angle = -std::f32::consts::FRAC_PI_2
+                                + eased * std::f32::consts::TAU;
+                            let hr = av_r + 2.4;
+                            let sweep = 1.9_f32;
+                            if let Ok(geo) = unsafe { factory.CreatePathGeometry() }
+                                && let Ok(sink) = unsafe { geo.Open() }
+                            {
+                                let start = Vector2 {
+                                    X: av_cx + hr * angle.cos(),
+                                    Y: cy + hr * angle.sin(),
+                                };
+                                let end = Vector2 {
+                                    X: av_cx + hr * (angle + sweep).cos(),
+                                    Y: cy + hr * (angle + sweep).sin(),
+                                };
+                                let spin_b = make_brush(dc, tok.accent)?;
+                                unsafe {
+                                    sink.BeginFigure(
+                                        start,
+                                        windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_BEGIN_HOLLOW,
+                                    );
+                                    sink.AddArc(
+                                        &windows::Win32::Graphics::Direct2D::D2D1_ARC_SEGMENT {
+                                            point: end,
+                                            size: windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_F {
+                                                width: hr,
+                                                height: hr,
+                                            },
+                                            rotationAngle: 0.0,
+                                            sweepDirection: windows::Win32::Graphics::Direct2D::D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                                            arcSize: windows::Win32::Graphics::Direct2D::D2D1_ARC_SIZE_SMALL,
+                                        },
+                                    );
+                                    sink.EndFigure(
+                                        windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_END_OPEN,
+                                    );
+                                    let _ = sink.Close();
+                                    dc.DrawGeometry(&geo, &spin_b, 2.0, None);
+                                }
+                            }
+                        }
                     }
                     "active_app" => {
-                        let dot_b = make_brush(dc, tok.accent)?;
-                        unsafe {
-                            dc.FillEllipse(
-                                &D2D1_ELLIPSE {
-                                    point: Vector2 {
-                                        X: rect.x + 7.0,
-                                        Y: cy,
-                                    },
-                                    radiusX: 3.0,
-                                    radiusY: 3.0,
-                                },
-                                &dot_b,
-                            );
-                        }
                         text.draw_text(
                             dc,
                             &active_app_name,
                             D2D_RECT_F {
-                                left: rect.x + 17.0,
+                                left: rect.x + 8.0,
                                 top: rect.y,
-                                right: rect.right() - 2.0,
+                                right: rect.right() - 8.0,
                                 bottom: rect.bottom(),
                             },
                             &fg,
@@ -835,7 +902,8 @@ impl UnifiedBarState {
                             if matches!(media_style, MediaBarStyle::Compact | MediaBarStyle::Full)
                                 && has_title
                             {
-                                let ctrl_reserve = 82.0 + dismiss_reserve;
+                                let ts_reserve = if is_hov && media_has_dur { 36.0 } else { 0.0 };
+                                let ctrl_reserve = 82.0 + dismiss_reserve + ts_reserve;
                                 let left_x = if media_show_art {
                                     pill.x + 28.0
                                 } else {
@@ -906,21 +974,8 @@ impl UnifiedBarState {
                                 let title_brush = title_brush_opt.as_ref().unwrap_or(&fg);
 
                                 // Silky sub-pixel marquee scrolling via fractional Matrix3x2 + Grayscale AA!
-                                let prev_aa = unsafe { dc.GetTextAntialiasMode() };
-                                unsafe {
-                                    dc.SetTextAntialiasMode(
-                                        windows::Win32::Graphics::Direct2D::D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
-                                    );
-                                    dc.PushAxisAlignedClip(
-                                        &D2D_RECT_F {
-                                            left: left_x,
-                                            top: pill.y,
-                                            right: right_x,
-                                            bottom: pill.bottom(),
-                                        },
-                                        windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                                    );
-                                }
+                                // RAII clip guarantees PushAxisAlignedClip/SetTransform/TextAA stay balanced on early `?`.
+                                let clip_r = Rect::new(left_x, pill.y, (right_x - left_x).max(0.0), pill.h);
                                 let scroll_off = if media_scroll_title && full_w > avail_w + 4.0 && !is_hov {
                                     let overflow = full_w - avail_w + 10.0;
                                     crate::media::anim::MediaAnimState::marquee_offset(
@@ -932,53 +987,68 @@ impl UnifiedBarState {
                                     0.0
                                 };
                                 let dx = -scroll_off + media_nudge_x;
-                                let mut prev_xf = windows_numerics::Matrix3x2::identity();
                                 let use_xf = dx.abs() > 0.01;
-                                if use_xf {
-                                    unsafe {
-                                        dc.GetTransform(&mut prev_xf);
-                                        dc.SetTransform(&windows_numerics::Matrix3x2 {
-                                            M11: prev_xf.M11,
-                                            M12: prev_xf.M12,
-                                            M21: prev_xf.M21,
-                                            M22: prev_xf.M22,
-                                            M31: prev_xf.M31 + dx,
-                                            M32: prev_xf.M32,
-                                        });
-                                    }
-                                    // Keep right-edge dissolve mask anchored in screen-space!
-                                    if let Some(ref fb) = fade_brush {
-                                        unsafe {
-                                            fb.SetStartPoint(Vector2 {
-                                                X: left_x - dx,
-                                                Y: cy,
-                                            });
-                                            fb.SetEndPoint(Vector2 {
-                                                X: right_x - dx,
-                                                Y: cy,
-                                            });
-                                        }
-                                    }
-                                }
-                                text.draw_text(
-                                    dc,
-                                    &media_title_owned,
-                                    D2D_RECT_F {
-                                        left: left_x,
-                                        top: pill.y,
-                                        right: left_x + full_w + 24.0,
-                                        bottom: pill.bottom(),
-                                    },
-                                    title_brush,
-                                    style_t,
-                                )?;
+                                let prev_aa = unsafe { dc.GetTextAntialiasMode() };
                                 unsafe {
-                                    if use_xf {
-                                        dc.SetTransform(&prev_xf);
-                                    }
-                                    dc.PopAxisAlignedClip();
+                                    dc.SetTextAntialiasMode(
+                                        windows::Win32::Graphics::Direct2D::D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+                                    );
+                                }
+                                let draw_res = crate::render::d2d_helpers::with_axis_clip(
+                                    dc,
+                                    clip_r,
+                                    |dc| {
+                                        let mut prev_xf = windows_numerics::Matrix3x2::identity();
+                                        if use_xf {
+                                            unsafe {
+                                                dc.GetTransform(&mut prev_xf);
+                                                dc.SetTransform(&windows_numerics::Matrix3x2 {
+                                                    M11: prev_xf.M11,
+                                                    M12: prev_xf.M12,
+                                                    M21: prev_xf.M21,
+                                                    M22: prev_xf.M22,
+                                                    M31: prev_xf.M31 + dx,
+                                                    M32: prev_xf.M32,
+                                                });
+                                            }
+                                            // Keep right-edge dissolve mask anchored in screen-space!
+                                            if let Some(ref fb) = fade_brush {
+                                                unsafe {
+                                                    fb.SetStartPoint(Vector2 {
+                                                        X: left_x - dx,
+                                                        Y: cy,
+                                                    });
+                                                    fb.SetEndPoint(Vector2 {
+                                                        X: right_x - dx,
+                                                        Y: cy,
+                                                    });
+                                                }
+                                            }
+                                        }
+                                        let inner = text.draw_text(
+                                            dc,
+                                            &media_title_owned,
+                                            D2D_RECT_F {
+                                                left: left_x,
+                                                top: pill.y,
+                                                right: left_x + full_w + 24.0,
+                                                bottom: pill.bottom(),
+                                            },
+                                            title_brush,
+                                            style_t,
+                                        );
+                                        if use_xf {
+                                            unsafe {
+                                                dc.SetTransform(&prev_xf);
+                                            }
+                                        }
+                                        inner
+                                    },
+                                );
+                                unsafe {
                                     dc.SetTextAntialiasMode(prev_aa);
                                 }
+                                draw_res?;
                                 // Hover timestamp whisper (subtle elapsed time next to controls).
                                 if is_hov && media_has_dur {
                                     let pos_s = crate::media::format_duration(
@@ -2174,6 +2244,20 @@ impl UnifiedBarState {
                             } else {
                                 None
                             };
+                            let mut xf_guard = prev_xform.map(|prev| {
+                                struct ResetXf<'a> {
+                                    dc: &'a ID2D1DeviceContext,
+                                    prev: windows_numerics::Matrix3x2,
+                                }
+                                impl Drop for ResetXf<'_> {
+                                    fn drop(&mut self) {
+                                        unsafe {
+                                            self.dc.SetTransform(&self.prev);
+                                        }
+                                    }
+                                }
+                                ResetXf { dc, prev }
+                            });
                             if wid == "timer" {
                                 use crate::widgets::render::timer_icons::{
                                     draw_stopwatch_icon, draw_true_arc, make_round_stroke,
@@ -2229,6 +2313,14 @@ impl UnifiedBarState {
                                     stroke_rr(dc, pill, pill.h * 0.5, &pbd, 0.85);
 
                                     // Clip safely inside pill while width smoothly morphs 30 <-> 78 DIP.
+                                    struct TimerClipGuard<'a>(&'a ID2D1DeviceContext);
+                                    impl Drop for TimerClipGuard<'_> {
+                                        fn drop(&mut self) {
+                                            unsafe {
+                                                self.0.PopAxisAlignedClip();
+                                            }
+                                        }
+                                    }
                                     unsafe {
                                         dc.PushAxisAlignedClip(
                                             &D2D_RECT_F {
@@ -2240,6 +2332,7 @@ impl UnifiedBarState {
                                             windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
                                         );
                                     }
+                                    let _timer_clip = TimerClipGuard(dc);
 
                                     // True rounded-cap mini progress ring on the left of the pill.
                                     let rx = pill.x + 11.5;
@@ -2346,9 +2439,6 @@ impl UnifiedBarState {
                                             centered: true,
                                         },
                                     )?;
-                                    unsafe {
-                                        dc.PopAxisAlignedClip();
-                                    }
                                 }
                             } else if wid == "clipboard" {
                                 crate::widgets::render::clipboard_icons::draw_clipboard_bar_icon(
@@ -2429,11 +2519,7 @@ impl UnifiedBarState {
                                     &fg,
                                 );
                             }
-                            if let Some(prev) = prev_xform {
-                                unsafe {
-                                    dc.SetTransform(&prev);
-                                }
-                            }
+                            drop(xf_guard.take());
                         }
                     }
                 }
@@ -2480,9 +2566,28 @@ impl UnifiedBarState {
                     }
                 }
             }
-            if let (Some(ci), Some(cwid)) = (geom.center_island, groups.center) {
+            if let Some(ci) = geom.center_island
+                && !groups.center_items.is_empty()
+            {
                 let ci = shift(ci);
-                draw_item(dc, text, cwid, ci, &mut hits, &mut media_sub_hits)?;
+                let mut x = ci.x + 10.0;
+                for (idx, wid) in groups.center_items.iter().enumerate() {
+                    let w = width_of(wid);
+                    if x + w <= ci.right() - 2.0 {
+                        draw_item(
+                            dc,
+                            text,
+                            wid,
+                            Rect::new(x, ci.y, w, ci.h),
+                            &mut hits,
+                            &mut media_sub_hits,
+                        )?;
+                    }
+                    x += w;
+                    if idx + 1 < groups.center_items.len() {
+                        x += item_gap;
+                    }
+                }
             }
             if let Some(ri) = geom.right_island {
                 let ri = shift(ri);
@@ -2522,6 +2627,33 @@ impl UnifiedBarState {
                         x += item_gap;
                     }
                 }
+            }
+            if let Some((_drag_wid, drag_anchor, drag_cur_x, drop_x)) = drag_overlay {
+                let origin_r = Rect::new(
+                    drag_anchor.x,
+                    top_pad + 3.0,
+                    drag_anchor.w,
+                    drag_bar_h - 6.0,
+                );
+                let ghost_bg = make_brush(
+                    dc,
+                    Rgba::new(tok.accent.r, tok.accent.g, tok.accent.b, 56),
+                )?;
+                let ghost_rim = make_brush(dc, tok.accent)?;
+                fill_rr(dc, origin_r, 8.0, &ghost_bg);
+                stroke_rr(dc, origin_r, 8.0, &ghost_rim, 1.2);
+                // Floating translucent pill following cursor X
+                let gw = drag_anchor.w.clamp(24.0, 72.0);
+                let gx = (drag_cur_x - gw * 0.5).clamp(4.0, (drag_bar_w - gw - 4.0).max(4.0));
+                let ghost_r = Rect::new(gx, top_pad + 4.0, gw, drag_bar_h - 8.0);
+                let fbg = make_brush(
+                    dc,
+                    Rgba::new(tok.accent.r, tok.accent.g, tok.accent.b, 92),
+                )?;
+                fill_rr(dc, ghost_r, 9.0, &fbg);
+                // Crisp vertical drop indicator line at target insertion point
+                let drop_r = Rect::new(drop_x - 1.5, top_pad + 4.0, 3.0, drag_bar_h - 8.0);
+                fill_rr(dc, drop_r, 1.5, &ghost_rim);
             }
             Ok(())
         });

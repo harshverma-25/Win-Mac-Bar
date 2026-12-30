@@ -87,10 +87,9 @@ fn read_process_stem(pid: u32) -> Option<String> {
     }
     let full = String::from_utf16_lossy(&buf[..size as usize]);
     let fname = full.rsplit(['\\', '/']).next()?;
-    let stem = if fname.len() >= 4 && fname[fname.len() - 4..].eq_ignore_ascii_case(".exe") {
-        &fname[..fname.len() - 4]
-    } else {
-        fname
+    let stem = match fname.rsplit_once('.') {
+        Some((s, ext)) if ext.eq_ignore_ascii_case("exe") => s,
+        _ => fname,
     };
     Some(title_case_stem(stem))
 }

@@ -453,9 +453,6 @@ unsafe extern "system" fn overlay_wndproc(
         WM_LBUTTONUP => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            unsafe {
-                let _ = ReleaseCapture();
-            }
             if st.dragging {
                 st.drag_cur = (x, y);
                 let sel = st.active_selection();
@@ -474,8 +471,31 @@ unsafe extern "system" fn overlay_wndproc(
                     );
                 }
                 st.done = true;
+            }
+            // Drop `&mut OverlayState` borrow before calling `ReleaseCapture()` (avoids re-entrant UB).
+            let done = st.done;
+            let _ = st;
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            if done {
                 unsafe { PostQuitMessage(0) };
             }
+            return LRESULT(0);
+        }
+        0x0215 /* WM_CAPTURECHANGED */ => {
+            st.dragging = false;
+            return LRESULT(0);
+        }
+        0x0010 /* WM_CLOSE */ => {
+            st.result = None;
+            st.done = true;
+            unsafe { PostQuitMessage(0) };
+            return LRESULT(0);
+        }
+        0x0002 /* WM_DESTROY */ => {
+            st.done = true;
+            unsafe { PostQuitMessage(0) };
             return LRESULT(0);
         }
         WM_RBUTTONDOWN => {
@@ -553,6 +573,15 @@ pub fn run_capture_overlay(
         )
     }
     .ok()?;
+    struct DestroyOnDrop(HWND);
+    impl Drop for DestroyOnDrop {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = DestroyWindow(self.0);
+            }
+        }
+    }
+    let _hwnd_guard = DestroyOnDrop(hwnd);
 
     let factory: ID2D1Factory =
         unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }.ok()?;

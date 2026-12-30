@@ -165,7 +165,8 @@ pub fn clear_cpu_art_cache() {
     }
 }
 
-/// FNV-1a key incorporating track key and encoded byte length.
+/// FNV-1a key incorporating track key, encoded byte length, and a sampled content fingerprint
+/// so same-length artwork replacements never collide in cache (WB-13).
 pub fn hash_art_key(key: &str, bytes_len: usize) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for b in key.bytes() {
@@ -173,6 +174,22 @@ pub fn hash_art_key(key: &str, bytes_len: usize) -> u64 {
         h = h.wrapping_mul(0x100000001b3);
     }
     h ^ (bytes_len as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
+/// Content-aware FNV-1a key incorporating track key, byte length, and up to 128 sampled bytes.
+pub fn hash_art_content(key: &str, bytes: &[u8]) -> u64 {
+    let mut h = hash_art_key(key, bytes.len());
+    if !bytes.is_empty() {
+        let step = (bytes.len() / 128).max(1);
+        for &b in bytes.iter().step_by(step) {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        // Always include tail byte so trailing differences also bust the cache.
+        h ^= bytes[bytes.len() - 1] as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
 }
 
 /// Decodes encoded image bytes into premultiplied 32bpp BGRA pixels via cached WIC factory.
@@ -275,8 +292,10 @@ pub fn get_or_decode_bitmap(
     key: &str,
     bytes: &[u8],
 ) -> Option<ID2D1Bitmap> {
-    let dc_ptr = dc as *const _ as usize;
-    let cache_key = hash_art_key(key, bytes.len());
+    use windows::core::Interface;
+    let dc_ptr = dc.as_raw() as usize;
+    let cache_key = hash_art_content("", bytes);
+    let _ = key; // CPU and GPU caches share the same content identity.
     if let Some(hit) = GPU_ART_CACHES.with(|cell| {
         let mut all = cell.borrow_mut();
         all.get_mut(&dc_ptr)?.get_and_touch(cache_key)
@@ -387,9 +406,9 @@ pub fn draw_rounded_bitmap_alpha(
     }
 }
 
-/// Extracts a pleasant dominant RGB tint from raw thumbnail bytes (single decode, cached).
+/// Extracts a pleasant dominant RGB tint from raw thumbnail bytes (single decode, content-hashed cache).
 pub fn extract_dominant_color(bytes: &[u8]) -> Option<Rgba> {
-    let key = hash_art_key("__dom__", bytes.len());
+    let key = hash_art_content("", bytes);
     if let Ok(mut c) = cpu_cache().lock()
         && let Some(hit) = c.get_and_touch(key)
     {

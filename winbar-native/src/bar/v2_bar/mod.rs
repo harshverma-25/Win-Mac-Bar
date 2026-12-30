@@ -117,19 +117,10 @@ const BAR_CLASS: &str = "WinBarV3UnifiedTopBar";
 const POPUP_CLASS: &str = "WinBarV3UnifiedPopup";
 const TIMER_CLOCK: usize = 101;
 const TIMER_SMOKE_CLOSE: usize = 102;
-const TIMER_MEDIA_SPIN: usize = 103;
 const TIMER_SPOT_DEBOUNCE: usize = 104;
 const TIMER_MEDIA_SEARCH_DEBOUNCE: usize = 105;
 const TIMER_MEDIA_VOLUME_SAVE: usize = 106;
 const TIMER_YTDLP_PREWARM: usize = 107;
-const TIMER_CLOCK_ANIM: usize = 108;
-const TIMER_STATS_ANIM: usize = 109;
-const TIMER_CC_ANIM: usize = 110;
-const TIMER_BAR_ANIM: usize = 111;
-const TIMER_TIMER_ANIM: usize = 112;
-const TIMER_CLIP_ANIM: usize = 113;
-const TIMER_WEATHER_ANIM: usize = 114;
-const TIMER_SPOT_ANIM: usize = 115;
 const EDIT_SUBCLASS_ID: usize = 0x5742_0101;
 const HOTKEY_SPOTLIGHT_ID: i32 = 9001;
 const VK_ESCAPE: usize = 0x1B;
@@ -169,12 +160,27 @@ const WM_APP_POPUP_WHEEL: u32 = WM_APP + 116;
 const WM_APP_WEATHER_UPDATE: u32 = WM_APP + 117;
 const WM_APP_POPUP_DROPFILES: u32 = WM_APP + 118;
 const WM_APP_NOTIF_UPDATE: u32 = WM_APP + 119;
-const TIMER_NOTIF_ANIM: usize = 116;
+const WM_APP_TOAST_MOVE: u32 = WM_APP + 140;
+const WM_APP_TOAST_LEAVE: u32 = WM_APP + 141;
+const WM_APP_TOAST_CLICK: u32 = WM_APP + 142;
+const WM_APP_POPUP_CAPTURE_LOST: u32 = WM_APP + 143;
+const TIMER_POPUP_EXIT: usize = 117;
+/// Unified single-frame animation scheduler timer (16 ms active, 80 ms ambient weather, stopped when idle).
+const TIMER_ANIM_FRAME: usize = 118;
 
 static REGISTER_POPUP_CLASS: std::sync::Once = std::sync::Once::new();
 
 /// Async results delivered off-thread for widget popups (drives, notes, weather, notifications).
 enum WidgetAsyncEvent {
+    CaptureFinished(Option<crate::widgets::screenshot::CapturedRegion>),
+    Gallery {
+        generation: u64,
+        items: Vec<crate::widgets::screenshot::RecentScreenshot>,
+    },
+    Shelf {
+        generation: u64,
+        state: crate::widgets::shelf::ShelfState,
+    },
     Drives(Vec<crate::services::stats::DriveInfo>),
     Notes(NotesState),
     Weather(Option<crate::widgets::weather::WeatherCache>),
@@ -317,6 +323,19 @@ struct BarHit {
     rect: Rect,
 }
 
+#[derive(Debug, Clone)]
+struct BarDragState {
+    wid: &'static str,
+    anchor: Rect,
+    start_x: f32,
+    cur_x: f32,
+    click_x: f32,
+    dragging: bool,
+    target_zone: &'static str,
+    target_idx: usize,
+    drop_x: f32,
+}
+
 struct UnifiedBarState {
     runtime: AppRuntime,
     gpu: GpuDevice,
@@ -324,6 +343,10 @@ struct UnifiedBarState {
     host: CompositionHost,
     _appbar: Option<AppBarReservation>,
     _tray: Option<TrayIconGuard>,
+    disable_appbar: bool,
+    disable_tray: bool,
+    safe_mode: bool,
+    taskbar_created_msg: u32,
     bar_hwnd: HWND,
     bar_height: f32,
     window_height: f32,
@@ -338,9 +361,14 @@ struct UnifiedBarState {
     hovered: Option<&'static str>,
     bar_cursor: crate::ui::CursorKind,
     hits: Vec<BarHit>,
+    bar_drag: Option<BarDragState>,
+    user_avatar_bytes: Option<std::sync::Arc<[u8]>>,
+    user_spin_t: f32,
     popups: PopupManager,
     popup_hwnd: Option<HWND>,
     popup_host: Option<CompositionHost>,
+    popup_closing: bool,
+    anim_frame_interval_ms: u32,
     popup_w_dip: f32,
     popup_h_dip: f32,
     cc_state: ControlCenterState,
@@ -417,7 +445,10 @@ struct UnifiedBarState {
     bar_anim_active: bool,
     last_audio_state: Option<(u8, bool)>,
     widget_drives_cache: Vec<crate::services::stats::DriveInfo>,
-    widget_drives_tick: u32,
+    geometry_cache: Option<((BarStyle, [u32; 5]), BarGeometry)>,
+    widget_load_generation: u64,
+    capture_loading: bool,
+    widget_drives_last_refresh: Option<Instant>,
     widget_notes_cache: NotesState,
     widget_shelf: crate::widgets::shelf::ShelfState,
     notes_hovered: Option<WidgetAction>,
@@ -426,6 +457,10 @@ struct UnifiedBarState {
     notif_state: crate::widgets::notifications::NotificationsState,
     notif_anim: crate::widgets::notifications_anim::NotificationsAnimState,
     notif_anim_active: bool,
+    toast_hwnd: Option<HWND>,
+    toast_host: Option<CompositionHost>,
+    toast_hovered: bool,
+    toast_x_hovered: bool,
     pending_shelf_drag: Option<(u64, f32, f32)>,
     notes_edit_hwnd: Option<HWND>,
     widget_weather_cache: Option<crate::widgets::weather::WeatherCache>,
@@ -446,6 +481,7 @@ mod popup_spotlight;
 mod popup_widgets;
 mod popup_wndproc;
 mod startup;
+mod toast;
 mod window_proc;
 
 pub use window_proc::run_winbar;

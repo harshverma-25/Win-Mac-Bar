@@ -1,9 +1,9 @@
 ; Inno Setup 6 Installer Script for WinBar 3.0 Native (DRAFT — ISCC.exe not yet installed locally)
 ; Preserves exact WinBar v2 AppId for seamless in-place upgrade when approved for release.
-#define MyAppName "WinBar"
+#define MyAppName "Infinity Bar"
 #define MyAppVersion "3.0.0-dev.0"
 #define MyAppPublisher "Harsh Verma"
-#define MyAppURL "https://github.com/harshverma-25/Win-Mac-Bar"
+#define MyAppURL "https://github.com/harshverma-25/infinity-bar"
 #define MyAppExeName "winbar-native.exe"
 
 [Setup]
@@ -18,8 +18,8 @@ DefaultDirName={localappdata}\Programs\{#MyAppName}
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 OutputDir=..\target\installer
-OutputBaseFilename=WinBar-Setup-v{#MyAppVersion}
-SetupIconFile=..\..\assets\winbar.ico
+OutputBaseFilename=InfinityBar-Setup-v{#MyAppVersion}
+SetupIconFile=..\..\assets\infinity-bar.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma2/max
 SolidCompression=yes
@@ -31,7 +31,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
-Name: "autostart"; Description: "Launch WinBar automatically when Windows starts"; GroupDescription: "Startup:"; Flags: unchecked
+Name: "autostart"; Description: "Launch Infinity Bar automatically when Windows starts"; GroupDescription: "Startup:"; Flags: unchecked
 
 [Files]
 Source: "..\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion

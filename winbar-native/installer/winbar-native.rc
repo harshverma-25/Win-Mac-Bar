@@ -1,5 +1,5 @@
-// WinBar 3.0 Native Windows resource script (icon + manifest + version info).
-1 ICON "..\\..\\assets\\winbar.ico"
+// Infinity Bar Native Windows resource script (icon + manifest + version info).
+1 ICON "..\\..\\assets\\infinity-bar.ico"
 1 24 "winbar-native.exe.manifest"
 
 1 VERSIONINFO
@@ -16,12 +16,12 @@ BEGIN
         BLOCK "040904B0"
         BEGIN
             VALUE "CompanyName", "Harsh Verma\0"
-            VALUE "FileDescription", "WinBar 3.0 Native Menu Bar for Windows 11\0"
+            VALUE "FileDescription", "Infinity Bar Native Menu Bar for Windows 11\0"
             VALUE "FileVersion", "3.0.0-dev.0\0"
             VALUE "InternalName", "winbar-native\0"
             VALUE "LegalCopyright", "MIT License\0"
             VALUE "OriginalFilename", "winbar-native.exe\0"
-            VALUE "ProductName", "WinBar\0"
+            VALUE "ProductName", "Infinity Bar\0"
             VALUE "ProductVersion", "3.0.0-dev.0\0"
         END
     END

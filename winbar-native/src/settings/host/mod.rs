@@ -25,7 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{HSTRING, PCWSTR};
 
-use crate::config::schema::{ConfigThemeMode, MotionPref, WinBarConfig};
+use crate::config::schema::{ConfigThemeMode, WinBarConfig};
 use crate::config::storage::atomic_write_text;
 use crate::error::{Result, WinBarError};
 use crate::render::anim::MotionMode;
@@ -53,8 +53,15 @@ const TIMER_SMOKE_CLOSE: usize = 61;
 const TIMER_SAVE_DEBOUNCE: usize = 62;
 const VK_ESCAPE: usize = 0x1B;
 const VK_BACK: usize = 0x08;
+const VK_TAB: usize = 0x09;
+const VK_RETURN: usize = 0x0D;
+const VK_SPACE: usize = 0x20;
+const VK_LEFT: usize = 0x25;
 const VK_UP: usize = 0x26;
+const VK_RIGHT: usize = 0x27;
 const VK_DOWN: usize = 0x28;
+const VK_SHIFT: i32 = 0x10;
+const WM_CAPTURECHANGED: u32 = 0x0215;
 
 /// Posted to the owning `BarWindow` after any config change has been saved.
 pub const WM_APP_SETTINGS_CHANGED: u32 = WM_APP + 120;
@@ -77,6 +84,7 @@ pub struct SettingsHostState {
     dark_mode: bool,
     transparency_on: bool,
     hovered_action: Option<SettingsAction>,
+    focused_action: Option<SettingsAction>,
     hits: Vec<SettingsHit>,
     drop_targets: Vec<WidgetDropTarget>,
     dragging_slider: Option<(SliderId, Rect)>,
@@ -100,14 +108,25 @@ pub(super) fn open_path_shell(path: &Path) {
     }
 }
 
-pub(super) fn build_monitor_options() -> Vec<(String, String)> {
-    let mut out = vec![("primary".to_owned(), "Primary Monitor".to_owned())];
-    for m in enumerate_monitors() {
-        let w = m.bounds.right - m.bounds.left;
-        let h = m.bounds.bottom - m.bounds.top;
-        out.push((m.name.clone(), format!("{} ({w}×{h})", m.name)));
+pub(super) fn format_monitor_options(monitors: &[(String, bool)]) -> Vec<(String, String)> {
+    let mut out = vec![("primary".to_owned(), "Main screen".to_owned())];
+    let mut extra_idx = 2usize;
+    for (name, is_primary) in monitors {
+        if *is_primary {
+            continue;
+        }
+        out.push((name.clone(), format!("Screen {extra_idx}")));
+        extra_idx += 1;
     }
     out
+}
+
+pub(super) fn build_monitor_options() -> Vec<(String, String)> {
+    let raw: Vec<(String, bool)> = enumerate_monitors()
+        .into_iter()
+        .map(|m| (m.name, m.primary))
+        .collect();
+    format_monitor_options(&raw)
 }
 
 /// Opens (or brings to front) the standalone `980×700` DIP Settings window owned by the live bar.
@@ -158,12 +177,22 @@ pub fn open_live_settings_window(
         win_error: err.code().0 as u32,
     })?;
     let cls = HSTRING::from(SETTINGS_CLASS);
-    let title = HSTRING::from("WinBar Settings");
+    let title = HSTRING::from("Infinity Bar Settings");
     let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
+    let app_icon = unsafe {
+        windows::Win32::UI::WindowsAndMessaging::LoadIconW(
+            Some(HINSTANCE(hmod.0)),
+            PCWSTR(std::ptr::without_provenance::<u16>(1)),
+        )
+        .ok()
+    }
+    .unwrap_or_default();
     let wc = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
         lpfnWndProc: Some(settings_wnd_proc),
         hInstance: HINSTANCE(hmod.0),
+        hIcon: app_icon,
+        hIconSm: app_icon,
         hCursor: cursor,
         lpszClassName: PCWSTR(cls.as_ptr()),
         ..Default::default()
@@ -223,6 +252,7 @@ pub fn open_live_settings_window(
     let host = CompositionHost::new_with_options(hwnd, &gpu, cw_px, ch_px, 8.0 * scale, false)?;
 
     let mut state = SettingsState::new(config);
+    state.launch_at_login = actions::is_launch_at_login_enabled();
     state.set_page(initial_page);
     state.set_paths(data_dir);
     state.monitors = build_monitor_options();
@@ -242,6 +272,7 @@ pub fn open_live_settings_window(
         dark_mode,
         transparency_on,
         hovered_action: None,
+        focused_action: None,
         hits: Vec::new(),
         drop_targets: Vec::new(),
         dragging_slider: None,
@@ -249,8 +280,13 @@ pub fn open_live_settings_window(
         update_rx,
         update_tx,
     });
+    let entrance_mode = match st.state.config.motion_mode {
+        crate::config::schema::MotionPref::Expressive => MotionMode::Expressive,
+        crate::config::schema::MotionPref::Crisp => MotionMode::Crisp,
+        crate::config::schema::MotionPref::Reduced => MotionMode::Reduced,
+    };
     st.render()?;
-    st.host.play_entrance(MotionMode::Crisp)?;
+    st.host.play_entrance(entrance_mode)?;
 
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(st) as isize);
@@ -422,6 +458,20 @@ unsafe extern "system" fn settings_wnd_proc(
                 }
                 return LRESULT(0);
             }
+            WM_CAPTURECHANGED => {
+                let mut changed = false;
+                if st.dragging_slider.take().is_some() {
+                    st.flush_debounced_save(hwnd);
+                    changed = true;
+                }
+                if st.state.drag.take().is_some() {
+                    changed = true;
+                }
+                if changed {
+                    let _ = st.render();
+                }
+                return LRESULT(0);
+            }
             WM_CHAR => {
                 let ch_u = wparam.0 as u32;
                 if let Some(ch) = char::from_u32(ch_u) {
@@ -458,6 +508,54 @@ unsafe extern "system" fn settings_wnd_proc(
                     }
                 }
             }
+            WM_KEYDOWN if wparam.0 == VK_TAB => {
+                if !st.hits.is_empty() {
+                    let shift =
+                        unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(VK_SHIFT) }
+                            < 0;
+                    let len = st.hits.len();
+                    let cur = st
+                        .focused_action
+                        .as_ref()
+                        .and_then(|fa| st.hits.iter().position(|h| &h.action == fa));
+                    let next = match (cur, shift) {
+                        (None, false) => 0,
+                        (None, true) => len - 1,
+                        (Some(i), false) => (i + 1) % len,
+                        (Some(i), true) => (i + len - 1) % len,
+                    };
+                    st.focused_action = Some(st.hits[next].action.clone());
+                    let _ = st.render();
+                }
+                return LRESULT(0);
+            }
+            WM_KEYDOWN if (wparam.0 == VK_RETURN || wparam.0 == VK_SPACE)
+                && st.state.search_focus == SearchFocus::None =>
+            {
+                if let Some(fa) = st.focused_action.clone()
+                    && let Some(hit) = st.hits.iter().find(|h| h.action == fa).cloned()
+                {
+                    let cx = hit.rect.x + hit.rect.w * 0.5;
+                    let cy = hit.rect.y + hit.rect.h * 0.5;
+                    st.dispatch(fa, cx, cy, hwnd);
+                    return LRESULT(0);
+                }
+            }
+            WM_KEYDOWN if (wparam.0 == VK_LEFT || wparam.0 == VK_RIGHT)
+                && st.state.search_focus == SearchFocus::None =>
+            {
+                if let Some(SettingsAction::Slider(sid)) = st.focused_action {
+                    let (lo, hi) = sid.bounds();
+                    let step = 1.0 / (hi - lo).max(1) as f32;
+                    let cur = st.current_slider_ratio(sid);
+                    let delta = if wparam.0 == VK_RIGHT { step } else { -step };
+                    if st.apply_slider_ratio(sid, (cur + delta).clamp(0.0, 1.0)) {
+                        st.persist_and_notify();
+                        let _ = st.render();
+                    }
+                    return LRESULT(0);
+                }
+            }
             WM_KEYDOWN if wparam.0 == VK_ESCAPE => {
                 if st.state.search_focus != SearchFocus::None {
                     match st.state.search_focus {
@@ -466,6 +564,8 @@ unsafe extern "system" fn settings_wnd_proc(
                         SearchFocus::None => {}
                     }
                     st.state.search_focus = SearchFocus::None;
+                    let _ = st.render();
+                } else if st.focused_action.take().is_some() {
                     let _ = st.render();
                 } else {
                     unsafe {
@@ -479,6 +579,32 @@ unsafe extern "system" fn settings_wnd_proc(
                 if new_dpi >= 96 {
                     st.dpi = new_dpi;
                 }
+                if lparam.0 != 0 {
+                    let suggested =
+                        unsafe { &*(lparam.0 as *const windows::Win32::Foundation::RECT) };
+                    unsafe {
+                        let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
+                            hwnd,
+                            None,
+                            suggested.left,
+                            suggested.top,
+                            suggested.right - suggested.left,
+                            suggested.bottom - suggested.top,
+                            windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER
+                                | windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
+                        );
+                    }
+                }
+                let new_scale = st.dpi.max(96) as f32 / 96.0;
+                let mut rc = windows::Win32::Foundation::RECT::default();
+                unsafe {
+                    let _ = GetClientRect(hwnd, &mut rc);
+                }
+                let cw_px = (rc.right - rc.left).max(1) as u32;
+                let ch_px = (rc.bottom - rc.top).max(1) as u32;
+                st.lw = cw_px as f32 / new_scale;
+                st.lh = ch_px as f32 / new_scale;
+                let _ = st.host.resize(cw_px, ch_px, 8.0 * new_scale);
                 if let Some(t) = theme_probe::query_system_theme().ok_ref() {
                     st.dark_mode = t.system_dark;
                     st.transparency_on = t.transparency_on;
@@ -602,3 +728,30 @@ unsafe extern "system" fn settings_wnd_proc(
 }
 
 mod actions;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_monitor_options_deduplicates_primary() {
+        let one = format_monitor_options(&[("\\\\.\\DISPLAY1".to_owned(), true)]);
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0], ("primary".to_owned(), "Main screen".to_owned()));
+
+        let two = format_monitor_options(&[
+            ("\\\\.\\DISPLAY1".to_owned(), true),
+            ("\\\\.\\DISPLAY2".to_owned(), false),
+            ("\\\\.\\DISPLAY3".to_owned(), false),
+        ]);
+        assert_eq!(two.len(), 3);
+        assert_eq!(
+            two[1],
+            ("\\\\.\\DISPLAY2".to_owned(), "Screen 2".to_owned())
+        );
+        assert_eq!(
+            two[2],
+            ("\\\\.\\DISPLAY3".to_owned(), "Screen 3".to_owned())
+        );
+    }
+}

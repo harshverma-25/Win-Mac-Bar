@@ -1,4 +1,4 @@
-//! Embeds `assets/winbar.ico`, `winbar-native.exe.manifest`, and `VERSIONINFO` via `rc.exe`.
+//! Embeds `assets/infinity-bar.ico`, `winbar-native.exe.manifest`, and `VERSIONINFO` via `rc.exe`.
 //! Degrades gracefully with a cargo warning if the Windows SDK `rc.exe` is unavailable.
 
 use std::env;
@@ -31,7 +31,7 @@ fn find_rc_exe() -> Option<PathBuf> {
 fn main() {
     println!("cargo:rerun-if-changed=installer/winbar-native.rc");
     println!("cargo:rerun-if-changed=installer/winbar-native.exe.manifest");
-    println!("cargo:rerun-if-changed=../assets/winbar.ico");
+    println!("cargo:rerun-if-changed=../assets/infinity-bar.ico");
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;

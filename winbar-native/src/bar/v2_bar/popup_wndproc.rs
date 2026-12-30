@@ -167,7 +167,25 @@ pub(super) unsafe extern "system" fn popup_wnd_proc(
             }
             WM_MOUSEMOVE => {
                 unsafe {
+                    use windows::Win32::UI::Input::KeyboardAndMouse::{
+                        TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+                    };
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    let _ = TrackMouseEvent(&mut tme);
                     let _ = SendMessageW(bar_hwnd, WM_APP_POPUP_MOVE, Some(wparam), Some(lparam));
+                }
+                return LRESULT(0);
+            }
+            0x02A3 /* WM_MOUSELEAVE */ => {
+                // Send out-of-bounds coords (-1, -1) so every popup cleanly clears hover states.
+                let offscreen = LPARAM(((-1i16 as u16 as usize) | ((-1i16 as u16 as usize) << 16)) as isize);
+                unsafe {
+                    let _ = SendMessageW(bar_hwnd, WM_APP_POPUP_MOVE, Some(WPARAM(0)), Some(offscreen));
                 }
                 return LRESULT(0);
             }
@@ -178,9 +196,21 @@ pub(super) unsafe extern "system" fn popup_wnd_proc(
                 }
                 return LRESULT(0);
             }
-            WM_LBUTTONUP | WM_CAPTURECHANGED => {
+            WM_LBUTTONUP => {
                 unsafe {
                     let _ = SendMessageW(bar_hwnd, WM_APP_POPUP_UP, Some(wparam), Some(lparam));
+                }
+                return LRESULT(0);
+            }
+            WM_CAPTURECHANGED => {
+                // Never fire click actions on capture loss; cancel active drags/pending clicks.
+                unsafe {
+                    let _ = SendMessageW(
+                        bar_hwnd,
+                        WM_APP_POPUP_CAPTURE_LOST,
+                        Some(wparam),
+                        Some(lparam),
+                    );
                 }
                 return LRESULT(0);
             }
@@ -236,12 +266,17 @@ pub(super) unsafe extern "system" fn popup_wnd_proc(
                     DragFinish(hdrop);
                     if !paths.is_empty() {
                         let boxed = Box::into_raw(Box::new(paths));
-                        let _ = PostMessageW(
+                        if PostMessageW(
                             Some(bar_hwnd),
                             WM_APP_POPUP_DROPFILES,
                             WPARAM(boxed as usize),
                             LPARAM(0),
-                        );
+                        )
+                        .is_err()
+                        {
+                            // Reclaim heap payload if posting failed (WB-12).
+                            drop(Box::from_raw(boxed));
+                        }
                     }
                 }
                 return LRESULT(0);

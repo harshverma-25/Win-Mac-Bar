@@ -1,4 +1,7 @@
-//! `user` widget: account identity, initials fallback, Settings route, and explicit power actions.
+//! `user` widget: real Windows account avatar, Settings route, and explicit power actions.
+
+use std::fs;
+use std::sync::Arc;
 
 use crate::services::system_actions::PowerAction;
 
@@ -10,12 +13,13 @@ pub enum UserPopupAction {
     Power(PowerAction),
 }
 
-/// Account metadata displayed by the `user` widget.
+/// Account metadata + avatar displayed by the `user` widget.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserState {
     pub display_name: String,
     pub initials: String,
     pub has_update: bool,
+    pub avatar_bytes: Option<Arc<[u8]>>,
 }
 
 impl UserState {
@@ -42,7 +46,124 @@ impl UserState {
             },
             display_name,
             has_update,
+            avatar_bytes: None,
         }
+    }
+
+    pub fn with_avatar(mut self, avatar_bytes: Option<Arc<[u8]>>) -> Self {
+        self.avatar_bytes = avatar_bytes;
+        self
+    }
+}
+
+/// Reads the current Windows account picture JPEG bytes directly from the Windows Registry
+/// (`HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\AccountPicture\Users\<SID>\Image192`),
+/// falling back to `Image96` / `Image240`. Pure Win32, zero PowerShell.
+pub fn load_windows_avatar_bytes() -> Option<Arc<[u8]>> {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
+    use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_VALUE_TYPE, RegCloseKey, RegOpenKeyExW,
+        RegQueryValueExW,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows::core::{HSTRING, PCWSTR, PWSTR};
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn ConvertSidToStringSidW(
+            sid: windows::Win32::Security::PSID,
+            string_sid: *mut PWSTR,
+        ) -> i32;
+    }
+
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;
+        let mut needed = 0u32;
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+        if needed == 0 {
+            let _ = CloseHandle(token);
+            return None;
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let ok = GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buf.as_mut_ptr().cast()),
+            needed,
+            &mut needed,
+        );
+        let _ = CloseHandle(token);
+        if ok.is_err() {
+            return None;
+        }
+        let tu = &*(buf.as_ptr() as *const TOKEN_USER);
+        let mut sid_pwstr = PWSTR::null();
+        if ConvertSidToStringSidW(tu.User.Sid, &mut sid_pwstr) == 0 || sid_pwstr.is_null() {
+            return None;
+        }
+        let sid = sid_pwstr.to_string().ok();
+        let _ = LocalFree(Some(HLOCAL(sid_pwstr.0.cast())));
+        let sid = sid?;
+
+        let subkey = HSTRING::from(format!(
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\AccountPicture\Users\{sid}"
+        ));
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(subkey.as_ptr()),
+            Some(0),
+            KEY_READ,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return None;
+        }
+
+        let mut bytes = None;
+        for name in ["Image192", "Image240", "Image96", "Image448"] {
+            let val_name = HSTRING::from(name);
+            let mut val_type = REG_VALUE_TYPE(0);
+            let mut data_len = 0u32;
+            if RegQueryValueExW(
+                hkey,
+                PCWSTR(val_name.as_ptr()),
+                None,
+                Some(&mut val_type),
+                None,
+                Some(&mut data_len),
+            )
+            .is_ok()
+                && data_len >= 4
+            {
+                let mut wbuf = vec![0u16; (data_len as usize).div_ceil(2)];
+                if RegQueryValueExW(
+                    hkey,
+                    PCWSTR(val_name.as_ptr()),
+                    None,
+                    Some(&mut val_type),
+                    Some(wbuf.as_mut_ptr().cast()),
+                    Some(&mut data_len),
+                )
+                .is_ok()
+                {
+                    let end = wbuf.iter().position(|&c| c == 0).unwrap_or(wbuf.len());
+                    let path_str = String::from_utf16_lossy(&wbuf[..end]);
+                    if let Ok(raw) = fs::read(path_str.trim())
+                        && !raw.is_empty()
+                        && raw.len() <= 2 * 1024 * 1024
+                    {
+                        bytes = Some(Arc::<[u8]>::from(raw));
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = RegCloseKey(hkey);
+        bytes
     }
 }
 

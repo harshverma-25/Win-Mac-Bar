@@ -3,7 +3,7 @@ name = "winbar-native"
 version = "3.0.0-dev.0"
 edition = "2024"
 license = "MIT"
-description = "WinBar 3.0 native Windows 11 foundation (Phase 1)"
+description = "Infinity Bar native Windows 11 macOS-style menu bar (Rust + Direct2D)"
 publish = false
 
 [features]

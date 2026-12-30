@@ -1,10 +1,12 @@
-//! **Notification Center** popup renderer (DND, Clear?, scrollable cards, permission guide).
+//! **macOS-style frosted glass Notification Center** popup renderer (`380 × 440 DIP`).
+//! Adapts automatically to WinBar's active theme & live Windows acrylic blur behind the popup:
+//! translucent glass cards (`r = 18`), specular rims, macOS squircle app icons (`38×38`, `r = 10`),
+//! header subtitle (`Today · N updates`), circular DND moon button, frosted `Clear` capsule,
+//! and NO duplicate-Windows-banner footer link.
 
 use super::*;
 
-/// Renders the **Notification Center popup** (`340 × 420 DIP`) with DND toggle,
-/// Clear All confirmation, scrollable glass cards, hover × dismiss, empty state,
-/// and a permission guide if Windows blocks `UserNotificationListener`.
+/// Renders the **macOS-style Notification Center popup** (`380 × 440 DIP`).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_notifications(
     dc: &ID2D1DeviceContext,
@@ -17,82 +19,127 @@ pub(super) fn draw_notifications(
     hits: &mut Vec<WidgetHit>,
 ) -> Result<()> {
     use crate::widgets::notifications::{NotifAccessState, format_relative_time, now_epoch_sec};
+    use crate::widgets::render::toast_banner::draw_macos_app_squircle;
 
-    let pad = 14.0_f32;
-    let hdr_h = 46.0_f32;
+    let pad = 16.0_f32;
+    let hdr_h = 62.0_f32;
     let fg = as_brush(&make_brush(dc, tok.fg)?)?;
     let dim = as_brush(&make_brush(dc, tok.fg_muted)?)?;
     let rss = timer_icons::make_round_stroke(factory);
 
-    // Header: Title + unread count pill
+    let glass_card = |dc: &ID2D1DeviceContext, hov: bool| -> Result<_> {
+        make_brush(
+            dc,
+            if tok.is_dark {
+                Rgba::new(255, 255, 255, if hov { 34 } else { 20 })
+            } else {
+                Rgba::new(255, 255, 255, if hov { 188 } else { 150 })
+            },
+        )
+    };
+    let glass_rim = |dc: &ID2D1DeviceContext, hov: bool| -> Result<_> {
+        make_brush(
+            dc,
+            if tok.is_dark {
+                Rgba::new(255, 255, 255, if hov { 66 } else { 40 })
+            } else {
+                Rgba::new(0, 0, 0, if hov { 30 } else { 18 })
+            },
+        )
+    };
+    let pill_bg = |dc: &ID2D1DeviceContext, active: bool, hov: bool| -> Result<_> {
+        make_brush(
+            dc,
+            if active {
+                Rgba::new(0xA7, 0x8B, 0xFA, 96)
+            } else if tok.is_dark {
+                Rgba::new(255, 255, 255, if hov { 40 } else { 24 })
+            } else {
+                Rgba::new(0, 0, 0, if hov { 26 } else { 14 })
+            },
+        )
+    };
+
+    // Header: Title + dynamic "Today · N updates" subtitle
     text.draw_text(
         dc,
         "Notifications",
         D2D_RECT_F {
-            left: pad,
+            left: pad + 2.0,
             top: 12.0,
-            right: 155.0,
-            bottom: 36.0,
+            right: 220.0,
+            bottom: 38.0,
         },
         &fg,
         TextStyle {
             family: DEFAULT_FONT_FAMILY,
-            size_dip: FONT_SUBHEAD + 0.5,
+            size_dip: 20.0,
             semibold: true,
             centered: false,
         },
     )?;
-    if let Some(badge) = state.badge_label() {
-        let pill = Rect::new(124.0, 16.0, if badge.len() > 1 { 26.0 } else { 20.0 }, 18.0);
-        let bb = make_brush(dc, Rgba::new(0xF8, 0x71, 0x71, 225))?;
-        let wb = as_brush(&make_brush(dc, Rgba::new(255, 255, 255, 255))?)?;
-        fill_rr(dc, pill, 9.0, &bb);
-        text.draw_text(
-            dc,
-            &badge,
-            D2D_RECT_F {
-                left: pill.x,
-                top: pill.y,
-                right: pill.right(),
-                bottom: pill.bottom(),
-            },
-            &wb,
-            TextStyle {
-                family: DEFAULT_FONT_FAMILY,
-                size_dip: 10.0,
-                semibold: true,
-                centered: true,
-            },
-        )?;
-    }
+    let count = state.items.len();
+    let subtitle = if state.dnd_enabled {
+        "Do Not Disturb is on".to_owned()
+    } else if count == 0 {
+        "No new updates".to_owned()
+    } else if count == 1 {
+        "Today · 1 update".to_owned()
+    } else {
+        format!("Today · {count} updates")
+    };
+    text.draw_text(
+        dc,
+        &subtitle,
+        D2D_RECT_F {
+            left: pad + 2.0,
+            top: 38.0,
+            right: 230.0,
+            bottom: 54.0,
+        },
+        &dim,
+        TextStyle {
+            family: DEFAULT_FONT_FAMILY,
+            size_dip: 12.0,
+            semibold: false,
+            centered: false,
+        },
+    )?;
 
-    // Header right: Clear All + DND pill
-    let clear_rect = Rect::new(lw - pad - 56.0, 13.0, 56.0, 24.0);
+    // Header right: Circular DND moon button + frosted `Clear` capsule
     let has_items = !state.items.is_empty();
     let clear_lbl = if state.confirm_clear_all {
         "Clear?"
     } else {
         "Clear"
     };
-    let clear_col = if state.confirm_clear_all {
-        Rgba::new(0xF8, 0x71, 0x71, 255)
-    } else if has_items {
-        tok.fg
+    let clear_rect = Rect::new(lw - pad - 58.0, 14.0, 58.0, 30.0);
+    let cl_bg = if state.confirm_clear_all {
+        make_brush(dc, Rgba::new(0xF8, 0x71, 0x71, 60))?
     } else {
-        tok.fg_muted
+        pill_bg(
+            dc,
+            false,
+            state.hovered_header == Some("clear") && has_items,
+        )?
     };
-    let clear_bg = make_brush(
+    let cl_rim = if state.confirm_clear_all {
+        make_brush(dc, Rgba::new(0xF8, 0x71, 0x71, 140))?
+    } else {
+        glass_rim(dc, state.hovered_header == Some("clear") && has_items)?
+    };
+    fill_rr(dc, clear_rect, 15.0, &cl_bg);
+    stroke_rr(dc, clear_rect, 15.0, &cl_rim, 0.8);
+    let cl_fg = as_brush(&make_brush(
         dc,
         if state.confirm_clear_all {
-            Rgba::new(0xF8, 0x71, 0x71, 42)
-        } else if state.hovered_header == Some("clear") && has_items {
-            Rgba::new(255, 255, 255, 28)
+            Rgba::new(0xF8, 0x71, 0x71, 255)
+        } else if has_items {
+            tok.fg
         } else {
-            Rgba::new(255, 255, 255, 14)
+            tok.fg_muted
         },
-    )?;
-    fill_rr(dc, clear_rect, 8.0, &clear_bg);
-    let cl_b = as_brush(&make_brush(dc, clear_col)?)?;
+    )?)?;
     text.draw_text(
         dc,
         clear_lbl,
@@ -102,10 +149,10 @@ pub(super) fn draw_notifications(
             right: clear_rect.right(),
             bottom: clear_rect.bottom(),
         },
-        &cl_b,
+        &cl_fg,
         TextStyle {
             family: DEFAULT_FONT_FAMILY,
-            size_dip: FONT_CAPTION,
+            size_dip: 12.0,
             semibold: state.confirm_clear_all,
             centered: true,
         },
@@ -117,67 +164,37 @@ pub(super) fn draw_notifications(
         });
     }
 
-    let dnd_rect = Rect::new(clear_rect.x - 54.0, 13.0, 48.0, 24.0);
-    let dnd_bg = make_brush(
+    // Circular moon DND icon button
+    let dnd_rect = Rect::new(clear_rect.x - 40.0, 14.0, 30.0, 30.0);
+    let dnd_bg = pill_bg(dc, state.dnd_enabled, state.hovered_header == Some("dnd"))?;
+    let dnd_rim = if state.dnd_enabled {
+        make_brush(dc, Rgba::new(0xC4, 0xB5, 0xFD, 175))?
+    } else {
+        glass_rim(dc, state.hovered_header == Some("dnd"))?
+    };
+    fill_rr(dc, dnd_rect, 15.0, &dnd_bg);
+    stroke_rr(dc, dnd_rect, 15.0, &dnd_rim, 0.8);
+    let dnd_icon_b = as_brush(&make_brush(
         dc,
         if state.dnd_enabled {
-            Rgba::new(0xB7, 0x94, 0xF4, 56)
-        } else if state.hovered_header == Some("dnd") {
-            Rgba::new(255, 255, 255, 28)
+            Rgba::new(0xF3, 0xE8, 0xFF, 255)
         } else {
-            Rgba::new(255, 255, 255, 14)
+            tok.fg
         },
-    )?;
-    fill_rr(dc, dnd_rect, 8.0, &dnd_bg);
-    let dnd_col = if state.dnd_enabled {
-        Rgba::new(0xC4, 0xB5, 0xFD, 255)
-    } else {
-        tok.fg_muted
-    };
-    let dnd_b = as_brush(&make_brush(dc, dnd_col)?)?;
-    text.draw_text(
+    )?)?;
+    draw_catalog_icon(
         dc,
-        "DND",
-        D2D_RECT_F {
-            left: dnd_rect.x,
-            top: dnd_rect.y,
-            right: dnd_rect.right(),
-            bottom: dnd_rect.bottom(),
-        },
-        &dnd_b,
-        TextStyle {
-            family: DEFAULT_FONT_FAMILY,
-            size_dip: FONT_CAPTION,
-            semibold: state.dnd_enabled,
-            centered: true,
-        },
-    )?;
+        factory,
+        "dnd_outline",
+        dnd_rect.x + 8.0,
+        dnd_rect.y + 8.0,
+        14.0,
+        &dnd_icon_b,
+    );
     hits.push(WidgetHit {
         rect: dnd_rect,
         action: WidgetAction::NotifToggleDnd,
     });
-
-    // Hairline below header
-    let div_b = make_brush(
-        dc,
-        if tok.is_dark {
-            Rgba::new(255, 255, 255, 20)
-        } else {
-            Rgba::new(0, 0, 0, 16)
-        },
-    )?;
-    unsafe {
-        dc.DrawLine(
-            Vector2 { X: pad, Y: hdr_h },
-            Vector2 {
-                X: lw - pad,
-                Y: hdr_h,
-            },
-            &div_b,
-            0.85,
-            None,
-        );
-    }
 
     // Permission denied / unavailable guidance view
     if matches!(
@@ -217,7 +234,7 @@ pub(super) fn draw_notifications(
         )?;
         text.draw_text(
             dc,
-            "Enable notification access in Windows Privacy Settings to mirror live toasts here.",
+            "Enable notification access in Windows Privacy Settings to mirror live alerts here.",
             D2D_RECT_F {
                 left: 28.0,
                 top: cy + 16.0,
@@ -233,10 +250,10 @@ pub(super) fn draw_notifications(
             },
         )?;
 
-        let btn_priv = Rect::new(36.0, cy + 68.0, lw - 72.0, 32.0);
-        let acc_b = make_brush(dc, Rgba::new(tok.accent.r, tok.accent.g, tok.accent.b, 220))?;
+        let btn_priv = Rect::new(36.0, cy + 68.0, lw - 72.0, 34.0);
+        let acc_b = make_brush(dc, Rgba::new(tok.accent.r, tok.accent.g, tok.accent.b, 225))?;
         let wb = as_brush(&make_brush(dc, Rgba::new(255, 255, 255, 255))?)?;
-        fill_rr(dc, btn_priv, 9.0, &acc_b);
+        fill_rr(dc, btn_priv, 17.0, &acc_b);
         text.draw_text(
             dc,
             "Open Privacy Settings",
@@ -259,11 +276,11 @@ pub(super) fn draw_notifications(
             action: WidgetAction::NotifOpenPrivacySettings,
         });
 
-        let btn_retry = Rect::new(36.0, cy + 108.0, (lw - 80.0) * 0.5, 28.0);
-        let btn_ban = Rect::new(btn_retry.right() + 8.0, cy + 108.0, (lw - 80.0) * 0.5, 28.0);
-        let sub_bg = make_brush(dc, Rgba::new(255, 255, 255, 20))?;
-        fill_rr(dc, btn_retry, 8.0, &sub_bg);
-        fill_rr(dc, btn_ban, 8.0, &sub_bg);
+        let btn_retry = Rect::new(36.0, cy + 110.0, lw - 72.0, 30.0);
+        let r_bg = pill_bg(dc, false, false)?;
+        let r_rim = glass_rim(dc, false)?;
+        fill_rr(dc, btn_retry, 15.0, &r_bg);
+        stroke_rr(dc, btn_retry, 15.0, &r_rim, 0.8);
         text.draw_text(
             dc,
             "Retry",
@@ -281,30 +298,9 @@ pub(super) fn draw_notifications(
                 centered: true,
             },
         )?;
-        text.draw_text(
-            dc,
-            "Banner Settings",
-            D2D_RECT_F {
-                left: btn_ban.x,
-                top: btn_ban.y,
-                right: btn_ban.right(),
-                bottom: btn_ban.bottom(),
-            },
-            &fg,
-            TextStyle {
-                family: DEFAULT_FONT_FAMILY,
-                size_dip: FONT_CAPTION,
-                semibold: false,
-                centered: true,
-            },
-        )?;
         hits.push(WidgetHit {
             rect: btn_retry,
             action: WidgetAction::NotifRetryAccess,
-        });
-        hits.push(WidgetHit {
-            rect: btn_ban,
-            action: WidgetAction::NotifOpenBannerSettings,
         });
         return Ok(());
     }
@@ -318,7 +314,7 @@ pub(super) fn draw_notifications(
             lw * 0.5,
             cy - 22.0,
             34.0,
-            Rgba::new(0x34, 0xD3, 0x99, 255),
+            Rgba::new(0x3D, 0xDC, 0x97, 255),
         )?;
         text.draw_text(
             dc,
@@ -329,14 +325,14 @@ pub(super) fn draw_notifications(
             },
             D2D_RECT_F {
                 left: 20.0,
-                top: cy + 12.0,
+                top: cy + 14.0,
                 right: lw - 20.0,
-                bottom: cy + 34.0,
+                bottom: cy + 38.0,
             },
             &fg,
             TextStyle {
                 family: DEFAULT_FONT_FAMILY,
-                size_dip: FONT_BODY + 1.0,
+                size_dip: 15.0,
                 semibold: true,
                 centered: true,
             },
@@ -350,9 +346,9 @@ pub(super) fn draw_notifications(
             },
             D2D_RECT_F {
                 left: 20.0,
-                top: cy + 34.0,
+                top: cy + 38.0,
                 right: lw - 20.0,
-                bottom: cy + 54.0,
+                bottom: cy + 58.0,
             },
             &dim,
             TextStyle {
@@ -365,11 +361,11 @@ pub(super) fn draw_notifications(
         return Ok(());
     }
 
-    // Scrollable vertical cards list
-    let list_top = hdr_h + 8.0;
-    let list_bot = lh - 34.0;
-    let card_h = 68.0_f32;
-    let card_gap = 8.0_f32;
+    // Scrollable frosted glass cards list (no opaque backgrounds — real blur shows through!)
+    let list_top = hdr_h + 2.0;
+    let list_bot = lh - 12.0;
+    let card_h = 84.0_f32;
+    let card_gap = 10.0_f32;
     let now_sec = now_epoch_sec();
 
     unsafe {
@@ -389,68 +385,38 @@ pub(super) fn draw_notifications(
         if cy0 + card_h < list_top - 4.0 || cy0 > list_bot + 4.0 {
             continue;
         }
-        let card = Rect::new(pad - 2.0, cy0, lw - (pad - 2.0) * 2.0, card_h);
+        let is_chat = item.is_chat_style();
+        let card = Rect::new(pad, cy0, lw - pad * 2.0, card_h);
         let is_hov = state.hovered_id == Some(item.id);
-        let bg = make_brush(
-            dc,
-            if is_hov {
-                Rgba::new(255, 255, 255, 26)
-            } else {
-                Rgba::new(255, 255, 255, 14)
-            },
-        )?;
-        let rim = make_brush(
-            dc,
-            if is_hov {
-                Rgba::new(255, 255, 255, 42)
-            } else {
-                Rgba::new(255, 255, 255, 20)
-            },
-        )?;
-        fill_rr(dc, card, 12.0, &bg);
-        stroke_rr(dc, card, 12.0, &rim, 0.8);
 
-        // App initial badge
-        let ac = item.accent_color();
-        let badge = Rect::new(card.x + 10.0, card.y + 12.0, 28.0, 28.0);
-        let badge_bg = make_brush(dc, Rgba::new(ac.r, ac.g, ac.b, 42))?;
-        let ac_b = as_brush(&make_brush(dc, ac)?)?;
-        fill_rr(dc, badge, 8.0, &badge_bg);
-        text.draw_text(
-            dc,
-            &item.initial(),
-            D2D_RECT_F {
-                left: badge.x,
-                top: badge.y,
-                right: badge.right(),
-                bottom: badge.bottom(),
-            },
-            &ac_b,
-            TextStyle {
-                family: DEFAULT_FONT_FAMILY,
-                size_dip: 12.0,
-                semibold: true,
-                centered: true,
-            },
-        )?;
+        let bg = glass_card(dc, is_hov)?;
+        let rim = glass_rim(dc, is_hov)?;
+        fill_rr(dc, card, 18.0, &bg);
+        stroke_rr(dc, card, 18.0, &rim, 0.85);
 
-        // App name + relative time
+        // macOS squircle app icon (`38×38`, `r = 10`)
+        let icon_r = Rect::new(card.x + 14.0, card.y + 14.0, 38.0, 38.0);
+        draw_macos_app_squircle(dc, factory, text, item, icon_r, tok.is_dark)?;
+
+        let tx = icon_r.right() + 12.0;
         let rel = format_relative_time(item.created_epoch_sec, now_sec);
-        let tx = badge.right() + 10.0;
+        let right_pad = if is_hov { 30.0 } else { 14.0 };
+
+        // Top row: App name + relative time
         text.draw_text(
             dc,
             &item.app_name,
             D2D_RECT_F {
                 left: tx,
-                top: card.y + 7.0,
-                right: card.right() - 56.0,
-                bottom: card.y + 22.0,
+                top: card.y + 11.0,
+                right: card.right() - right_pad - 38.0,
+                bottom: card.y + 26.0,
             },
             &dim,
             TextStyle {
                 family: DEFAULT_FONT_FAMILY,
-                size_dip: FONT_CAPTION - 0.5,
-                semibold: true,
+                size_dip: 11.5,
+                semibold: false,
                 centered: false,
             },
         )?;
@@ -458,15 +424,15 @@ pub(super) fn draw_notifications(
             dc,
             &rel,
             D2D_RECT_F {
-                left: card.right() - 54.0,
-                top: card.y + 7.0,
-                right: card.right() - if is_hov { 28.0 } else { 10.0 },
-                bottom: card.y + 22.0,
+                left: card.right() - right_pad - 36.0,
+                top: card.y + 11.0,
+                right: card.right() - right_pad,
+                bottom: card.y + 26.0,
             },
             &dim,
             TextStyle {
                 family: DEFAULT_FONT_FAMILY,
-                size_dip: FONT_CAPTION - 0.5,
+                size_dip: 11.5,
                 semibold: false,
                 centered: true,
             },
@@ -478,51 +444,94 @@ pub(super) fn draw_notifications(
         } else {
             &item.title
         };
+        let body_str = if item.body.is_empty() && is_chat {
+            "Message preview unavailable."
+        } else {
+            item.body.as_str()
+        };
+        let text_right = if is_chat {
+            card.right() - 78.0
+        } else {
+            card.right() - 14.0
+        };
         text.draw_text(
             dc,
             title_str,
             D2D_RECT_F {
                 left: tx,
-                top: card.y + 22.0,
-                right: card.right() - 12.0,
-                bottom: card.y + 40.0,
+                top: card.y + 27.0,
+                right: card.right() - 14.0,
+                bottom: card.y + 46.0,
             },
             &fg,
             TextStyle {
                 family: DEFAULT_FONT_FAMILY,
-                size_dip: FONT_BODY,
+                size_dip: 14.0,
                 semibold: true,
                 centered: false,
             },
         )?;
-        if !item.body.is_empty() {
+        if !body_str.is_empty() {
             text.draw_text(
                 dc,
-                &item.body,
+                body_str,
                 D2D_RECT_F {
                     left: tx,
-                    top: card.y + 40.0,
-                    right: card.right() - 12.0,
-                    bottom: card.bottom() - 6.0,
+                    top: card.y + 47.0,
+                    right: text_right,
+                    bottom: card.bottom() - 12.0,
                 },
                 &dim,
                 TextStyle {
                     family: DEFAULT_FONT_FAMILY,
-                    size_dip: FONT_CAPTION,
+                    size_dip: 12.5,
                     semibold: false,
                     centered: false,
                 },
             )?;
         }
 
-        // Hover × dismiss button
+        // Frosted glass `Reply` pill only on messaging notifications (matches macOS screenshot!)
+        if is_chat {
+            let reply_r = Rect::new(card.right() - 68.0, card.bottom() - 34.0, 56.0, 24.0);
+            let rp_bg = pill_bg(dc, false, is_hov)?;
+            let rp_rim = glass_rim(dc, is_hov)?;
+            fill_rr(dc, reply_r, 12.0, &rp_bg);
+            stroke_rr(dc, reply_r, 12.0, &rp_rim, 0.75);
+            text.draw_text(
+                dc,
+                "Reply",
+                D2D_RECT_F {
+                    left: reply_r.x,
+                    top: reply_r.y,
+                    right: reply_r.right(),
+                    bottom: reply_r.bottom(),
+                },
+                &fg,
+                TextStyle {
+                    family: DEFAULT_FONT_FAMILY,
+                    size_dip: 11.5,
+                    semibold: true,
+                    centered: true,
+                },
+            )?;
+        }
+
+        // Hover × dismiss button in top-right corner
         if is_hov {
-            let x_rect = Rect::new(card.right() - 24.0, card.y + 6.0, 18.0, 18.0);
+            let x_rect = Rect::new(card.right() - 24.0, card.y + 8.0, 18.0, 18.0);
             let x_hov = state.hovered_dismiss_id == Some(item.id);
-            if x_hov {
-                let xb = make_brush(dc, Rgba::new(0xF8, 0x71, 0x71, 55))?;
-                fill_rr(dc, x_rect, 6.0, &xb);
-            }
+            let xb = make_brush(
+                dc,
+                if x_hov {
+                    Rgba::new(0xF8, 0x71, 0x71, 70)
+                } else if tok.is_dark {
+                    Rgba::new(255, 255, 255, 32)
+                } else {
+                    Rgba::new(0, 0, 0, 20)
+                },
+            )?;
+            fill_rr(dc, x_rect, 9.0, &xb);
             let xc = make_brush(
                 dc,
                 if x_hov {
@@ -536,12 +545,12 @@ pub(super) fn draw_notifications(
             unsafe {
                 dc.DrawLine(
                     Vector2 {
-                        X: xcx - 3.2,
-                        Y: xcy - 3.2,
+                        X: xcx - 3.0,
+                        Y: xcy - 3.0,
                     },
                     Vector2 {
-                        X: xcx + 3.2,
-                        Y: xcy + 3.2,
+                        X: xcx + 3.0,
+                        Y: xcy + 3.0,
                     },
                     &xc,
                     1.3,
@@ -549,12 +558,12 @@ pub(super) fn draw_notifications(
                 );
                 dc.DrawLine(
                     Vector2 {
-                        X: xcx + 3.2,
-                        Y: xcy - 3.2,
+                        X: xcx + 3.0,
+                        Y: xcy - 3.0,
                     },
                     Vector2 {
-                        X: xcx - 3.2,
-                        Y: xcy + 3.2,
+                        X: xcx - 3.0,
+                        Y: xcy + 3.0,
                     },
                     &xc,
                     1.3,
@@ -577,28 +586,5 @@ pub(super) fn draw_notifications(
         dc.PopAxisAlignedClip();
     }
 
-    // Footer shortcut: Windows Banner Settings (avoid duplicate popups)
-    let foot_rect = Rect::new(pad, lh - 28.0, lw - pad * 2.0, 22.0);
-    text.draw_text(
-        dc,
-        "Turn off Windows banners ↗",
-        D2D_RECT_F {
-            left: foot_rect.x,
-            top: foot_rect.y,
-            right: foot_rect.right(),
-            bottom: foot_rect.bottom(),
-        },
-        &dim,
-        TextStyle {
-            family: DEFAULT_FONT_FAMILY,
-            size_dip: FONT_CAPTION - 0.5,
-            semibold: false,
-            centered: true,
-        },
-    )?;
-    hits.push(WidgetHit {
-        rect: foot_rect,
-        action: WidgetAction::NotifOpenBannerSettings,
-    });
     Ok(())
 }

@@ -611,6 +611,41 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                 }
                 return LRESULT(0);
             }
+            WM_APP_POPUP_CAPTURE_LOST => {
+                st.cc_dragging = None;
+                st.media_dragging = None;
+                st.cc_state.pressed_action = None;
+                st.cc_state.slider_drag_ratio = None;
+                st.pending_ss_drag = None;
+                st.pending_clip_drag = None;
+                st.pending_shelf_drag = None;
+                return LRESULT(0);
+            }
+            WM_APP_TOAST_MOVE => {
+                let scale = st.dpi.max(96) as f32 / 96.0;
+                let x = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
+                let x_hov = crate::widgets::render::toast_banner::toast_dismiss_rect().contains(x, y);
+                if !st.toast_hovered || st.toast_x_hovered != x_hov {
+                    st.toast_hovered = true;
+                    st.toast_x_hovered = x_hov;
+                    let _ = st.render_toast_window();
+                }
+                return LRESULT(0);
+            }
+            WM_APP_TOAST_LEAVE => {
+                if st.toast_hovered || st.toast_x_hovered {
+                    st.toast_hovered = false;
+                    st.toast_x_hovered = false;
+                    let _ = st.render_toast_window();
+                }
+                return LRESULT(0);
+            }
+            WM_APP_TOAST_CLICK => {
+                st.handle_toast_click(lparam);
+                st.sync_notif_anim_timer();
+                return LRESULT(0);
+            }
             WM_APP_POPUP_UP => {
                 let was_cc_drag = st.cc_dragging.is_some();
                 let was_dragging = was_cc_drag || st.media_dragging.is_some();
@@ -650,8 +685,7 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                 if wparam.0 == VK_ESCAPE {
                     if st.popups.active_widget() == Some("control_center") {
                         if st.cc_state.go_back_or_close() {
-                            st.close_popup();
-                            let _ = st.render_bar();
+                            st.begin_close_popup();
                         } else {
                             let _ = st.render_cc_popup();
                         }
@@ -714,8 +748,7 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                         st.sync_clip_anim_timer();
                         let _ = st.render_widget_for("clipboard");
                     } else {
-                        st.close_popup();
-                        let _ = st.render_bar();
+                        st.begin_close_popup();
                     }
                 } else if st.popups.active_widget() == Some("search") {
                     match wparam.0 {
@@ -950,13 +983,34 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                     if st.popups.active_widget() == Some("search") {
                         st.begin_spot_close();
                     } else {
-                        st.close_popup();
-                        let _ = st.render_bar();
+                        st.begin_close_popup();
                     }
                 }
                 return LRESULT(0);
             }
             WM_MOUSEWHEEL => {
+                let mut pt = windows::Win32::Foundation::POINT::default();
+                let scale = st.dpi.max(96) as f32 / 96.0;
+                let over_media_or_vol = if unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt)
+                }
+                .is_ok()
+                {
+                    unsafe {
+                        let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
+                    }
+                    let x = pt.x as f32 / scale;
+                    let y = pt.y as f32 / scale;
+                    st.hits.iter().any(|h| {
+                        h.rect.contains(x, y)
+                            && matches!(h.wid, "media" | "control_center")
+                    })
+                } else {
+                    false
+                };
+                if !over_media_or_vol {
+                    return LRESULT(0);
+                }
                 let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
                 let mode = st.effective_motion_mode();
                 st.runtime.media.anim.trigger_wheel_pulse(mode);
@@ -1012,7 +1066,16 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                     Some("control_center") if st.cc_hovered.is_some() => {
                         crate::ui::CursorKind::Hand
                     }
-                    Some("search") => crate::ui::CursorKind::Hand,
+                    Some("search")
+                    | Some("tools")
+                    | Some("notifications")
+                    | Some("timer")
+                    | Some("notes")
+                    | Some("screenshot")
+                    | Some("clipboard")
+                    | Some("weather")
+                    | Some("user")
+                    | Some("active_app") => crate::ui::CursorKind::Hand,
                     _ => crate::ui::CursorKind::Arrow,
                 };
                 let code = match kind {
@@ -1023,9 +1086,42 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                 return LRESULT(code);
             }
             WM_MOUSEMOVE => {
+                unsafe {
+                    use windows::Win32::UI::Input::KeyboardAndMouse::{
+                        TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+                    };
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    let _ = TrackMouseEvent(&mut tme);
+                }
                 let scale = st.dpi.max(96) as f32 / 96.0;
                 let x = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
+                if let Some(ref drag) = st.bar_drag {
+                    let was_dragging = drag.dragging;
+                    let start_x = drag.start_x;
+                    let now_dragging = was_dragging || (x - start_x).abs() > 8.0;
+                    if now_dragging && !was_dragging {
+                        st.close_popup();
+                    }
+                    let (zone, idx, drop_x) = st.compute_bar_drop_target(x);
+                    if let Some(ref mut d) = st.bar_drag {
+                        d.cur_x = x;
+                        d.dragging = now_dragging;
+                        d.target_zone = zone;
+                        d.target_idx = idx;
+                        d.drop_x = drop_x;
+                    }
+                    if now_dragging {
+                        st.bar_cursor = crate::ui::CursorKind::Hand;
+                        let _ = st.render_bar();
+                    }
+                    return LRESULT(0);
+                }
                 let next = st
                     .hits
                     .iter()
@@ -1059,7 +1155,26 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                 }
                 return LRESULT(0);
             }
+            0x02A3 /* WM_MOUSELEAVE */ => {
+                if st.hovered.is_some()
+                    || st.media_bar_sub_hover.is_some()
+                    || st.bar_cursor != crate::ui::CursorKind::Arrow
+                {
+                    st.hovered = None;
+                    st.media_bar_sub_hover = None;
+                    st.runtime.media.anim.bar_sub_hover = None;
+                    st.bar_cursor = crate::ui::CursorKind::Arrow;
+                    st.sync_clock_anim_timer();
+                    st.sync_stats_anim_timer();
+                    st.sync_cc_anim_timer();
+                    st.sync_bar_anim_timer();
+                    let _ = st.render_bar();
+                }
+                return LRESULT(0);
+            }
             WM_LBUTTONDOWN => {
+                // Any real user click exits automated `--open-popup` mode so click-outside dismiss works.
+                st.auto_open_mode = false;
                 let scale = st.dpi.max(96) as f32 / 96.0;
                 let x = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
@@ -1071,16 +1186,46 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                 {
                     st.dispatch_media_action(act, rect, x);
                 } else if let Some(hit) = st.hits.iter().find(|h| h.rect.contains(x, y)).cloned() {
-                    if hit.wid == "tools"
-                        && st.widget_timer.status != crate::widgets::timer::TimerStatus::Idle
-                        && x < hit.rect.x + hit.rect.w - 28.0
-                    {
-                        let _ = st.toggle_popup_for("timer", hit.rect);
-                    } else {
-                        let _ = st.toggle_popup_for(hit.wid, hit.rect);
+                    let (zone, idx, drop_x) = st.compute_bar_drop_target(x);
+                    st.bar_drag = Some(BarDragState {
+                        wid: hit.wid,
+                        anchor: hit.rect,
+                        start_x: x,
+                        cur_x: x,
+                        click_x: x,
+                        dragging: false,
+                        target_zone: zone,
+                        target_idx: idx,
+                        drop_x,
+                    });
+                    unsafe {
+                        let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(hwnd);
                     }
                 } else {
-                    st.close_popup();
+                    st.begin_close_popup();
+                }
+                return LRESULT(0);
+            }
+            0x0202 /* WM_LBUTTONUP */ => {
+                if let Some(drag) = st.bar_drag.take() {
+                    unsafe {
+                        let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+                    }
+                    if drag.dragging {
+                        st.move_bar_widget_to(drag.wid, drag.target_zone, drag.target_idx);
+                    } else if drag.wid == "tools"
+                        && st.widget_timer.status != crate::widgets::timer::TimerStatus::Idle
+                        && drag.click_x < drag.anchor.x + drag.anchor.w - 28.0
+                    {
+                        let _ = st.toggle_popup_for("timer", drag.anchor);
+                    } else {
+                        let _ = st.toggle_popup_for(drag.wid, drag.anchor);
+                    }
+                }
+                return LRESULT(0);
+            }
+            0x0215 /* WM_CAPTURECHANGED */ => {
+                if st.bar_drag.take().is_some() {
                     let _ = st.render_bar();
                 }
                 return LRESULT(0);
@@ -1099,8 +1244,7 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
             }
             WM_KEYDOWN if wparam.0 == VK_ESCAPE => {
                 if st.popups.active_widget().is_some() {
-                    st.close_popup();
-                    let _ = st.render_bar();
+                    st.begin_close_popup();
                 } else {
                     unsafe {
                         let _ = DestroyWindow(hwnd);
@@ -1108,21 +1252,257 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                 }
                 return LRESULT(0);
             }
-            WM_TIMER if wparam.0 == TIMER_SPOT_ANIM => {
+            WM_TIMER if wparam.0 == TIMER_ANIM_FRAME => {
                 let mode = st.effective_motion_mode();
-                let (dirty, close_done) = st
-                    .spot_state
-                    .anim
-                    .step(mode, st.spot_state.is_loading);
-                if close_done {
-                    st.close_popup();
+                let mut bar_dirty = false;
+
+                if st.spot_anim_active {
+                    let (dirty, close_done) =
+                        st.spot_state.anim.step(mode, st.spot_state.is_loading);
+                    if close_done {
+                        st.close_popup();
+                        let _ = st.render_bar();
+                        return LRESULT(0);
+                    }
+                    if dirty && st.popups.active_widget() == Some("search") {
+                        let _ = st.render_spotlight_popup();
+                    }
+                    st.sync_spot_anim_timer();
+                }
+
+                if st.media_spin_active {
+                    let popup_open = st.popups.active_widget() == Some("media");
+                    let is_playing = st.runtime.media.snapshot.is_playing;
+                    let has_amber = st.runtime.media.status_banner.is_some()
+                        && !st.runtime.media.status_is_error;
+                    let seek_hovered = st.runtime.media.seek_hover_ratio.is_some()
+                        || st.media_hovered == Some(MediaAction::Seek);
+                    let scroll_title = st.runtime.config().media_scroll_title;
+                    let marquee_bar_active = st.hovered != Some("media")
+                        && st.runtime.media.snapshot.title.chars().count() > 16;
+                    let marquee_hero_active = st.runtime.media.snapshot.title.chars().count() > 26;
+                    let (m_bar_dirty, popup_dirty) = st.runtime.media.anim.step(
+                        mode,
+                        is_playing,
+                        st.runtime.media.online_searching
+                            || (st.runtime.media.local_active
+                                && st.runtime.media.snapshot.is_loading),
+                        has_amber,
+                        seek_hovered,
+                        st.runtime.media.more_menu_open,
+                        popup_open,
+                        marquee_bar_active,
+                        marquee_hero_active,
+                        scroll_title,
+                    );
+                    st.runtime.media.disc_angle_deg = st.runtime.media.anim.disc_angle_deg;
+                    st.runtime.media.search_shimmer_phase = st.runtime.media.anim.shimmer_phase;
+                    bar_dirty |= m_bar_dirty;
+                    if popup_dirty && popup_open {
+                        let _ = st.render_media_popup();
+                    }
+                    st.sync_media_spin_timer();
+                }
+
+                if st.bar_anim_active {
+                    let (bat_pct, charging) = st
+                        .runtime
+                        .battery
+                        .ok_ref()
+                        .filter(|b| b.has_battery)
+                        .map(|b| (b.percent as f32, b.charging || b.plugged_in))
+                        .unwrap_or((100.0, false));
+                    let timer_running =
+                        st.widget_timer.status == crate::widgets::timer::TimerStatus::Running;
+                    let notes_editing = st.popups.active_widget() == Some("notes");
+                    bar_dirty |= st.bar_anim.step(
+                        mode,
+                        st.hovered,
+                        bat_pct,
+                        charging,
+                        timer_running,
+                        notes_editing,
+                    );
+                    st.sync_bar_anim_timer();
+                }
+
+                if st.cc_anim_active {
+                    let bar_hov = st.hovered == Some("control_center");
+                    let popup_open = st.popups.active_widget() == Some("control_center");
+                    let bt_conn = st.runtime.bt_connected_count > 0
+                        || st.cc_state.bt_paired.iter().any(|d| d.connected);
+                    let bt_connecting = st.cc_state.connecting_bt_id.is_some();
+                    let any_busy = st.cc_state.wifi_scanning
+                        || st.cc_state.bt_scanning
+                        || st.cc_state.connecting_wifi_ssid.is_some()
+                        || st.cc_state.connecting_bt_id.is_some();
+                    let (wifi_on, bt_on, tiles) = st.cc_anim_inputs();
+                    let (c_bar_dirty, pop_dirty) = st.cc_state.anim.step(
+                        mode,
+                        bar_hov,
+                        popup_open,
+                        bt_conn,
+                        bt_connecting,
+                        any_busy,
+                        wifi_on,
+                        bt_on,
+                        tiles,
+                    );
+                    bar_dirty |= c_bar_dirty;
+                    if pop_dirty && popup_open {
+                        let _ = st.render_cc_fast();
+                    }
+                    st.sync_cc_anim_timer();
+                }
+
+                if st.sys_stats_anim_active {
+                    let (tc, tr, tg, td) = st.stats_targets();
+                    let bar_hov = st.hovered == Some("sys_stats");
+                    let popup_open = st.popups.active_widget() == Some("sys_stats");
+                    let (s_bar_dirty, pop_dirty) =
+                        st.sys_stats_ui
+                            .anim
+                            .step(mode, tc, tr, tg, td, bar_hov, popup_open);
+                    bar_dirty |= s_bar_dirty;
+                    if pop_dirty && popup_open {
+                        let _ = st.render_widget_for("sys_stats");
+                    }
+                    st.sync_stats_anim_timer();
+                }
+
+                if st.clock_anim_active {
+                    let bar_hov = st.hovered == Some("clock");
+                    let popup_open = st.popups.active_widget() == Some("clock");
+                    let lt = unsafe { GetLocalTime() };
+                    let hover_cell_target = if popup_open {
+                        st.clock_ui.hovered_cell.and_then(|idx| {
+                            st.widget_hits
+                                .iter()
+                                .filter(|wh| matches!(wh.action, WidgetAction::CalendarSelectDay(_)))
+                                .nth(idx)
+                                .map(|wh| {
+                                    (wh.rect.x + wh.rect.w * 0.5, wh.rect.y + wh.rect.h * 0.5)
+                                })
+                        })
+                    } else {
+                        None
+                    };
+                    let (cl_bar_dirty, popup_dirty) = st.clock_ui.anim.step(
+                        mode,
+                        bar_hov,
+                        popup_open,
+                        lt.wSecond,
+                        lt.wMilliseconds,
+                        hover_cell_target,
+                    );
+                    bar_dirty |= cl_bar_dirty;
+                    if popup_dirty && popup_open {
+                        let _ = st.render_widget_for("clock");
+                    }
+                    st.sync_clock_anim_timer();
+                }
+
+                if st.clip_anim_active {
+                    let hov = st.clipboard_ui.anim.hover_card_id;
+                    let focused = st.clipboard_ui.search_focused;
+                    if st.clipboard_ui.anim.step(mode, hov, focused)
+                        && st.popups.active_widget() == Some("clipboard")
+                    {
+                        let _ = st.render_widget_for("clipboard");
+                    }
+                    st.sync_clip_anim_timer();
+                }
+
+                if st.notif_anim_active {
+                    let toast_active = st.notif_state.active_toast.is_some();
+                    let (n_dirty, expired) =
+                        st.notif_anim.step(mode, toast_active, st.toast_hovered);
+                    if expired {
+                        st.notif_state.dismiss_toast();
+                    }
+                    if n_dirty || expired { st.sync_toast_window(); }
+                    bar_dirty |= n_dirty;
+                    st.sync_notif_anim_timer();
+                }
+
+                if st.weather_anim_active {
+                    let popup_open = st.popups.active_widget() == Some("weather");
+                    let kind = st
+                        .widget_weather_cache
+                        .as_ref()
+                        .map(crate::widgets::weather::WeatherCache::kind)
+                        .unwrap_or(crate::widgets::weather::WmoKind::PartlyCloudy);
+                    let is_day = st
+                        .widget_weather_cache
+                        .as_ref()
+                        .map(|c| c.is_day)
+                        .unwrap_or(true);
+                    let (w_bar_dirty, pop_dirty) = st.weather_ui.anim.step(
+                        mode,
+                        kind,
+                        is_day,
+                        st.weather_ui.is_refreshing,
+                        st.weather_ui.search_open,
+                        popup_open,
+                    );
+                    if w_bar_dirty && st.has_weather_widget() {
+                        bar_dirty = true;
+                    }
+                    if pop_dirty && popup_open {
+                        let _ = st.render_widget_for("weather");
+                    }
+                    st.sync_weather_anim_timer();
+                }
+
+                if st.timer_anim_active {
+                    let now_ms = crate::widgets::timer::monotonic_now_ms();
+                    let prev_status = st.widget_timer.status;
+                    let prog = st.widget_timer.progress_ratio(now_ms);
+                    let cur_status = st.widget_timer.status;
+                    if prev_status == crate::widgets::timer::TimerStatus::Running
+                        && cur_status == crate::widgets::timer::TimerStatus::Expired
+                    {
+                        st.timer_ui.anim.trigger_ripple(mode);
+                        st.timer_ui.anim.set_bar_width_target(70.0);
+                        bar_dirty = true;
+                    }
+                    let width_morphing = (st.timer_ui.anim.bar_width_cur
+                        - st.timer_ui.anim.bar_width_tgt)
+                        .abs()
+                        > 0.25;
+                    let tok = st.runtime.tokens();
+                    let col = crate::widgets::render::utility::timer_target_color(
+                        cur_status,
+                        st.widget_timer.phase,
+                        &tok,
+                    );
+                    let running = cur_status == crate::widgets::timer::TimerStatus::Running;
+                    let expired = cur_status == crate::widgets::timer::TimerStatus::Expired;
+                    let t_dirty = st.timer_ui.anim.step(mode, prog, col, running, expired);
+                    if t_dirty {
+                        if st.popups.active_widget() == Some("timer") {
+                            let _ = st.render_widget_for("timer");
+                        }
+                        if running || expired || width_morphing {
+                            bar_dirty = true;
+                        }
+                    }
+                    st.sync_timer_anim_timer();
+                }
+
+                if st.user_spin_t < 1.0 {
+                    if st.effective_motion_mode() == crate::render::anim::MotionMode::Reduced {
+                        st.user_spin_t = 1.0;
+                    } else {
+                        st.user_spin_t = (st.user_spin_t + 0.016 / 0.55).min(1.0);
+                    }
+                    bar_dirty = true;
+                    st.sync_master_anim_timer();
+                }
+
+                if bar_dirty {
                     let _ = st.render_bar();
-                    return LRESULT(0);
                 }
-                if dirty && st.popups.active_widget() == Some("search") {
-                    let _ = st.render_spotlight_popup();
-                }
-                st.sync_spot_anim_timer();
                 return LRESULT(0);
             }
             WM_TIMER if wparam.0 == TIMER_SPOT_DEBOUNCE => {
@@ -1179,274 +1559,51 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                 }
                 return LRESULT(0);
             }
-            WM_TIMER if wparam.0 == TIMER_MEDIA_SPIN => {
-                let mode = st.effective_motion_mode();
-                let popup_open = st.popups.active_widget() == Some("media");
-                let is_playing = st.runtime.media.snapshot.is_playing;
-                let has_amber = st.runtime.media.status_banner.is_some()
-                    && !st.runtime.media.status_is_error;
-                let seek_hovered = st.runtime.media.seek_hover_ratio.is_some()
-                    || st.media_hovered == Some(MediaAction::Seek);
-                let scroll_title = st.runtime.config().media_scroll_title;
-                let marquee_bar_active = st.hovered != Some("media")
-                    && st.runtime.media.snapshot.title.chars().count() > 16;
-                let marquee_hero_active = st.runtime.media.snapshot.title.chars().count() > 26;
-                let (bar_dirty, popup_dirty) = st.runtime.media.anim.step(
-                    mode,
-                    is_playing,
-                    st.runtime.media.online_searching
-                        || (st.runtime.media.local_active && st.runtime.media.snapshot.is_loading),
-                    has_amber,
-                    seek_hovered,
-                    st.runtime.media.more_menu_open,
-                    popup_open,
-                    marquee_bar_active,
-                    marquee_hero_active,
-                    scroll_title,
-                );
-                st.runtime.media.disc_angle_deg = st.runtime.media.anim.disc_angle_deg;
-                st.runtime.media.search_shimmer_phase = st.runtime.media.anim.shimmer_phase;
-                if bar_dirty {
-                    let _ = st.render_bar();
-                }
-                if popup_dirty && popup_open {
-                    let _ = st.render_media_popup();
-                }
-                // Automatically stop the 60 fps timer the moment all animations settle!
-                st.sync_media_spin_timer();
-                return LRESULT(0);
-            }
-            WM_TIMER if wparam.0 == TIMER_BAR_ANIM => {
-                let mode = resolve_motion_mode(
-                    st.runtime.config().motion_mode,
-                    system_animations_enabled(),
-                );
-                let (bat_pct, charging) = st
-                    .runtime
-                    .battery
-                    .ok_ref()
-                    .filter(|b| b.has_battery)
-                    .map(|b| (b.percent as f32, b.charging || b.plugged_in))
-                    .unwrap_or((100.0, false));
-                let timer_running =
-                    st.widget_timer.status == crate::widgets::timer::TimerStatus::Running;
-                let notes_editing = st.popups.active_widget() == Some("notes");
-                if st.bar_anim.step(
-                    mode,
-                    st.hovered,
-                    bat_pct,
-                    charging,
-                    timer_running,
-                    notes_editing,
-                ) {
-                    let _ = st.render_bar();
-                }
-                st.sync_bar_anim_timer();
-                return LRESULT(0);
-            }
-            WM_TIMER if wparam.0 == TIMER_CC_ANIM => {
-                let mode = resolve_motion_mode(
-                    st.runtime.config().motion_mode,
-                    system_animations_enabled(),
-                );
-                let bar_hov = st.hovered == Some("control_center");
-                let popup_open = st.popups.active_widget() == Some("control_center");
-                let bt_conn = st.runtime.bt_connected_count > 0
-                    || st.cc_state.bt_paired.iter().any(|d| d.connected);
-                let bt_connecting = st.cc_state.connecting_bt_id.is_some();
-                let any_busy = st.cc_state.wifi_scanning
-                    || st.cc_state.bt_scanning
-                    || st.cc_state.connecting_wifi_ssid.is_some()
-                    || st.cc_state.connecting_bt_id.is_some();
-                let (wifi_on, bt_on, tiles) = st.cc_anim_inputs();
-                let (bar_dirty, pop_dirty) = st.cc_state.anim.step(
-                    mode,
-                    bar_hov,
-                    popup_open,
-                    bt_conn,
-                    bt_connecting,
-                    any_busy,
-                    wifi_on,
-                    bt_on,
-                    tiles,
-                );
-                if bar_dirty {
-                    let _ = st.render_bar();
-                }
-                if pop_dirty && popup_open {
-                    let _ = st.render_cc_fast();
-                }
-                st.sync_cc_anim_timer();
-                return LRESULT(0);
-            }
-            WM_TIMER if wparam.0 == TIMER_STATS_ANIM => {
-                let mode = resolve_motion_mode(
-                    st.runtime.config().motion_mode,
-                    system_animations_enabled(),
-                );
-                let (tc, tr, tg, td) = st.stats_targets();
-                let bar_hov = st.hovered == Some("sys_stats");
-                let popup_open = st.popups.active_widget() == Some("sys_stats");
-                let (bar_dirty, pop_dirty) =
-                    st.sys_stats_ui.anim.step(mode, tc, tr, tg, td, bar_hov, popup_open);
-                if bar_dirty {
-                    let _ = st.render_bar();
-                }
-                if pop_dirty && popup_open {
-                    let _ = st.render_widget_for("sys_stats");
-                }
-                st.sync_stats_anim_timer();
-                return LRESULT(0);
-            }
-            WM_TIMER if wparam.0 == TIMER_CLOCK_ANIM => {
-                let mode = resolve_motion_mode(
-                    st.runtime.config().motion_mode,
-                    system_animations_enabled(),
-                );
-                let bar_hov = st.hovered == Some("clock");
-                let popup_open = st.popups.active_widget() == Some("clock");
-                let lt = unsafe { GetLocalTime() };
-                let hover_cell_target = if popup_open {
-                    st.clock_ui.hovered_cell.and_then(|idx| {
-                        st.widget_hits
-                            .iter()
-                            .filter(|wh| matches!(wh.action, WidgetAction::CalendarSelectDay(_)))
-                            .nth(idx)
-                            .map(|wh| (wh.rect.x + wh.rect.w * 0.5, wh.rect.y + wh.rect.h * 0.5))
-                    })
-                } else {
-                    None
-                };
-                let (bar_dirty, popup_dirty) = st.clock_ui.anim.step(
-                    mode,
-                    bar_hov,
-                    popup_open,
-                    lt.wSecond,
-                    lt.wMilliseconds,
-                    hover_cell_target,
-                );
-                if bar_dirty {
-                    let _ = st.render_bar();
-                }
-                if popup_dirty && popup_open {
-                    let _ = st.render_widget_for("clock");
-                }
-                st.sync_clock_anim_timer();
-                return LRESULT(0);
-            }
+
             WM_APP_POPUP_WHEEL => {
-                if st.popups.active_widget() == Some("clipboard") {
-                    let delta = ((wparam.0 >> 16) as u16 as i16) as f32;
-                    let step = -delta * 0.75;
-                    let count = st
-                        .widget_clipboard
-                        .filtered(st.clipboard_ui.filter, &st.clipboard_ui.search_query)
-                        .len();
-                    let max_s =
-                        crate::widgets::render::utility::clipboard_max_scroll(count, 660.0);
-                    st.clipboard_ui.anim.scroll_x_target =
-                        (st.clipboard_ui.anim.scroll_x_target + step).clamp(0.0, max_s);
-                    st.sync_clip_anim_timer();
-                    let _ = st.render_widget_for("clipboard");
-                }
-                return LRESULT(0);
-            }
-            WM_TIMER if wparam.0 == TIMER_CLIP_ANIM => {
-                let mode = st.effective_motion_mode();
-                let hov = st.clipboard_ui.anim.hover_card_id;
-                let focused = st.clipboard_ui.search_focused;
-                if st.clipboard_ui.anim.step(mode, hov, focused)
-                    && st.popups.active_widget() == Some("clipboard")
-                {
-                    let _ = st.render_widget_for("clipboard");
-                }
-                st.sync_clip_anim_timer();
-                return LRESULT(0);
-            }
-            WM_TIMER if wparam.0 == TIMER_NOTIF_ANIM => {
-                let mode = st.effective_motion_mode();
-                let toast_active = st.notif_state.active_toast.is_some();
-                let (dirty, expired) = st.notif_anim.step(mode, toast_active, false);
-                if expired {
-                    st.notif_state.dismiss_toast();
-                }
-                if dirty {
-                    let _ = st.render_bar();
-                }
-                st.sync_notif_anim_timer();
-                return LRESULT(0);
-            }
-            WM_TIMER if wparam.0 == TIMER_WEATHER_ANIM => {
-                let mode = st.effective_motion_mode();
-                let popup_open = st.popups.active_widget() == Some("weather");
-                let kind = st
-                    .widget_weather_cache
-                    .as_ref()
-                    .map(crate::widgets::weather::WeatherCache::kind)
-                    .unwrap_or(crate::widgets::weather::WmoKind::PartlyCloudy);
-                let is_day = st
-                    .widget_weather_cache
-                    .as_ref()
-                    .map(|c| c.is_day)
-                    .unwrap_or(true);
-                let (bar_dirty, pop_dirty) = st.weather_ui.anim.step(
-                    mode,
-                    kind,
-                    is_day,
-                    st.weather_ui.is_refreshing,
-                    st.weather_ui.search_open,
-                    popup_open,
-                );
-                if bar_dirty && st.has_weather_widget() {
-                    let _ = st.render_bar();
-                }
-                if pop_dirty && popup_open {
-                    let _ = st.render_widget_for("weather");
-                }
-                st.sync_weather_anim_timer();
-                return LRESULT(0);
-            }
-            WM_TIMER if wparam.0 == TIMER_TIMER_ANIM => {
-                let mode = st.effective_motion_mode();
-                let now_ms = crate::widgets::timer::monotonic_now_ms();
-                let prev_status = st.widget_timer.status;
-                let prog = st.widget_timer.progress_ratio(now_ms);
-                let cur_status = st.widget_timer.status;
-                if prev_status == crate::widgets::timer::TimerStatus::Running
-                    && cur_status == crate::widgets::timer::TimerStatus::Expired
-                {
-                    st.timer_ui.anim.trigger_ripple(mode);
-                    st.timer_ui.anim.set_bar_width_target(70.0);
-                    let _ = st.render_bar();
-                }
-                let width_morphing =
-                    (st.timer_ui.anim.bar_width_cur - st.timer_ui.anim.bar_width_tgt).abs() > 0.25;
-                let tok = st.runtime.tokens();
-                let col = crate::widgets::render::utility::timer_target_color(
-                    cur_status,
-                    st.widget_timer.phase,
-                    &tok,
-                );
-                let running = cur_status == crate::widgets::timer::TimerStatus::Running;
-                let expired = cur_status == crate::widgets::timer::TimerStatus::Expired;
-                let dirty = st.timer_ui.anim.step(mode, prog, col, running, expired);
-                if dirty {
-                    if st.popups.active_widget() == Some("timer") {
-                        let _ = st.render_widget_for("timer");
+                let delta = ((wparam.0 >> 16) as u16 as i16) as f32;
+                let step = -delta * 0.45;
+                match st.popups.active_widget() {
+                    Some("clipboard") => {
+                        let count = st
+                            .widget_clipboard
+                            .filtered(st.clipboard_ui.filter, &st.clipboard_ui.search_query)
+                            .len();
+                        let max_s =
+                            crate::widgets::render::utility::clipboard_max_scroll(count, 660.0);
+                        st.clipboard_ui.anim.scroll_x_target =
+                            (st.clipboard_ui.anim.scroll_x_target + -delta * 0.75)
+                                .clamp(0.0, max_s);
+                        st.sync_clip_anim_timer();
+                        let _ = st.render_widget_for("clipboard");
                     }
-                    if running || expired || width_morphing {
-                        let _ = st.render_bar();
+                    Some("notifications") => {
+                        let content_h = st.notif_state.items.len() as f32 * 94.0;
+                        let view_h = 440.0 - 56.0 - 12.0;
+                        let max_s = (content_h - view_h).max(0.0);
+                        st.notif_state.scroll_px =
+                            (st.notif_state.scroll_px + step).clamp(0.0, max_s);
+                        let _ = st.render_widget_for("notifications");
                     }
+                    Some("notes") => {
+                        let content_h = st.widget_shelf.items.len() as f32 * 44.0;
+                        let max_s = (content_h - 240.0).max(0.0);
+                        st.widget_shelf.scroll_y =
+                            (st.widget_shelf.scroll_y + step).clamp(0.0, max_s);
+                        let _ = st.render_widget_for("notes");
+                    }
+                    _ => {}
                 }
-                st.sync_timer_anim_timer();
                 return LRESULT(0);
             }
+
             WM_TIMER if wparam.0 == TIMER_CLOCK => {
                 // Auto-hide smoothly when a fullscreen video/game/app (e.g. YouTube) covers the monitor.
                 let should_hide = st.runtime.config().auto_hide_fullscreen
                     && crate::window::appbar::is_fullscreen_active(st.monitor_bounds, st.bar_hwnd);
                 if should_hide && !st.fullscreen_hidden {
                     st.close_popup();
+                    st.destroy_toast_window();
                     st.fullscreen_hidden = true;
                     unsafe {
                         let _ = ShowWindow(hwnd, windows::Win32::UI::WindowsAndMessaging::SW_HIDE);
@@ -1476,12 +1633,17 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                     return LRESULT(0);
                 }
                 let mut bar_dirty = false;
+                if st.popups.active_widget() == Some("sys_stats") {
+                    st.spawn_widget_drives_refresh();
+                }
+                let mut clock_changed = false;
                 let next = st.runtime.clock_parts();
                 if next != st.last_clock {
                     st.last_clock = next;
                     st.clock_ui.anim.trigger_rollover();
                     st.sync_clock_anim_timer();
                     bar_dirty = true;
+                    clock_changed = true;
                 }
                 if st.tick_media_timers() {
                     if st.popups.active_widget() == Some("media") {
@@ -1489,28 +1651,46 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                     }
                     bar_dirty = true;
                 }
+                // Dirty-gate bar and popup redraws in a single pass (WB-11):
+                // clock only when text changes, timer only while actively running.
+                let timer_running =
+                    st.widget_timer.status == crate::widgets::timer::TimerStatus::Running;
+                if timer_running {
+                    bar_dirty = true;
+                }
+                if st.user_spin_t < 1.0 {
+                    if st.effective_motion_mode() == crate::render::anim::MotionMode::Reduced {
+                        st.user_spin_t = 1.0;
+                    } else {
+                        st.user_spin_t = (st.user_spin_t + 0.016 / 0.55).min(1.0);
+                    }
+                    bar_dirty = true;
+                    st.sync_master_anim_timer();
+                }
+
                 if bar_dirty {
                     let _ = st.render_bar();
                 }
-                // Dirty-gate popup redraws: clock only when text changes, timer only while running;
-                // sys_stats updates via WM_APP_RUNTIME_UPDATE / WM_APP_WIDGET_UPDATE.
                 match st.popups.active_widget() {
-                    Some("clock") if bar_dirty => {
+                    Some("clock") if clock_changed => {
                         let _ = st.render_widget_for("clock");
                     }
-                    Some("timer")
-                        if st.widget_timer.status
-                            == crate::widgets::timer::TimerStatus::Running =>
-                    {
+                    Some("timer") if timer_running => {
                         let _ = st.render_widget_for("timer");
                     }
                     _ => {}
                 }
-                if st.widget_timer.status == crate::widgets::timer::TimerStatus::Running
-                    || st.widget_timer.status == crate::widgets::timer::TimerStatus::Expired
-                {
-                    let _ = st.render_bar();
+                return LRESULT(0);
+            }
+            WM_TIMER if wparam.0 == TIMER_POPUP_EXIT => {
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(
+                        Some(hwnd),
+                        TIMER_POPUP_EXIT,
+                    );
                 }
+                st.close_popup();
+                let _ = st.render_bar();
                 return LRESULT(0);
             }
             WM_TIMER if wparam.0 == TIMER_SMOKE_CLOSE => {
@@ -1520,9 +1700,29 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                 }
                 return LRESULT(0);
             }
+            m if st.taskbar_created_msg != 0 && m == st.taskbar_created_msg => {
+                if let Some(ref mut tray) = st._tray {
+                    tray.re_add("WinBar 3.0");
+                }
+                return LRESULT(0);
+            }
+            m if m == crate::window::appbar::WM_APPBAR_CALLBACK => {
+                const ABN_POSCHANGED: usize = 1;
+                if wparam.0 == ABN_POSCHANGED
+                    && let Some(ref ab) = st._appbar
+                {
+                    let scale = st.dpi.max(96) as f32 / 96.0;
+                    let h_px = (st.window_height * scale).round().max(1.0) as i32;
+                    ab.update_pos(st.monitor_bounds, h_px);
+                }
+                return LRESULT(0);
+            }
             WM_SETTINGCHANGE | WM_DISPLAYCHANGE | WM_DPICHANGED => {
                 st.transparency_on = system_transparency_enabled();
                 st.runtime.refresh_os_theme_now();
+                if msg == WM_DISPLAYCHANGE || msg == WM_DPICHANGED {
+                    st.reposition_for_display_change();
+                }
                 let _ = st.render_bar();
                 if let Some(active) = st.popups.active_widget().map(str::to_owned) {
                     match active.as_str() {
@@ -1576,6 +1776,35 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                     crate::widgets::screenshot::RECENT_GALLERY_LIMIT,
                 );
                 if st.popups.active_widget() == Some("screenshot") {
+                    let (new_w, new_h) = st.popup_dimensions_for("screenshot");
+                    if (new_h - st.popup_h_dip).abs() > 0.5
+                        && let Some(ph) = st.popup_hwnd
+                    {
+                        let scale = st.dpi.max(96) as f32 / 96.0;
+                        let w_px = (new_w * scale).round().max(1.0) as i32;
+                        let h_px = (new_h * scale).round().max(1.0) as i32;
+                        st.popup_w_dip = new_w;
+                        st.popup_h_dip = new_h;
+                        unsafe {
+                            let _ = SetWindowPos(
+                                ph,
+                                None,
+                                0,
+                                0,
+                                w_px,
+                                h_px,
+                                windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
+                                    | windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER
+                                    | SWP_NOACTIVATE,
+                            );
+                        }
+                        if let Some(ref mut host) = st.popup_host {
+                            let pop_r = UnifiedBarState::popup_corner_radius(
+                                st.runtime.config().corner_style,
+                            );
+                            let _ = host.resize(w_px as u32, h_px as u32, pop_r * scale);
+                        }
+                    }
                     let _ = st.render_widget_for("screenshot");
                 }
                 return LRESULT(0);
@@ -1636,6 +1865,7 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                 return LRESULT(0);
             }
             WM_DESTROY => {
+                st.destroy_toast_window();
                 unsafe {
                     let _ =
                         windows::Win32::System::DataExchange::RemoveClipboardFormatListener(hwnd);
@@ -1676,22 +1906,7 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                 return LRESULT(0);
             }
             WM_NCDESTROY => {
-                if st.media_volume_save_pending {
-                    st.persist_media_prefs();
-                }
-                let _ = st
-                    .widget_clipboard
-                    .save_encrypted_history(&st.runtime.data_dir);
-                st.close_popup();
-                crate::media::ytdlp_worker::shutdown();
-                crate::media::stream_proxy::shutdown();
-                let _ = set_keep_awake(false);
-                st.audio_worker.shutdown();
-                st.bg_pool.shutdown();
-                st.runtime.shutdown();
-                crate::media::art::clear_art_cache();
-                crate::theme::icons::clear_icon_caches();
-                crate::render::cache::clear_brush_cache();
+                // Full shutdown already ran in WM_DESTROY; just release the heap state once.
                 unsafe {
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                     drop(Box::from_raw(ptr));
@@ -1713,7 +1928,7 @@ pub(super) fn handle_tray_action(hwnd: HWND, st: &mut UnifiedBarState, action: T
             let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd) };
         }
         TrayAction::CheckUpdates => {
-            st.open_settings_window(SettingsPage::Updates);
+            st.open_settings_window(SettingsPage::About);
         }
         TrayAction::Restart => {
             tracing::info!("Restart requested from tray menu");

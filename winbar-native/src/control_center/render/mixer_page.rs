@@ -129,6 +129,27 @@ pub(super) fn draw_mixer_page(
         }
     }
 
+    if let Some(msg) = state.status_message.as_deref() {
+        let status_b = as_brush(&make_brush(dc, tok.accent)?)?;
+        text.draw_text(
+            dc,
+            msg,
+            D2D_RECT_F {
+                left: 16.0,
+                top: lh - 74.0,
+                right: lw - 16.0,
+                bottom: lh - 56.0,
+            },
+            &status_b,
+            TextStyle {
+                family: DEFAULT_FONT_FAMILY,
+                size_dip: FONT_CAPTION,
+                semibold: false,
+                centered: true,
+            },
+        )?;
+    }
+
     draw_subpage_footer_btn(
         dc,
         factory,

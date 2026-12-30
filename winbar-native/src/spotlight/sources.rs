@@ -278,10 +278,12 @@ pub fn search_user_files(
     }
     let mut hits = Vec::new();
     for root in roots {
-        if !root.is_dir() || hits.len() >= MAX_FILE_HITS {
+        if !root.is_dir() {
             continue;
         }
-        walk_files(root, 0, q, cancel, &mut hits);
+        let mut root_hits = Vec::new();
+        walk_files(root, 0, q, cancel, &mut root_hits);
+        hits.extend(root_hits);
     }
     hits.sort_by(|a, b| {
         b.score
@@ -402,6 +404,10 @@ pub fn parse_web_bang(query: &str) -> Option<SpotlightResult> {
         }
     }
     if !q.contains(' ') && q.contains('.') && !q.starts_with('.') {
+        // Ignore pure numeric decimals like "1.2" or "3.14".
+        if q.chars().all(|c| c.is_ascii_digit() || c == '.') {
+            return None;
+        }
         let low = q.to_ascii_lowercase();
         if low.starts_with("javascript:") || low.starts_with("file:") || low.starts_with("cmd:") {
             return None;

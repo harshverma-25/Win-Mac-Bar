@@ -146,7 +146,8 @@ impl UnifiedBarState {
     pub(super) fn sync_media_spin_timer(&mut self) {
         let mode = self.effective_motion_mode();
         let popup_open = self.popups.active_widget() == Some("media");
-        let is_playing = self.runtime.media.snapshot.is_playing;
+        let show_vis = self.runtime.config().show_visualizer;
+        let is_playing = self.runtime.media.snapshot.is_playing && (show_vis || popup_open);
         let has_amber =
             self.runtime.media.status_banner.is_some() && !self.runtime.media.status_is_error;
         let seek_hovered = self.runtime.media.seek_hover_ratio.is_some()
@@ -162,21 +163,13 @@ impl UnifiedBarState {
             popup_open,
         ) || self.runtime.media.pending_retry.is_some();
         if should_anim && !self.media_spin_active {
-            unsafe {
-                // Smooth 60 fps (`16 ms`) vsync-paced animation timer; stops cleanly when settled.
-                let _ = SetTimer(Some(self.bar_hwnd), TIMER_MEDIA_SPIN, 16, None);
-            }
             self.media_spin_active = true;
             self.media_spin_last = Some(Instant::now());
+            self.sync_master_anim_timer();
         } else if !should_anim && self.media_spin_active {
-            unsafe {
-                let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(
-                    Some(self.bar_hwnd),
-                    TIMER_MEDIA_SPIN,
-                );
-            }
             self.media_spin_active = false;
             self.media_spin_last = None;
+            self.sync_master_anim_timer();
         }
     }
 

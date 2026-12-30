@@ -8,9 +8,11 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SERVICE_NOT_ACTIVE, HANDLE};
 use windows::Win32::NetworkManagement::WiFi::{
-    DOT11_AUTH_ALGO_80211_OPEN, WLAN_AVAILABLE_NETWORK_LIST, WLAN_CONNECTION_ATTRIBUTES,
-    WLAN_CONNECTION_PARAMETERS, WLAN_INTERFACE_INFO_LIST, WLAN_PROFILE_INFO_LIST, WlanCloseHandle,
-    WlanConnect, WlanEnumInterfaces, WlanFreeMemory, WlanGetAvailableNetworkList,
+    DOT11_AUTH_ALGO_80211_OPEN, DOT11_AUTH_ALGO_RSNA, DOT11_AUTH_ALGO_RSNA_PSK,
+    DOT11_AUTH_ALGO_WPA, DOT11_AUTH_ALGO_WPA_PSK, DOT11_AUTH_ALGO_WPA3, DOT11_AUTH_ALGO_WPA3_SAE,
+    WLAN_AVAILABLE_NETWORK_LIST, WLAN_CONNECTION_ATTRIBUTES, WLAN_CONNECTION_PARAMETERS,
+    WLAN_INTERFACE_INFO_LIST, WLAN_PROFILE_INFO_LIST, WlanCloseHandle, WlanConnect,
+    WlanEnumInterfaces, WlanFreeMemory, WlanGetAvailableNetworkList, WlanGetProfile,
     WlanGetProfileList, WlanOpenHandle, WlanQueryInterface, WlanScan, WlanSetProfile,
     dot11_BSS_type_infrastructure, wlan_connection_mode_profile, wlan_interface_state_connected,
     wlan_intf_opcode_current_connection,
@@ -331,14 +333,15 @@ fn build_open_profile_xml(ssid: &str) -> String {
 /// Connects to an unsecured (open) Wi-Fi network by installing an open WLAN profile without
 /// prompting for a password.
 pub fn connect_wifi_open_native(ssid: &str) -> WifiConnectResult {
-    let ssid_clean = ssid.trim();
-    if ssid_clean.is_empty() {
+    // Preserve exact SSID (including intentional leading/trailing spaces); only reject blank names.
+    if ssid.trim().is_empty() {
         return WifiConnectResult {
             status: WifiConnectStatus::Failed,
             ssid: String::new(),
             message: "Network name is empty.".to_owned(),
         };
     }
+    let ssid_clean = ssid;
     let (handle, guid, _) = match open_first_interface() {
         Ok(v) => v,
         Err((0, msg)) => {
@@ -389,7 +392,30 @@ pub fn connect_wifi_open_native(ssid: &str) -> WifiConnectResult {
     connect_wifi_native(ssid_clean, None)
 }
 
-fn build_wpa2_profile_xml(ssid: &str, password: &str) -> String {
+/// Resolves the WLAN XML `<authentication>` tag for a discovered `dot11DefaultAuthAlgorithm`,
+/// returning `None` for enterprise (802.1X) or unsupported auth types so WinBar never writes a
+/// bogus WPA2-PSK profile.
+fn auth_xml_for_algo(
+    algo: windows::Win32::NetworkManagement::WiFi::DOT11_AUTH_ALGORITHM,
+) -> Option<&'static str> {
+    if algo == DOT11_AUTH_ALGO_RSNA_PSK {
+        Some("WPA2PSK")
+    } else if algo == DOT11_AUTH_ALGO_WPA3_SAE {
+        Some("WPA3SAE")
+    } else if algo == DOT11_AUTH_ALGO_WPA_PSK {
+        Some("WPAPSK")
+    } else if algo == DOT11_AUTH_ALGO_RSNA
+        || algo == DOT11_AUTH_ALGO_WPA
+        || algo == DOT11_AUTH_ALGO_WPA3
+    {
+        // Enterprise / 802.1X must be configured through Windows Settings.
+        None
+    } else {
+        None
+    }
+}
+
+fn build_psk_profile_xml(ssid: &str, password: &str, auth: &str) -> String {
     let escaped_ssid = xml_escape(ssid);
     let escaped_pw = xml_escape(password);
     let hex_ssid: String = ssid.as_bytes().iter().map(|b| format!("{b:02X}")).collect();
@@ -408,7 +434,7 @@ fn build_wpa2_profile_xml(ssid: &str, password: &str) -> String {
   <MSM>
     <security>
       <authEncryption>
-        <authentication>WPA2PSK</authentication>
+        <authentication>{auth}</authentication>
         <encryption>AES</encryption>
         <useOneX>false</useOneX>
       </authEncryption>
@@ -423,18 +449,89 @@ fn build_wpa2_profile_xml(ssid: &str, password: &str) -> String {
     )
 }
 
+/// Reads an existing WLAN profile XML into memory solely so a failed password attempt can
+/// restore the previously working profile. Never log the returned string.
+fn read_profile_xml(
+    handle: HANDLE,
+    guid: &windows::core::GUID,
+    profile_name: &str,
+) -> Option<String> {
+    let name_w = HSTRING::from(profile_name);
+    let mut xml_ptr = windows::core::PWSTR::null();
+    let mut flags = 0u32;
+    let mut access = 0u32;
+    let rc = unsafe {
+        WlanGetProfile(
+            handle,
+            guid,
+            PCWSTR(name_w.as_ptr()),
+            None,
+            &mut xml_ptr,
+            Some(&mut flags),
+            Some(&mut access),
+        )
+    };
+    if rc != 0 || xml_ptr.is_null() {
+        return None;
+    }
+    unsafe {
+        let s = xml_ptr.to_string().ok();
+        WlanFreeMemory(xml_ptr.0.cast());
+        s
+    }
+}
+
+/// Discovers the actual saved profile name and default auth algorithm for `target_ssid`.
+fn discover_network_info(
+    handle: HANDLE,
+    guid: &windows::core::GUID,
+    target_ssid: &str,
+) -> (
+    Option<String>,
+    Option<windows::Win32::NetworkManagement::WiFi::DOT11_AUTH_ALGORITHM>,
+) {
+    let mut profile_name = None;
+    let mut auth_algo = None;
+    let mut net_ptr: *mut WLAN_AVAILABLE_NETWORK_LIST = ptr::null_mut();
+    if unsafe { WlanGetAvailableNetworkList(handle, guid, 0, None, &mut net_ptr) } == 0
+        && !net_ptr.is_null()
+    {
+        unsafe {
+            let count = (*net_ptr).dwNumberOfItems as usize;
+            let slice = std::slice::from_raw_parts((*net_ptr).Network.as_ptr(), count);
+            for net in slice {
+                let len = (net.dot11Ssid.uSSIDLength as usize).min(32);
+                let ssid = String::from_utf8_lossy(&net.dot11Ssid.ucSSID[..len]);
+                if ssid == target_ssid {
+                    let pn = utf16_z_to_string(&net.strProfileName);
+                    if !pn.is_empty() && profile_name.is_none() {
+                        profile_name = Some(pn);
+                    }
+                    if auth_algo.is_none() {
+                        auth_algo = Some(net.dot11DefaultAuthAlgorithm);
+                    }
+                }
+            }
+            WlanFreeMemory(net_ptr.cast());
+        }
+    }
+    (profile_name, auth_algo)
+}
+
 /// Connects to a Wi-Fi SSID using `WlanConnect` (saved profile) or `WlanSetProfile` + `WlanConnect`
-/// when `password` is supplied. Verifies the actual connected SSID before reporting success.
+/// when `password` is supplied. Preserves any previously working profile if authentication fails,
+/// and verifies the actual connected SSID before reporting success.
 /// Passwords and XML contents are never logged.
 pub fn connect_wifi_native(ssid: &str, password: Option<&str>) -> WifiConnectResult {
-    let ssid_clean = ssid.trim();
-    if ssid_clean.is_empty() {
+    // Preserve exact SSID (including leading/trailing spaces); only reject blank names.
+    if ssid.trim().is_empty() {
         return WifiConnectResult {
             status: WifiConnectStatus::Failed,
             ssid: String::new(),
             message: "Network name is empty.".to_owned(),
         };
     }
+    let ssid_clean = ssid;
 
     let (handle, guid, _) = match open_first_interface() {
         Ok(v) => v,
@@ -461,71 +558,98 @@ pub fn connect_wifi_native(ssid: &str, password: Option<&str>) -> WifiConnectRes
         }
     };
 
-    // Check if profile already exists in Windows.
-    let mut has_profile = false;
-    let mut prof_ptr: *mut WLAN_PROFILE_INFO_LIST = ptr::null_mut();
-    unsafe {
-        if WlanGetProfileList(handle.0, &guid, None, &mut prof_ptr) == 0 && !prof_ptr.is_null() {
-            let count = (*prof_ptr).dwNumberOfItems as usize;
-            let slice = std::slice::from_raw_parts((*prof_ptr).ProfileInfo.as_ptr(), count);
-            for info in slice {
-                if utf16_z_to_string(&info.strProfileName) == ssid_clean {
-                    has_profile = true;
-                    break;
+    // Resolve actual saved profile name (supports renamed profiles) and auth capability.
+    let (discovered_profile, discovered_auth) = discover_network_info(handle.0, &guid, ssid_clean);
+    let mut profile_to_use = discovered_profile;
+    if profile_to_use.is_none() {
+        let mut prof_ptr: *mut WLAN_PROFILE_INFO_LIST = ptr::null_mut();
+        unsafe {
+            if WlanGetProfileList(handle.0, &guid, None, &mut prof_ptr) == 0 && !prof_ptr.is_null()
+            {
+                let count = (*prof_ptr).dwNumberOfItems as usize;
+                let slice = std::slice::from_raw_parts((*prof_ptr).ProfileInfo.as_ptr(), count);
+                for info in slice {
+                    let pname = utf16_z_to_string(&info.strProfileName);
+                    if pname == ssid_clean {
+                        profile_to_use = Some(pname);
+                        break;
+                    }
                 }
+                WlanFreeMemory(prof_ptr.cast());
             }
-            WlanFreeMemory(prof_ptr.cast());
         }
     }
 
-    if !has_profile {
-        match password {
-            Some(pw) if !pw.is_empty() => {
-                if pw.len() < 8 || pw.len() > 63 {
+    // Back up any existing profile XML before overwriting with a user-supplied password (WB-01).
+    let mut backup_xml: Option<(String, String)> = None;
+    let target_profile_name = profile_to_use
+        .clone()
+        .unwrap_or_else(|| ssid_clean.to_owned());
+
+    if let Some(pw) = password.filter(|p| !p.is_empty()) {
+        if pw.len() < 8 || pw.len() > 63 {
+            return WifiConnectResult {
+                status: WifiConnectStatus::Failed,
+                ssid: ssid_clean.to_owned(),
+                message: "Password must be 8–63 characters.".to_owned(),
+            };
+        }
+        // Validate auth capability before writing a PSK profile (WB-03).
+        let auth_xml = match discovered_auth {
+            Some(algo) => match auth_xml_for_algo(algo) {
+                Some(tag) => tag,
+                None => {
                     return WifiConnectResult {
                         status: WifiConnectStatus::Failed,
                         ssid: ssid_clean.to_owned(),
-                        message: "Password must be 8–63 characters.".to_owned(),
+                        message: format!(
+                            "Open Windows Settings to connect to {ssid_clean} (unsupported security type)."
+                        ),
                     };
                 }
-                let xml = build_wpa2_profile_xml(ssid_clean, pw);
-                let xml_w = HSTRING::from(xml.as_str());
-                let mut reason = 0u32;
-                let serr = unsafe {
-                    WlanSetProfile(
-                        handle.0,
-                        &guid,
-                        0,
-                        PCWSTR(xml_w.as_ptr()),
-                        None,
-                        true,
-                        None,
-                        &mut reason,
-                    )
-                };
-                if serr != 0 {
-                    return WifiConnectResult {
-                        status: if serr == ERROR_ACCESS_DENIED.0 {
-                            WifiConnectStatus::Denied
-                        } else {
-                            WifiConnectStatus::Failed
-                        },
-                        ssid: ssid_clean.to_owned(),
-                        message: format!("Could not save Wi-Fi profile (error {serr})."),
-                    };
-                }
-            }
-            _ => {
-                return WifiConnectResult {
-                    status: WifiConnectStatus::NeedsPassword,
-                    ssid: ssid_clean.to_owned(),
-                    message: format!("Enter password for {ssid_clean}."),
-                };
-            }
+            },
+            None => "WPA2PSK",
+        };
+        if let Some(ref existing_name) = profile_to_use
+            && let Some(prev_xml) = read_profile_xml(handle.0, &guid, existing_name)
+        {
+            backup_xml = Some((existing_name.clone(), prev_xml));
         }
+        let xml = build_psk_profile_xml(ssid_clean, pw, auth_xml);
+        let xml_w = HSTRING::from(xml.as_str());
+        let mut reason = 0u32;
+        let serr = unsafe {
+            WlanSetProfile(
+                handle.0,
+                &guid,
+                0,
+                PCWSTR(xml_w.as_ptr()),
+                None,
+                true,
+                None,
+                &mut reason,
+            )
+        };
+        if serr != 0 {
+            return WifiConnectResult {
+                status: if serr == ERROR_ACCESS_DENIED.0 {
+                    WifiConnectStatus::Denied
+                } else {
+                    WifiConnectStatus::Failed
+                },
+                ssid: ssid_clean.to_owned(),
+                message: format!("Could not save Wi-Fi profile (error {serr})."),
+            };
+        }
+    } else if profile_to_use.is_none() {
+        return WifiConnectResult {
+            status: WifiConnectStatus::NeedsPassword,
+            ssid: ssid_clean.to_owned(),
+            message: format!("Enter password for {ssid_clean}."),
+        };
     }
 
-    let profile_w = HSTRING::from(ssid_clean);
+    let profile_w = HSTRING::from(target_profile_name.as_str());
     let params = WLAN_CONNECTION_PARAMETERS {
         wlanConnectionMode: wlan_connection_mode_profile,
         strProfile: PCWSTR(profile_w.as_ptr()),
@@ -536,6 +660,22 @@ pub fn connect_wifi_native(ssid: &str, password: Option<&str>) -> WifiConnectRes
     };
     let cerr = unsafe { WlanConnect(handle.0, &guid, &params, None) };
     if cerr != 0 {
+        if let Some((_, prev_xml)) = backup_xml {
+            let prev_w = HSTRING::from(prev_xml.as_str());
+            let mut reason = 0u32;
+            unsafe {
+                let _ = WlanSetProfile(
+                    handle.0,
+                    &guid,
+                    0,
+                    PCWSTR(prev_w.as_ptr()),
+                    None,
+                    true,
+                    None,
+                    &mut reason,
+                );
+            }
+        }
         return WifiConnectResult {
             status: if cerr == ERROR_ACCESS_DENIED.0 {
                 WifiConnectStatus::Denied
@@ -567,6 +707,24 @@ pub fn connect_wifi_native(ssid: &str, password: Option<&str>) -> WifiConnectRes
                     message: format!("Connected to {ssid_clean}."),
                 };
             }
+        }
+    }
+
+    // Restore the previous working profile if the new password failed to authenticate (WB-01).
+    if let Some((_, prev_xml)) = backup_xml {
+        let prev_w = HSTRING::from(prev_xml.as_str());
+        let mut reason = 0u32;
+        unsafe {
+            let _ = WlanSetProfile(
+                handle.0,
+                &guid,
+                0,
+                PCWSTR(prev_w.as_ptr()),
+                None,
+                true,
+                None,
+                &mut reason,
+            );
         }
     }
 

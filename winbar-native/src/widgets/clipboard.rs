@@ -537,19 +537,25 @@ impl ClipboardHistory {
         };
         let target = data_dir.join("clipboard_history.dpapi");
         let tmp = data_dir.join("clipboard_history.dpapi.tmp");
+        let bak = data_dir.join("clipboard_history.dpapi.bak");
         fs::write(&tmp, cipher)?;
-        let _ = fs::remove_file(&target);
+        if target.exists() {
+            let _ = fs::copy(&target, &bak);
+        }
         fs::rename(&tmp, &target)
     }
 
     /// Loads DPAPI-encrypted full clipboard history (auto-migrates legacy `clipboard_pins.json`).
     pub fn load_encrypted_history(&mut self, data_dir: &Path) {
         let target = data_dir.join("clipboard_history.dpapi");
+        let bak = data_dir.join("clipboard_history.dpapi.bak");
         let img_dir = data_dir.join("clipboard_images");
-        if let Ok(cipher) = fs::read(&target)
-            && let Some(plain) = crate::widgets::dpapi::unprotect_bytes(&cipher)
-            && let Ok(records) = serde_json::from_slice::<Vec<EncryptedHistoryRecord>>(&plain)
-        {
+        let try_decrypt = |p: &Path| -> Option<Vec<EncryptedHistoryRecord>> {
+            let cipher = fs::read(p).ok()?;
+            let plain = crate::widgets::dpapi::unprotect_bytes(&cipher)?;
+            serde_json::from_slice::<Vec<EncryptedHistoryRecord>>(&plain).ok()
+        };
+        if let Some(records) = try_decrypt(&target).or_else(|| try_decrypt(&bak)) {
             self.entries.clear();
             for r in records {
                 let image_bytes = r.image_file.as_ref().and_then(|fname| {

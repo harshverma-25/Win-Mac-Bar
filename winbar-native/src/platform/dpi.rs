@@ -13,7 +13,10 @@ pub fn enable_per_monitor_v2() -> bool {
     let ok = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) }
         .is_ok();
     if !ok {
-        tracing::warn!("SetProcessDpiAwarenessContext(PerMonitorV2) returned false");
+        // E_ACCESSDENIED simply means PerMonitorV2 was already set by the app manifest.
+        tracing::debug!(
+            "SetProcessDpiAwarenessContext(PerMonitorV2) already set by process/manifest"
+        );
     }
     ok
 }
