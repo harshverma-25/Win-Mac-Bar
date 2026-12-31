@@ -14,18 +14,13 @@ pub(super) fn draw_main_page(
     let mut hits = Vec::new();
     let fg = as_brush(&make_brush(dc, tok.fg)?)?;
     let muted = as_brush(&make_brush(dc, tok.fg_muted)?)?;
-    let white = as_brush(&make_brush(dc, Rgba::new(255, 255, 255, 255))?)?;
-    let pad = 12.0;
+    let pad = 16.0;
     let gap = 10.0;
+    let content_w = lw - pad * 2.0;
 
-    // Top row: Left Connectivity Card (168×150) + Right 2×2 Utility Cluster (74×70 × 4).
-    let top_h = 150.0;
-    let right_cluster_w = 74.0 * 2.0 + gap;
-    let left_w = (lw - pad * 2.0 - gap - right_cluster_w).max(150.0);
-    let right_x = pad + left_w + gap;
-
-    let conn_card = Rect::new(pad, pad, left_w, top_h);
-    draw_bento_card(dc, conn_card, 14.0, false, false, tok)?;
+    // ── 1. Top 2×2 Wide v4 Glass Pill Tiles (Wi-Fi · Bluetooth · Sound · Focus) ──
+    let wide_w = (content_w - gap) * 0.5;
+    let wide_h = 62.0;
 
     let wifi_connected = state.wifi.ok_ref().map(|w| w.connected).unwrap_or(false);
     let wifi_on = wifi_connected || matches!(state.wifi_radio.ok_ref(), Some(RadioStateKind::On));
@@ -33,73 +28,54 @@ pub(super) fn draw_main_page(
         "Updating…".to_owned()
     } else if let Some(w) = state.wifi.ok_ref() {
         if w.connected && !w.ssid.is_empty() {
-            truncate_chars(&w.ssid, 12)
+            truncate_chars(&w.ssid, 14)
         } else if w.connected {
             "Connected".to_owned()
         } else if matches!(state.wifi_radio.ok_ref(), Some(RadioStateKind::Off)) {
             "Off".to_owned()
         } else {
-            "Disconnected".to_owned()
+            "Not connected".to_owned()
         }
     } else {
         state.wifi.status_label().to_owned()
     };
-
-    let wifi_row = Rect::new(
-        conn_card.x + 6.0,
-        conn_card.y + 4.0,
-        conn_card.w - 12.0,
-        68.0,
-    );
-    let (w_toggle, w_arrow) = draw_split_conn_row(
+    let wifi_icon = if wifi_connected {
+        let sig = state.wifi.ok_ref().map(|w| w.signal).unwrap_or(100);
+        if sig >= 65 {
+            "wifi_3"
+        } else if sig >= 35 {
+            "wifi_2"
+        } else {
+            "wifi_1"
+        }
+    } else {
+        "wifi_off"
+    };
+    let wifi_rect = Rect::new(pad, pad, wide_w, wide_h);
+    let (w_tog, w_more) = draw_v4_wide_tile(
         dc,
         factory,
         text,
-        wifi_row,
-        if wifi_connected {
-            let sig = state.wifi.ok_ref().map(|w| w.signal).unwrap_or(100);
-            if sig >= 65 {
-                "wifi_3"
-            } else if sig >= 35 {
-                "wifi_2"
-            } else {
-                "wifi_1"
-            }
-        } else {
-            "wifi_off"
-        },
+        wifi_rect,
+        wifi_icon,
         "Wi-Fi",
         &wifi_sub,
         wifi_on,
+        tok.accent,
         hovered == Some(CcAction::ToggleWifi),
         hovered == Some(CcAction::OpenWifiPage),
+        true,
         tok,
     )?;
     hits.push(CcHit {
-        rect: w_toggle,
+        rect: w_tog,
         action: CcAction::ToggleWifi,
     });
-    hits.push(CcHit {
-        rect: w_arrow,
-        action: CcAction::OpenWifiPage,
-    });
-
-    // Inset 1px hairline divider between Wi-Fi and Bluetooth.
-    let div_b = make_brush(dc, tok.divider)?;
-    unsafe {
-        dc.DrawLine(
-            Vector2 {
-                X: conn_card.x + 14.0,
-                Y: conn_card.y + 75.0,
-            },
-            Vector2 {
-                X: conn_card.right() - 14.0,
-                Y: conn_card.y + 75.0,
-            },
-            &div_b,
-            1.0,
-            None,
-        );
+    if let Some(mr) = w_more {
+        hits.push(CcHit {
+            rect: mr,
+            action: CcAction::OpenWifiPage,
+        });
     }
 
     let bt_on = matches!(state.bt_radio.ok_ref(), Some(RadioStateKind::On));
@@ -107,7 +83,7 @@ pub(super) fn draw_main_page(
         .bt_paired
         .iter()
         .find(|d| d.connected)
-        .map(|d| truncate_chars(&d.name, 12));
+        .map(|d| truncate_chars(&d.name, 14));
     let bt_sub = if state.bt_busy {
         "Updating…".to_owned()
     } else {
@@ -118,163 +94,100 @@ pub(super) fn draw_main_page(
             _ => "Unavailable".to_owned(),
         }
     };
-    let bt_row = Rect::new(
-        conn_card.x + 6.0,
-        conn_card.y + 78.0,
-        conn_card.w - 12.0,
-        68.0,
-    );
-    let (b_toggle, b_arrow) = draw_split_conn_row(
+    let bt_rect = Rect::new(pad + wide_w + gap, pad, wide_w, wide_h);
+    let (b_tog, b_more) = draw_v4_wide_tile(
         dc,
         factory,
         text,
-        bt_row,
+        bt_rect,
         "bluetooth",
         "Bluetooth",
         &bt_sub,
         bt_on,
+        tok.accent,
         hovered == Some(CcAction::ToggleBt),
         hovered == Some(CcAction::OpenBluetoothPage),
+        true,
         tok,
     )?;
     hits.push(CcHit {
-        rect: b_toggle,
+        rect: b_tog,
         action: CcAction::ToggleBt,
     });
-    hits.push(CcHit {
-        rect: b_arrow,
-        action: CcAction::OpenBluetoothPage,
-    });
-
-    // Right 2×2 Utility Cluster (exact V2 74×70 tiles & active accent colors).
-    let night_on = state.night_light_on.unwrap_or(false);
-    let tiles = [
-        (
-            0,
-            0,
-            if state.dnd_on { "dnd" } else { "dnd_outline" },
-            "Focus",
-            state.dnd_on,
-            Rgba::new(0xBF, 0x5A, 0xF2, 255),
-            Rgba::new(255, 255, 255, 255),
-            CcAction::ToggleDnd,
-        ),
-        (
-            1,
-            0,
-            "coffee",
-            "Awake",
-            state.keep_awake_on,
-            tok.accent,
-            Rgba::new(255, 255, 255, 255),
-            CcAction::ToggleAwake,
-        ),
-        (
-            0,
-            1,
-            "sun",
-            "Night",
-            night_on,
-            Rgba::new(0xF5, 0x9E, 0x0B, 255),
-            Rgba::new(0x1A, 0x10, 0x00, 255),
-            CcAction::ToggleNightLight,
-        ),
-        (
-            1,
-            1,
-            "screen_mirror",
-            "Project",
-            false,
-            tok.accent,
-            Rgba::new(255, 255, 255, 255),
-            CcAction::OpenProject,
-        ),
-    ];
-    for (col, row, icon, lbl, active, act_bg, act_fg, act) in tiles {
-        let tr = Rect::new(
-            right_x + col as f32 * (74.0 + gap),
-            pad + row as f32 * (70.0 + gap),
-            74.0,
-            70.0,
-        );
-        let is_hov = hovered == Some(act);
-        if active {
-            let tint_bg = make_brush(
-                dc,
-                Rgba::new(
-                    act_bg.r,
-                    act_bg.g,
-                    act_bg.b,
-                    if tok.is_dark {
-                        if is_hov { 36 } else { 24 }
-                    } else if is_hov {
-                        34
-                    } else {
-                        22
-                    },
-                ),
-            )?;
-            let tint_bd = make_brush(
-                dc,
-                Rgba::new(act_bg.r, act_bg.g, act_bg.b, if is_hov { 92 } else { 68 }),
-            )?;
-            fill_rr(dc, tr, 14.0, &tint_bg);
-            stroke_rr(dc, tr, 14.0, &tint_bd, 1.0);
-        } else {
-            draw_bento_card(dc, tr, 14.0, false, is_hov, tok)?;
-        }
-        let cx = tr.x + tr.w * 0.5;
-        let cy = tr.y + 25.0;
-        let badge_col = if active {
-            act_bg
-        } else if tok.is_dark {
-            Rgba::new(255, 255, 255, 26)
-        } else {
-            Rgba::new(0, 0, 0, 18)
-        };
-        let badge_b = make_brush(dc, badge_col)?;
-        unsafe {
-            dc.FillEllipse(
-                &D2D1_ELLIPSE {
-                    point: Vector2 { X: cx, Y: cy },
-                    radiusX: 17.0,
-                    radiusY: 17.0,
-                },
-                &badge_b,
-            );
-        }
-        let ic_b = as_brush(&make_brush(dc, if active { act_fg } else { tok.fg_muted })?)?;
-        draw_catalog_icon(dc, factory, icon, cx - 8.0, cy - 8.0, 16.0, &ic_b);
-        text.draw_text(
-            dc,
-            lbl,
-            D2D_RECT_F {
-                left: tr.x + 2.0,
-                top: tr.y + 45.0,
-                right: tr.right() - 2.0,
-                bottom: tr.bottom() - 6.0,
-            },
-            if active || hovered == Some(act) {
-                &fg
-            } else {
-                &muted
-            },
-            TextStyle {
-                family: DEFAULT_FONT_FAMILY,
-                size_dip: FONT_CAPTION,
-                semibold: active,
-                centered: true,
-            },
-        )?;
+    if let Some(mr) = b_more {
         hits.push(CcHit {
-            rect: tr,
-            action: act,
+            rect: mr,
+            action: CcAction::OpenBluetoothPage,
         });
     }
 
-    // Middle Card: Display & Sound thick white capsule sliders (136 px tall).
-    let sl_card = Rect::new(pad, pad + top_h + gap, lw - pad * 2.0, 136.0);
-    draw_bento_card(dc, sl_card, 14.0, false, false, tok)?;
+    let row2_y = pad + wide_h + gap;
+    let active_out = state.audio_outputs.iter().find(|d| d.active);
+    let muted_flag = state.audio.ok_ref().map(|a| a.muted).unwrap_or(false);
+    let sound_icon = if muted_flag {
+        "volume_mute"
+    } else if active_out.is_some_and(|d| d.headphones) {
+        "headphones"
+    } else {
+        "volume_high"
+    };
+    let sound_sub = if muted_flag {
+        "Muted".to_owned()
+    } else if let Some(d) = active_out {
+        truncate_chars(&d.name, 14)
+    } else {
+        "No output".to_owned()
+    };
+    let sound_rect = Rect::new(pad, row2_y, wide_w, wide_h);
+    let (s_tog, s_more) = draw_v4_wide_tile(
+        dc,
+        factory,
+        text,
+        sound_rect,
+        sound_icon,
+        "Sound",
+        &sound_sub,
+        !muted_flag && state.audio.is_ok(),
+        tok.accent,
+        hovered == Some(CcAction::ToggleMute),
+        hovered == Some(CcAction::OpenMixerPage),
+        true,
+        tok,
+    )?;
+    hits.push(CcHit {
+        rect: s_tog,
+        action: CcAction::ToggleMute,
+    });
+    if let Some(mr) = s_more {
+        hits.push(CcHit {
+            rect: mr,
+            action: CcAction::OpenMixerPage,
+        });
+    }
+
+    let focus_rect = Rect::new(pad + wide_w + gap, row2_y, wide_w, wide_h);
+    let (f_tog, _) = draw_v4_wide_tile(
+        dc,
+        factory,
+        text,
+        focus_rect,
+        if state.dnd_on { "dnd" } else { "dnd_outline" },
+        "Focus",
+        if state.dnd_on { "Do not disturb" } else { "Off" },
+        state.dnd_on,
+        Rgba::new(0xBF, 0x5A, 0xF2, 255),
+        hovered == Some(CcAction::ToggleDnd),
+        false,
+        false,
+        tok,
+    )?;
+    hits.push(CcHit {
+        rect: f_tog,
+        action: CcAction::ToggleDnd,
+    });
+
+    // ── 2. Thick v4 Accent Capsule Sliders (38 DIP tall, split-clipped % readout) ──
+    let mut y = row2_y + wide_h + 14.0;
 
     let br_pct = state.brightness.ok_ref().copied();
     let br_ratio = match state.slider_drag_ratio {
@@ -289,78 +202,40 @@ pub(super) fn draw_main_page(
             .map(|v| format!("{v}%"))
             .unwrap_or_else(|| "N/A".to_owned()),
     };
-    text.draw_text(
-        dc,
-        "Display",
-        D2D_RECT_F {
-            left: sl_card.x + 16.0,
-            top: sl_card.y + 11.0,
-            right: sl_card.x + 140.0,
-            bottom: sl_card.y + 28.0,
-        },
-        &fg,
-        TextStyle {
-            family: DEFAULT_FONT_FAMILY,
-            size_dip: FONT_BODY,
-            semibold: true,
-            centered: false,
-        },
-    )?;
-    let br_w = text.measure_width(
-        &br_label,
-        TextStyle {
-            family: DEFAULT_FONT_FAMILY,
-            size_dip: FONT_CAPTION,
-            semibold: false,
-            centered: false,
-        },
-    );
-    text.draw_text(
-        dc,
-        &br_label,
-        D2D_RECT_F {
-            left: sl_card.right() - 16.0 - br_w.max(24.0),
-            top: sl_card.y + 11.0,
-            right: sl_card.right() - 16.0,
-            bottom: sl_card.y + 28.0,
-        },
-        &muted,
-        TextStyle {
-            family: DEFAULT_FONT_FAMILY,
-            size_dip: FONT_CAPTION,
-            semibold: false,
-            centered: false,
-        },
-    )?;
-    let br_slider = Rect::new(sl_card.x + 14.0, sl_card.y + 33.0, sl_card.w - 50.0, 28.0);
-    let _ = draw_v2_capsule_slider_enabled(
+    let br_slider = Rect::new(pad, y, content_w - 42.0, 38.0);
+    let _ = draw_v4_slider(
         dc,
         factory,
+        text,
         br_slider,
         br_ratio,
         "brightness",
+        &br_label,
         state.brightness.is_ok(),
         tok,
     )?;
-    // Only register drag hit when WMI brightness is actually supported/readable.
     if state.brightness.is_ok() {
         hits.push(CcHit {
             rect: br_slider,
             action: CcAction::DragBrightness,
         });
     }
-    let disp_arr = Rect::new(sl_card.right() - 32.0, sl_card.y + 35.0, 24.0, 24.0);
-    if hovered == Some(CcAction::OpenDisplaySettings) {
-        let hb = make_brush(dc, tok.control_hover)?;
-        fill_rr(dc, disp_arr, 12.0, &hb);
-    }
+    let disp_btn = Rect::new(pad + content_w - 36.0, y + 1.0, 36.0, 36.0);
+    draw_bento_card(
+        dc,
+        disp_btn,
+        18.0,
+        false,
+        hovered == Some(CcAction::OpenDisplaySettings),
+        tok,
+    )?;
     draw_catalog_icon(
         dc,
         factory,
         "chevron_right",
-        disp_arr.x + 5.0,
-        disp_arr.y + 5.0,
-        14.0,
+        disp_btn.x + 12.0,
+        disp_btn.y + 12.0,
+        12.0,
         if hovered == Some(CcAction::OpenDisplaySettings) {
             &fg
         } else {
@@ -368,12 +243,12 @@ pub(super) fn draw_main_page(
         },
     );
     hits.push(CcHit {
-        rect: disp_arr,
+        rect: disp_btn,
         action: CcAction::OpenDisplaySettings,
     });
 
+    y += 48.0;
     let vol_pct = state.audio.ok_ref().map(|a| a.volume_pct).unwrap_or(0);
-    let muted_flag = state.audio.ok_ref().map(|a| a.muted).unwrap_or(false);
     let vol_ratio = match state.slider_drag_ratio {
         Some((CcAction::DragVolume, r)) => r,
         _ => {
@@ -394,54 +269,11 @@ pub(super) fn draw_main_page(
             }
         }
     };
-    text.draw_text(
-        dc,
-        "Sound",
-        D2D_RECT_F {
-            left: sl_card.x + 16.0,
-            top: sl_card.y + 72.0,
-            right: sl_card.x + 140.0,
-            bottom: sl_card.y + 89.0,
-        },
-        &fg,
-        TextStyle {
-            family: DEFAULT_FONT_FAMILY,
-            size_dip: FONT_BODY,
-            semibold: true,
-            centered: false,
-        },
-    )?;
     let vol_lbl = if muted_flag {
         "Muted".to_owned()
     } else {
         format!("{shown_vol}%")
     };
-    let vol_w = text.measure_width(
-        &vol_lbl,
-        TextStyle {
-            family: DEFAULT_FONT_FAMILY,
-            size_dip: FONT_CAPTION,
-            semibold: false,
-            centered: false,
-        },
-    );
-    text.draw_text(
-        dc,
-        &vol_lbl,
-        D2D_RECT_F {
-            left: sl_card.right() - 16.0 - vol_w.max(24.0),
-            top: sl_card.y + 72.0,
-            right: sl_card.right() - 16.0,
-            bottom: sl_card.y + 89.0,
-        },
-        &muted,
-        TextStyle {
-            family: DEFAULT_FONT_FAMILY,
-            size_dip: FONT_CAPTION,
-            semibold: false,
-            centered: false,
-        },
-    )?;
     let vol_ic = if muted_flag || vol_pct == 0 {
         "volume_mute"
     } else if vol_pct < 35 {
@@ -451,9 +283,18 @@ pub(super) fn draw_main_page(
     } else {
         "volume_high"
     };
-    let vol_slider = Rect::new(sl_card.x + 14.0, sl_card.y + 94.0, sl_card.w - 50.0, 28.0);
-    let mute_icon_r = draw_v2_capsule_slider(dc, factory, vol_slider, vol_ratio, vol_ic, tok)?;
-    // Mute hit placed BEFORE DragVolume so clicking the speaker icon toggles mute.
+    let vol_slider = Rect::new(pad, y, content_w - 42.0, 38.0);
+    let mute_icon_r = draw_v4_slider(
+        dc,
+        factory,
+        text,
+        vol_slider,
+        vol_ratio,
+        vol_ic,
+        &vol_lbl,
+        state.audio.is_ok(),
+        tok,
+    )?;
     hits.push(CcHit {
         rect: mute_icon_r,
         action: CcAction::ToggleMute,
@@ -462,18 +303,22 @@ pub(super) fn draw_main_page(
         rect: vol_slider,
         action: CcAction::DragVolume,
     });
-    let mix_arr = Rect::new(sl_card.right() - 32.0, sl_card.y + 96.0, 24.0, 24.0);
-    if hovered == Some(CcAction::OpenMixerPage) {
-        let hb = make_brush(dc, tok.control_hover)?;
-        fill_rr(dc, mix_arr, 12.0, &hb);
-    }
+    let mix_btn = Rect::new(pad + content_w - 36.0, y + 1.0, 36.0, 36.0);
+    draw_bento_card(
+        dc,
+        mix_btn,
+        18.0,
+        false,
+        hovered == Some(CcAction::OpenMixerPage),
+        tok,
+    )?;
     draw_catalog_icon(
         dc,
         factory,
         "chevron_right",
-        mix_arr.x + 5.0,
-        mix_arr.y + 5.0,
-        14.0,
+        mix_btn.x + 12.0,
+        mix_btn.y + 12.0,
+        12.0,
         if hovered == Some(CcAction::OpenMixerPage) {
             &fg
         } else {
@@ -481,31 +326,94 @@ pub(super) fn draw_main_page(
         },
     );
     hits.push(CcHit {
-        rect: mix_arr,
+        rect: mix_btn,
         action: CcAction::OpenMixerPage,
     });
 
-    // Bottom Now Playing card (75 px tall) with gradient badge, inline transport & thin progress bar.
-    let mc = Rect::new(pad, sl_card.bottom() + gap, lw - pad * 2.0, 75.0);
-    draw_bento_card(dc, mc, 14.0, false, false, tok)?;
-    draw_media_gradient_badge(
-        dc,
-        factory,
-        Rect::new(mc.x + 12.0, mc.y + 10.0, 42.0, 42.0),
-        10.0,
-    )?;
+    // ── 3. 4-Column Compact Quick Toggle Tiles (Awake · Night · Project · Display) ──
+    y += 50.0;
+    let small_gap = 8.0;
+    let small_w = (content_w - small_gap * 3.0) / 4.0;
+    let small_h = 64.0;
+    let night_on = state.night_light_on.unwrap_or(false);
+    let small_defs = [
+        (
+            "coffee",
+            "Awake",
+            state.keep_awake_on,
+            tok.accent,
+            CcAction::ToggleAwake,
+        ),
+        (
+            "sun",
+            "Night",
+            night_on,
+            Rgba::new(0xF5, 0x9E, 0x0B, 255),
+            CcAction::ToggleNightLight,
+        ),
+        (
+            "screen_mirror",
+            "Project",
+            false,
+            tok.accent,
+            CcAction::OpenProject,
+        ),
+        (
+            "settings",
+            "Display",
+            false,
+            tok.accent,
+            CcAction::OpenDisplaySettings,
+        ),
+    ];
+    for (i, (icon, lbl, active, accent, act)) in small_defs.into_iter().enumerate() {
+        let tr = Rect::new(pad + i as f32 * (small_w + small_gap), y, small_w, small_h);
+        draw_v4_small_tile(
+            dc,
+            factory,
+            text,
+            tr,
+            icon,
+            lbl,
+            active,
+            accent,
+            hovered == Some(act),
+            tok,
+        )?;
+        hits.push(CcHit {
+            rect: tr,
+            action: act,
+        });
+    }
+
+    // ── 4. Now Playing Glass Card (real rounded album art + accent tint progress bar!) ──
+    y += small_h + 12.0;
+    let mc = Rect::new(pad, y, content_w, 74.0);
+    draw_bento_card(dc, mc, 16.0, false, false, tok)?;
+    let art_r = Rect::new(mc.x + 12.0, mc.y + 11.0, 44.0, 44.0);
+    let mut drawn_real_art = false;
+    if let Some(m) = state.media.ok_ref()
+        && let Some(bytes) = m.thumb_bytes.as_deref()
+        && let Some(bmp) = crate::media::art::get_or_decode_bitmap(dc, &m.title, bytes)
+    {
+        crate::media::art::draw_rounded_bitmap(dc, &bmp, art_r, 10.0);
+        drawn_real_art = true;
+    }
+    if !drawn_real_art {
+        draw_media_gradient_badge(dc, factory, art_r, 10.0)?;
+    }
 
     let (m_title, m_sub, m_playing, m_ratio) = match state.media.ok_ref() {
         Some(m) if m.has_session => {
             let t = if m.title.is_empty() {
                 "Playing".to_owned()
             } else {
-                truncate_chars(&m.title, 20)
+                truncate_chars(&m.title, 22)
             };
             let sub = if m.artist.is_empty() {
                 m.source_badge()
             } else {
-                truncate_chars(&m.artist, 22)
+                truncate_chars(&m.artist, 24)
             };
             let ratio = if m.duration_sec > 0.0 {
                 (m.position_sec / m.duration_sec).clamp(0.0, 1.0)
@@ -526,9 +434,9 @@ pub(super) fn draw_main_page(
         dc,
         &m_title,
         D2D_RECT_F {
-            left: mc.x + 64.0,
+            left: art_r.right() + 12.0,
             top: mc.y + 13.0,
-            right: mc.right() - 102.0,
+            right: mc.right() - 104.0,
             bottom: mc.y + 32.0,
         },
         &fg,
@@ -543,9 +451,9 @@ pub(super) fn draw_main_page(
         dc,
         &m_sub,
         D2D_RECT_F {
-            left: mc.x + 64.0,
+            left: art_r.right() + 12.0,
             top: mc.y + 32.0,
-            right: mc.right() - 102.0,
+            right: mc.right() - 104.0,
             bottom: mc.y + 49.0,
         },
         &muted,
@@ -557,10 +465,10 @@ pub(super) fn draw_main_page(
         },
     )?;
 
-    let cy_m = mc.y + 31.0;
-    let prev_r = Rect::new(mc.right() - 96.0, cy_m - 12.0, 24.0, 24.0);
-    let play_r = Rect::new(mc.right() - 68.0, cy_m - 16.0, 32.0, 32.0);
-    let next_r = Rect::new(mc.right() - 32.0, cy_m - 12.0, 24.0, 24.0);
+    let cy_m = mc.y + 33.0;
+    let prev_r = Rect::new(mc.right() - 98.0, cy_m - 12.0, 24.0, 24.0);
+    let play_r = Rect::new(mc.right() - 69.0, cy_m - 16.0, 32.0, 32.0);
+    let next_r = Rect::new(mc.right() - 33.0, cy_m - 12.0, 24.0, 24.0);
     if hovered == Some(CcAction::MediaPrev) {
         let hb = make_brush(dc, tok.control_hover)?;
         fill_rr(dc, prev_r, 12.0, &hb);
@@ -578,20 +486,17 @@ pub(super) fn draw_main_page(
             &muted
         },
     );
-    let play_bg = make_brush(
-        dc,
-        if hovered == Some(CcAction::MediaPlayPause) {
-            if tok.is_dark {
-                Rgba::new(255, 255, 255, 48)
-            } else {
-                Rgba::new(0, 0, 0, 34)
-            }
-        } else if tok.is_dark {
-            Rgba::new(255, 255, 255, 30)
-        } else {
-            Rgba::new(0, 0, 0, 20)
-        },
-    )?;
+    let play_col = if hovered == Some(CcAction::MediaPlayPause) {
+        Rgba::new(
+            tok.accent.r.saturating_add(16),
+            tok.accent.g.saturating_add(16),
+            tok.accent.b.saturating_add(16),
+            255,
+        )
+    } else {
+        tok.accent
+    };
+    let play_bg = make_brush(dc, play_col)?;
     unsafe {
         dc.FillEllipse(
             &D2D1_ELLIPSE {
@@ -605,6 +510,7 @@ pub(super) fn draw_main_page(
             &play_bg,
         );
     }
+    let play_ink = as_brush(&make_brush(dc, on_accent_ink(play_col))?)?;
     draw_catalog_icon(
         dc,
         factory,
@@ -616,7 +522,7 @@ pub(super) fn draw_main_page(
         play_r.x + 9.0,
         play_r.y + 9.0,
         14.0,
-        &fg,
+        &play_ink,
     );
     if hovered == Some(CcAction::MediaNext) {
         let hb = make_brush(dc, tok.control_hover)?;
@@ -648,27 +554,20 @@ pub(super) fn draw_main_page(
         action: CcAction::MediaNext,
     });
 
-    // Thin horizontal progress bar along bottom of media card.
-    let prog_track = Rect::new(mc.x + 12.0, mc.bottom() - 13.0, mc.w - 24.0, 3.0);
+    // Sleek accent-tinted bottom progress bar.
+    let prog_track = Rect::new(mc.x + 12.0, mc.bottom() - 11.0, mc.w - 24.0, 3.0);
     let pt_b = make_brush(
         dc,
         if tok.is_dark {
-            Rgba::new(255, 255, 255, 34)
+            Rgba::new(255, 255, 255, 28)
         } else {
-            Rgba::new(0, 0, 0, 26)
+            Rgba::new(0, 0, 0, 20)
         },
     )?;
     fill_rr(dc, prog_track, 1.5, &pt_b);
     if m_ratio > 0.0 {
         let fw = (prog_track.w * m_ratio as f32).max(6.0);
-        let pf_b = make_brush(
-            dc,
-            if tok.is_dark {
-                Rgba::new(0xF2, 0xF3, 0xF7, 255)
-            } else {
-                Rgba::new(0x1D, 0x1D, 0x1F, 255)
-            },
-        )?;
+        let pf_b = make_brush(dc, tok.accent)?;
         fill_rr(
             dc,
             Rect::new(prog_track.x, prog_track.y, fw, 3.0),
@@ -677,28 +576,15 @@ pub(super) fn draw_main_page(
         );
     }
 
-    // Footer divider + Battery status + Settings gear.
-    let div_y = mc.bottom() + 10.0;
-    unsafe {
-        dc.DrawLine(
-            Vector2 { X: pad, Y: div_y },
-            Vector2 {
-                X: lw - pad,
-                Y: div_y,
-            },
-            &div_b,
-            1.0,
-            None,
-        );
-    }
-    let fy = lh - 38.0;
+    // ── 5. Clean v4 Footer: Battery status + Lock + Settings ──
+    let fy = lh - 42.0;
     if let Some(b) = state.battery.ok_ref()
         && b.has_battery
     {
         draw_battery_pill(
             dc,
             pad + 2.0,
-            fy + 8.0,
+            fy + 9.0,
             b.percent,
             b.charging || b.plugged_in,
             tok,
@@ -720,7 +606,7 @@ pub(super) fn draw_main_page(
                 left: pad + 35.0,
                 top: fy,
                 right: pad + 35.0 + pct_w + 4.0,
-                bottom: fy + 28.0,
+                bottom: fy + 30.0,
             },
             &fg,
             TextStyle {
@@ -743,8 +629,8 @@ pub(super) fn draw_main_page(
             D2D_RECT_F {
                 left: pad + 35.0 + pct_w + 8.0,
                 top: fy,
-                right: lw - 60.0,
-                bottom: fy + 28.0,
+                right: lw - 96.0,
+                bottom: fy + 30.0,
             },
             &muted,
             TextStyle {
@@ -755,17 +641,17 @@ pub(super) fn draw_main_page(
             },
         )?;
     }
-    let gear_r = Rect::new(lw - pad - 28.0, fy, 28.0, 28.0);
+    let gear_r = Rect::new(lw - pad - 30.0, fy, 30.0, 30.0);
     if hovered == Some(CcAction::OpenSettings) {
         let hg = make_brush(dc, tok.control_hover)?;
-        fill_rr(dc, gear_r, 14.0, &hg);
+        fill_rr(dc, gear_r, 15.0, &hg);
     }
     draw_catalog_icon(
         dc,
         factory,
         "settings",
-        gear_r.x + 6.5,
-        gear_r.y + 6.5,
+        gear_r.x + 7.5,
+        gear_r.y + 7.5,
         15.0,
         if hovered == Some(CcAction::OpenSettings) {
             &fg
@@ -777,6 +663,28 @@ pub(super) fn draw_main_page(
         rect: gear_r,
         action: CcAction::OpenSettings,
     });
-    let _ = white;
+
+    let lock_r = Rect::new(gear_r.x - 36.0, fy, 30.0, 30.0);
+    if hovered == Some(CcAction::LockSession) {
+        let hl = make_brush(dc, tok.control_hover)?;
+        fill_rr(dc, lock_r, 15.0, &hl);
+    }
+    draw_catalog_icon(
+        dc,
+        factory,
+        "lock",
+        lock_r.x + 7.5,
+        lock_r.y + 7.5,
+        15.0,
+        if hovered == Some(CcAction::LockSession) {
+            &fg
+        } else {
+            &muted
+        },
+    );
+    hits.push(CcHit {
+        rect: lock_r,
+        action: CcAction::LockSession,
+    });
     Ok(hits)
 }

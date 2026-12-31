@@ -1,6 +1,18 @@
+[workspace]
+resolver = "2"
+members = [
+    ".",
+    "crates/ib-core",
+    "crates/ib-platform",
+    "crates/ib-render",
+    "crates/ib-media",
+    "crates/ib-services",
+    "crates/ib-updater",
+]
+
 [package]
 name = "winbar-native"
-version = "3.0.6"
+version = "3.0.7"
 edition = "2024"
 license = "MIT"
 description = "Infinity Bar native Windows 11 macOS-style menu bar (Rust + Direct2D)"
@@ -10,17 +22,26 @@ publish = false
 default = []
 
 [dependencies]
+ib-core = { path = "crates/ib-core" }
+ib-platform = { path = "crates/ib-platform" }
+ib-render = { path = "crates/ib-render" }
+ib-media = { path = "crates/ib-media" }
+ib-services = { path = "crates/ib-services" }
+ib-updater = { path = "crates/ib-updater" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std", "env-filter"] }
 windows-collections = "0.3"
+windows-core = "=0.62.2"
 windows-numerics = "0.3"
 windows = { version = "0.62", features = [
     "ApplicationModel",
     "Devices_Enumeration",
     "Devices_Radios",
+    "Foundation",
     "Foundation_Collections",
+    "Graphics_Effects",
     "Media_Control",
     "Media_Core",
     "Media_Playback",
@@ -65,6 +86,7 @@ windows = { version = "0.62", features = [
     "Win32_System_Wmi",
     "Win32_System_WinRT",
     "Win32_System_WinRT_Composition",
+    "Win32_System_WinRT_Graphics_Direct2D",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
@@ -76,4 +98,12 @@ windows = { version = "0.62", features = [
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+
+[profile.fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+opt-level = 1
+strip = false
+incremental = true
 

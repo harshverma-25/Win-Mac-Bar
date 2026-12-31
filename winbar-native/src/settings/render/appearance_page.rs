@@ -18,6 +18,108 @@ pub(super) fn draw_appearance_page(
     let fg = as_brush(&make_brush(dc, c.fg)?)?;
     let gap = 10.0_f32;
 
+    // Glass section (matches v4 Glass card: Background Live/Wallpaper/Solid + thick Tint capsule slider).
+    y = draw_section_label(dc, text, cx, y, cw, "GLASS", c)?;
+    let rh = draw_segmented_card(
+        dc,
+        text,
+        cx,
+        y,
+        cw,
+        "Background",
+        Some("Live blurs what is behind; wallpaper costs less"),
+        &[
+            (
+                "Live",
+                state.config.glass_background == GlassBackground::Live,
+                SettingsAction::SetGlassBackground(GlassBackground::Live),
+            ),
+            (
+                "Wallpaper",
+                state.config.glass_background == GlassBackground::Wallpaper,
+                SettingsAction::SetGlassBackground(GlassBackground::Wallpaper),
+            ),
+            (
+                "Solid",
+                state.config.glass_background == GlassBackground::Solid,
+                SettingsAction::SetGlassBackground(GlassBackground::Solid),
+            ),
+        ],
+        hovered_action,
+        c,
+        hits,
+    )?;
+    y += rh + gap;
+
+    // Thick rounded Tint capsule slider card.
+    {
+        let card_r = Rect::new(cx, y, cw, 64.0);
+        draw_card_frame(dc, card_r, c)?;
+        let muted_b = as_brush(&make_brush(dc, c.muted)?)?;
+        text.draw_text(
+            dc,
+            "Tint",
+            D2D_RECT_F {
+                left: cx + 18.0,
+                top: y + 12.0,
+                right: cx + cw - 260.0,
+                bottom: y + 34.0,
+            },
+            &fg,
+            TextStyle {
+                family: DEFAULT_FONT_FAMILY,
+                size_dip: FONT_SUBHEAD,
+                semibold: true,
+                centered: false,
+            },
+        )?;
+        text.draw_text(
+            dc,
+            "How strongly the glass is coloured",
+            D2D_RECT_F {
+                left: cx + 18.0,
+                top: y + 33.0,
+                right: cx + cw - 260.0,
+                bottom: y + 53.0,
+            },
+            &muted_b,
+            TextStyle {
+                family: DEFAULT_FONT_FAMILY,
+                size_dip: FONT_CAPTION + 0.5,
+                semibold: false,
+                centered: false,
+            },
+        )?;
+
+        let track_w = 224.0_f32;
+        let track_h = 28.0_f32;
+        let track_r = Rect::new(
+            cx + cw - 18.0 - track_w,
+            y + (card_r.h - track_h) * 0.5,
+            track_w,
+            track_h,
+        );
+        let ratio = (state.config.glass_tint.clamp(0, 100) as f32) / 100.0;
+        let tr_bg = make_brush(
+            dc,
+            if c.is_dark {
+                Rgba::new(255, 255, 255, 36)
+            } else {
+                Rgba::new(15, 23, 42, 26)
+            },
+        )?;
+        fill_rr(dc, track_r, track_h * 0.5, &tr_bg);
+        let fill_w = (track_r.w * ratio).max(track_h * 0.9);
+        let fill_r = Rect::new(track_r.x, track_r.y, fill_w.min(track_r.w), track_h);
+        let acc_b = make_brush(dc, tok.accent)?;
+        fill_rr(dc, fill_r, track_h * 0.5, &acc_b);
+        hits.push(SettingsHit {
+            rect: track_r,
+            action: SettingsAction::Slider(SliderId::GlassTint),
+        });
+        y += card_r.h + gap;
+    }
+
     // Color mode card (underline segmented pill).
     let rh = draw_segmented_card(
         dc,

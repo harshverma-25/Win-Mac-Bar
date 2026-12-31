@@ -62,9 +62,7 @@ use crate::popups::PopupManager;
 use crate::render::anim::{resolve_motion_mode, system_animations_enabled};
 use crate::render::compositor::CompositionHost;
 use crate::render::device::GpuDevice;
-use crate::render::glass::{
-    GlassMaterial, GlassSurface, Rgba, resolve_glass_for_tokens, system_transparency_enabled,
-};
+use crate::render::glass::{GlassSurface, Rgba, system_transparency_enabled};
 use crate::render::text::{TextRenderer, TextStyle};
 use crate::runtime::{AppRuntime, WM_APP_RUNTIME_UPDATE};
 use crate::services::ServiceOutcome;
@@ -159,11 +157,7 @@ const WM_APP_SCREENSHOT_SAVED: u32 = WM_APP + 115;
 const WM_APP_POPUP_WHEEL: u32 = WM_APP + 116;
 const WM_APP_WEATHER_UPDATE: u32 = WM_APP + 117;
 const WM_APP_POPUP_DROPFILES: u32 = WM_APP + 118;
-const WM_APP_NOTIF_UPDATE: u32 = WM_APP + 119;
 const WM_APP_BAR_UPDATE_EVENT: u32 = WM_APP + 130;
-const WM_APP_TOAST_MOVE: u32 = WM_APP + 140;
-const WM_APP_TOAST_LEAVE: u32 = WM_APP + 141;
-const WM_APP_TOAST_CLICK: u32 = WM_APP + 142;
 const WM_APP_POPUP_CAPTURE_LOST: u32 = WM_APP + 143;
 const TIMER_POPUP_EXIT: usize = 117;
 /// Unified single-frame animation scheduler timer (16 ms active, 80 ms ambient weather, stopped when idle).
@@ -185,10 +179,6 @@ enum WidgetAsyncEvent {
     Drives(Vec<crate::services::stats::DriveInfo>),
     Notes(NotesState),
     Weather(Option<crate::widgets::weather::WeatherCache>),
-    Notifications {
-        access: crate::widgets::notifications::NotifAccessState,
-        items: Vec<crate::widgets::notifications::NotificationItem>,
-    },
     WeatherFetched {
         result: Option<crate::widgets::weather::WeatherCache>,
         offline: bool,
@@ -295,6 +285,7 @@ enum CcAsyncEvent {
     AudioSessions {
         token: u64,
         sessions: ServiceOutcome<Vec<AudioSessionEntry>>,
+        outputs: ServiceOutcome<Vec<crate::services::audio::AudioOutputDevice>>,
     },
     MasterAudio {
         snap: ServiceOutcome<AudioSnapshot>,
@@ -393,6 +384,7 @@ struct UnifiedBarState {
     anim_frame_interval_ms: u32,
     popup_w_dip: f32,
     popup_h_dip: f32,
+    popup_anchor_px: Option<(f32, f32, f32, f32)>,
     cc_state: ControlCenterState,
     cc_hits: Vec<CcHit>,
     cc_hovered: Option<CcAction>,
@@ -476,13 +468,14 @@ struct UnifiedBarState {
     notes_hovered: Option<WidgetAction>,
     notes_copied_toast: bool,
     tools_hovered: Option<&'static str>,
-    notif_state: crate::widgets::notifications::NotificationsState,
-    notif_anim: crate::widgets::notifications_anim::NotificationsAnimState,
-    notif_anim_active: bool,
-    toast_hwnd: Option<HWND>,
-    toast_host: Option<CompositionHost>,
-    toast_hovered: bool,
-    toast_x_hovered: bool,
+    home_panel: crate::widgets::user::HomePanelState,
+    todos: crate::widgets::todos::TodosState,
+    home_hovered: Option<WidgetAction>,
+    home_cursor: crate::ui::CursorKind,
+    shot_peek: Option<crate::widgets::user::ScreenshotPeekState>,
+    shot_fly: Option<shot_fly::ShotFlyAnim>,
+    focus_prev_dnd: Option<bool>,
+    suppress_shot_fly_until: Option<Instant>,
     pending_shelf_drag: Option<(u64, f32, f32)>,
     notes_edit_hwnd: Option<HWND>,
     widget_weather_cache: Option<crate::widgets::weather::WeatherCache>,
@@ -503,7 +496,7 @@ mod popup_spotlight;
 mod popup_widgets;
 mod popup_wndproc;
 mod startup;
-mod toast;
+mod shot_fly;
 mod window_proc;
 
 pub use window_proc::run_winbar;

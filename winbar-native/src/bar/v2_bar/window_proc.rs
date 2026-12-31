@@ -94,13 +94,6 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                 }
                 return LRESULT(0);
             }
-            WM_APP_NOTIF_UPDATE => {
-                let _ = st.drain_widget_events();
-                if st.popups.active_widget() == Some("notifications") {
-                    let _ = st.render_widget_for("notifications");
-                }
-                return LRESULT(0);
-            }
             WM_APP_BAR_UPDATE_EVENT => {
                 st.drain_bar_update_events();
                 return LRESULT(0);
@@ -365,6 +358,30 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                             let _ = st.render_widget_for("notes");
                         }
                     }
+                    Some("user") => {
+                        if let Some((id, sx, sy)) = st.pending_clip_drag {
+                            let dx = x - sx;
+                            let dy = y - sy;
+                            if dx * dx + dy * dy >= 36.0 {
+                                st.pending_clip_drag = None;
+                                st.start_clipboard_entry_drag(id);
+                                return LRESULT(0);
+                            }
+                        }
+                        let next_act = st
+                            .widget_hits
+                            .iter()
+                            .rev()
+                            .find(|h| h.rect.contains(x, y))
+                            .map(|h| h.action);
+                        let next_cur =
+                            crate::widgets::render::user_popup::home_cursor_for_action(next_act);
+                        st.home_cursor = next_cur;
+                        if next_act != st.home_hovered {
+                            st.home_hovered = next_act;
+                            let _ = st.render_widget_for("user");
+                        }
+                    }
                     Some("tools") => {
                         let next_hov = st
                             .widget_hits
@@ -378,44 +395,6 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                         if next_hov != st.tools_hovered {
                             st.tools_hovered = next_hov;
                             let _ = st.render_widget_for("tools");
-                        }
-                    }
-                    Some("notifications") => {
-                        let mut next_card: Option<u32> = None;
-                        let mut next_x: Option<u32> = None;
-                        let mut next_hdr: Option<&'static str> = None;
-                        for h in st.widget_hits.iter().rev() {
-                            if h.rect.contains(x, y) {
-                                match h.action {
-                                    WidgetAction::NotifDismiss(id) => {
-                                        next_x = Some(id);
-                                        next_card = Some(id);
-                                        break;
-                                    }
-                                    WidgetAction::NotifOpen(id) => {
-                                        next_card = Some(id);
-                                        break;
-                                    }
-                                    WidgetAction::NotifToggleDnd => {
-                                        next_hdr = Some("dnd");
-                                        break;
-                                    }
-                                    WidgetAction::NotifClearAll => {
-                                        next_hdr = Some("clear");
-                                        break;
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                        if next_card != st.notif_state.hovered_id
-                            || next_x != st.notif_state.hovered_dismiss_id
-                            || next_hdr != st.notif_state.hovered_header
-                        {
-                            st.notif_state.hovered_id = next_card;
-                            st.notif_state.hovered_dismiss_id = next_x;
-                            st.notif_state.hovered_header = next_hdr;
-                            let _ = st.render_widget_for("notifications");
                         }
                     }
                     Some("weather") => {
@@ -435,46 +414,7 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                             let dy = y - sy;
                             if dx * dx + dy * dy >= 36.0 {
                                 st.pending_clip_drag = None;
-                                if let Some(entry) = st.widget_clipboard.entry_by_id(id).cloned() {
-                                    let share_path = match entry.kind {
-                                        crate::widgets::clipboard::ClipboardKind::Files => {
-                                            entry.file_paths.first().map(std::path::PathBuf::from)
-                                        }
-                                        crate::widgets::clipboard::ClipboardKind::Image => {
-                                            entry.image_bytes.as_ref().and_then(|bytes| {
-                                                let p = std::env::temp_dir()
-                                                    .join(format!("WinBar-share-{}.png", entry.id));
-                                                std::fs::write(&p, bytes).ok().map(|_| p)
-                                            })
-                                        }
-                                        _ => {
-                                            let p = std::env::temp_dir()
-                                                .join(format!("WinBar-share-{}.txt", entry.id));
-                                            std::fs::write(&p, entry.content.as_bytes())
-                                                .ok()
-                                                .map(|_| p)
-                                        }
-                                    };
-                                    let is_temp_share = !matches!(
-                                        entry.kind,
-                                        crate::widgets::clipboard::ClipboardKind::Files
-                                    );
-                                    if let Some(p) = share_path {
-                                        st.cc_suspend_dismiss = true;
-                                        if let Err(err) =
-                                            crate::widgets::screenshot::start_file_drag_drop(
-                                                st.bar_hwnd.0 as isize,
-                                                &p,
-                                            )
-                                        {
-                                            tracing::warn!(error = %err, "Clipboard drag-to-share failed");
-                                        }
-                                        st.cc_suspend_dismiss = false;
-                                        if is_temp_share {
-                                            let _ = std::fs::remove_file(&p);
-                                        }
-                                    }
-                                }
+                                st.start_clipboard_entry_drag(id);
                                 return LRESULT(0);
                             }
                         }
@@ -607,9 +547,11 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                                 // Wait for drag (>=6 DIP) vs click on mouse-up so gallery
                                 // screenshots can be dragged directly into WhatsApp/Discord!
                                 st.pending_ss_drag = Some((idx, x, y));
-                            } else if let WidgetAction::ClipboardCopyId(id) = hit.action {
-                                // Wait for drag (>=6 DIP) vs click on mouse-up so Clipboard
-                                // cards can be dragged straight into WhatsApp/Discord/Explorer!
+                            } else if let WidgetAction::ClipboardCopyId(id)
+                            | WidgetAction::HomeCopyClip(id) = hit.action
+                            {
+                                // Wait for drag (>=6 DIP) vs click on mouse-up so Clipboard &
+                                // Home Panel cards drag straight into WhatsApp/Discord/Explorer!
                                 st.pending_clip_drag = Some((id, x, y));
                             } else if let WidgetAction::ShelfOpen(id) = hit.action {
                                 // Wait for drag (>=6 DIP) vs click so held files drag cleanly
@@ -631,31 +573,6 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                 st.pending_ss_drag = None;
                 st.pending_clip_drag = None;
                 st.pending_shelf_drag = None;
-                return LRESULT(0);
-            }
-            WM_APP_TOAST_MOVE => {
-                let scale = st.dpi.max(96) as f32 / 96.0;
-                let x = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
-                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
-                let x_hov = crate::widgets::render::toast_banner::toast_dismiss_rect().contains(x, y);
-                if !st.toast_hovered || st.toast_x_hovered != x_hov {
-                    st.toast_hovered = true;
-                    st.toast_x_hovered = x_hov;
-                    let _ = st.render_toast_window();
-                }
-                return LRESULT(0);
-            }
-            WM_APP_TOAST_LEAVE => {
-                if st.toast_hovered || st.toast_x_hovered {
-                    st.toast_hovered = false;
-                    st.toast_x_hovered = false;
-                    let _ = st.render_toast_window();
-                }
-                return LRESULT(0);
-            }
-            WM_APP_TOAST_CLICK => {
-                st.handle_toast_click(lparam);
-                st.sync_notif_anim_timer();
                 return LRESULT(0);
             }
             WM_APP_POPUP_UP => {
@@ -681,7 +598,11 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                     st.dispatch_widget_action(WidgetAction::CaptureOpenRecent(idx));
                 }
                 if let Some((id, _, _)) = st.pending_clip_drag.take() {
-                    st.dispatch_widget_action(WidgetAction::ClipboardCopyId(id));
+                    if st.popups.active_widget() == Some("user") {
+                        st.dispatch_widget_action(WidgetAction::HomeCopyClip(id));
+                    } else {
+                        st.dispatch_widget_action(WidgetAction::ClipboardCopyId(id));
+                    }
                 }
                 if let Some((id, _, _)) = st.pending_shelf_drag.take() {
                     st.dispatch_widget_action(WidgetAction::ShelfOpen(id));
@@ -740,6 +661,13 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                         st.weather_ui.search_results.clear();
                         st.sync_weather_anim_timer();
                         let _ = st.render_widget_for("weather");
+                    } else if st.popups.active_widget() == Some("user")
+                        && st.home_panel.preview_clip_id.is_some()
+                    {
+                        let mode = st.effective_motion_mode();
+                        st.home_panel.close_preview(mode);
+                        st.sync_master_anim_timer();
+                        let _ = st.render_widget_for("user");
                     } else if st.popups.active_widget() == Some("clipboard")
                         && (st.clipboard_ui.confirm_clear
                             || st.clipboard_ui.confirm_delete_id.is_some())
@@ -752,6 +680,13 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                     {
                         st.screenshot_ui.confirm_delete_idx = None;
                         let _ = st.render_widget_for("screenshot");
+                    } else if st.popups.active_widget() == Some("user")
+                        && st.home_panel.preview_clip_id.is_some()
+                    {
+                        let mode = st.effective_motion_mode();
+                        st.home_panel.close_preview(mode);
+                        st.sync_master_anim_timer();
+                        let _ = st.render_widget_for("user");
                     } else if st.popups.active_widget() == Some("clipboard")
                         && !st.clipboard_ui.search_query.is_empty()
                     {
@@ -876,6 +811,11 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                     st.spawn_online_search(q);
                     let _ = st.render_media_popup();
                 } else if wparam.0 == VK_RETURN
+                    && st.popups.active_widget() == Some("user")
+                    && st.home_panel.todo_focused
+                {
+                    st.dispatch_widget_action(WidgetAction::HomeAddTodoSubmit);
+                } else if wparam.0 == VK_RETURN
                     && st.popups.active_widget() == Some("control_center")
                     && st.cc_state.wifi_password_target.is_some()
                 {
@@ -892,7 +832,7 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                 let active = st.popups.active_widget();
                 if matches!(
                     active,
-                    Some("media" | "search" | "clipboard" | "weather" | "notes")
+                    Some("media" | "search" | "clipboard" | "weather" | "notes" | "user")
                 ) {
                     let ctrl_down = unsafe {
                         windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x11)
@@ -927,7 +867,13 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                             false
                         }
                     };
-                    if active == Some("weather") && st.weather_ui.search_open {
+                    if active == Some("user") && st.home_panel.todo_focused {
+                        if apply_text(&mut st.home_panel.todo_draft) {
+                            st.home_panel.caret_phase = 0.0;
+                            st.sync_master_anim_timer();
+                            let _ = st.render_widget_for("user");
+                        }
+                    } else if active == Some("weather") && st.weather_ui.search_open {
                         if apply_text(&mut st.weather_ui.search_query) {
                             let q = st.weather_ui.search_query.clone();
                             st.spawn_weather_city_search(q);
@@ -1122,14 +1068,13 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                         crate::ui::CursorKind::Hand
                     }
                     Some("notes") => crate::ui::CursorKind::IBeam,
+                    Some("user") => st.home_cursor,
                     Some("search")
                     | Some("tools")
-                    | Some("notifications")
                     | Some("timer")
                     | Some("screenshot")
                     | Some("clipboard")
                     | Some("weather")
-                    | Some("user")
                     | Some("active_app") => crate::ui::CursorKind::Hand,
                     _ => crate::ui::CursorKind::Arrow,
                 };
@@ -1188,8 +1133,10 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                     .find(|(_, r)| r.contains(x, y))
                     .map(|(a, _)| *a);
                 if next != st.hovered || next_sub != st.media_bar_sub_hover {
+                    let mode = st.effective_motion_mode();
                     st.hovered = next;
                     st.media_bar_sub_hover = next_sub;
+                    st.runtime.media.anim.set_bar_hovered(next == Some("media"), mode);
                     st.runtime.media.anim.bar_sub_hover = match next_sub {
                         Some(MediaAction::PrevTrack) => Some(0),
                         Some(MediaAction::TogglePlay) => Some(1),
@@ -1202,6 +1149,7 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                     } else {
                         crate::ui::CursorKind::Arrow
                     };
+                    st.sync_media_spin_timer();
                     st.sync_clock_anim_timer();
                     st.sync_stats_anim_timer();
                     st.sync_cc_anim_timer();
@@ -1215,10 +1163,13 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                     || st.media_bar_sub_hover.is_some()
                     || st.bar_cursor != crate::ui::CursorKind::Arrow
                 {
+                    let mode = st.effective_motion_mode();
                     st.hovered = None;
                     st.media_bar_sub_hover = None;
+                    st.runtime.media.anim.set_bar_hovered(false, mode);
                     st.runtime.media.anim.bar_sub_hover = None;
                     st.bar_cursor = crate::ui::CursorKind::Arrow;
+                    st.sync_media_spin_timer();
                     st.sync_clock_anim_timer();
                     st.sync_stats_anim_timer();
                     st.sync_cc_anim_timer();
@@ -1471,21 +1422,6 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                     st.sync_clip_anim_timer();
                 }
 
-                if st.notif_anim_active {
-                    let toast_active = st.notif_state.active_toast.is_some();
-                    let (n_dirty, expired) =
-                        st.notif_anim.step(mode, toast_active, st.toast_hovered);
-                    if expired {
-                        st.notif_state.dismiss_toast();
-                        if st.notif_state.active_toast.is_some() {
-                            st.notif_anim.toast_progress = 1.0;
-                        }
-                    }
-                    if n_dirty || expired { st.sync_toast_window(); }
-                    bar_dirty |= n_dirty;
-                    st.sync_notif_anim_timer();
-                }
-
                 if st.weather_anim_active {
                     let popup_open = st.popups.active_widget() == Some("weather");
                     let kind = st
@@ -1543,12 +1479,61 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                     if t_dirty {
                         if st.popups.active_widget() == Some("timer") {
                             let _ = st.render_widget_for("timer");
+                        } else if st.popups.active_widget() == Some("user") {
+                            st.home_panel.focus_glow_phase =
+                                (st.home_panel.focus_glow_phase + 0.016 * 2.4)
+                                    .rem_euclid(std::f32::consts::TAU);
+                            let _ = st.render_widget_for("user");
                         }
                         if running || expired || width_morphing {
                             bar_dirty = true;
                         }
                     }
                     st.sync_timer_anim_timer();
+                }
+
+                if st.home_panel.needs_tick() {
+                    let h_dirty = st.home_panel.step_dt(0.016, mode);
+                    if h_dirty && st.popups.active_widget() == Some("user") {
+                        let _ = st.render_widget_for("user");
+                    }
+                    st.sync_master_anim_timer();
+                }
+
+                // Step flying screenshot thumbnail overlay into `"user"` bar pill.
+                if let Some(mut fly) = st.shot_fly.take() {
+                    let done = fly.step_and_draw(st.dpi, st.runtime.tokens().accent);
+                    if done {
+                        fly.destroy();
+                        if let Some(ref mut peek) = st.shot_peek {
+                            peek.waiting_for_fly = false;
+                            peek.arrive_t = 0.0;
+                        }
+                        bar_dirty = true;
+                    } else {
+                        st.shot_fly = Some(fly);
+                    }
+                    st.sync_master_anim_timer();
+                }
+
+                // Step 2.8 s Screenshot Peek inside `"user"` pill (pauses while hovered!).
+                if let Some(mut peek) = st.shot_peek.take() {
+                    if !peek.waiting_for_fly {
+                        if peek.arrive_t < 1.0 {
+                            peek.arrive_t = (peek.arrive_t + 0.016 / 0.28).min(1.0);
+                            bar_dirty = true;
+                        }
+                        if st.hovered != Some("user") {
+                            peek.remaining_sec -= 0.016;
+                            bar_dirty = true;
+                        }
+                    }
+                    if peek.remaining_sec > 0.0 {
+                        st.shot_peek = Some(peek);
+                    } else {
+                        bar_dirty = true;
+                    }
+                    st.sync_master_anim_timer();
                 }
 
                 if st.user_spin_t < 1.0 {
@@ -1638,14 +1623,6 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                         st.sync_clip_anim_timer();
                         let _ = st.render_widget_for("clipboard");
                     }
-                    Some("notifications") => {
-                        let content_h = st.notif_state.items.len() as f32 * 94.0;
-                        let view_h = 440.0 - 56.0 - 12.0;
-                        let max_s = (content_h - view_h).max(0.0);
-                        st.notif_state.scroll_px =
-                            (st.notif_state.scroll_px + step).clamp(0.0, max_s);
-                        let _ = st.render_widget_for("notifications");
-                    }
                     Some("notes") => {
                         let content_h = st.widget_shelf.items.len() as f32 * 44.0;
                         let max_s = (content_h - 240.0).max(0.0);
@@ -1659,12 +1636,18 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
             }
 
             WM_TIMER if wparam.0 == TIMER_CLOCK => {
+                let cfg = st.runtime.config();
+                if !st.safe_mode && (cfg.taskbar_hide_tray || cfg.taskbar_hide_clock || cfg.taskbar_pill_mode) {
+                    crate::taskbar::live::refresh_taskbar_layout(
+                        cfg.taskbar_hide_tray, cfg.taskbar_hide_clock, cfg.taskbar_pill_mode,
+                        cfg.taskbar_autofit_pill, cfg.taskbar_pill_radius, cfg.taskbar_pill_padding,
+                    );
+                }
                 // Auto-hide smoothly when a fullscreen video/game/app (e.g. YouTube) covers the monitor.
                 let should_hide = st.runtime.config().auto_hide_fullscreen
                     && crate::window::appbar::is_fullscreen_active(st.monitor_bounds, st.bar_hwnd);
                 if should_hide && !st.fullscreen_hidden {
                     st.close_popup();
-                    st.destroy_toast_window();
                     st.fullscreen_hidden = true;
                     unsafe {
                         let _ = ShowWindow(hwnd, windows::Win32::UI::WindowsAndMessaging::SW_HIDE);
@@ -1772,6 +1755,9 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
             m if st.taskbar_created_msg != 0 && m == st.taskbar_created_msg => {
                 if let Some(ref mut tray) = st._tray {
                     tray.re_add("WinBar 3.0");
+                }
+                if !st.safe_mode {
+                    st.apply_live_taskbar_settings();
                 }
                 return LRESULT(0);
             }
@@ -1887,6 +1873,7 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                         .map(|a| a.app_name.clone())
                         .filter(|s| !s.is_empty());
                     let mut recorded = false;
+                    let mut shot_image: Option<(u64, std::sync::Arc<[u8]>)> = None;
                     if let Some((txt, fmts, dword)) =
                         crate::widgets::clipboard::read_os_clipboard_if_allowed(hwnd.0 as isize)
                     {
@@ -1913,6 +1900,7 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                     } else if let Some(png) =
                         crate::widgets::clipboard::read_os_clipboard_image_png(hwnd.0 as isize)
                     {
+                        let png_arc = png.clone();
                         recorded = st.widget_clipboard.record_media_entry(
                             crate::widgets::clipboard::ClipboardKind::Image,
                             "Image".to_owned(),
@@ -1920,21 +1908,91 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                             Vec::new(),
                             src_app,
                         );
+                        if recorded && let Some(latest) = st.widget_clipboard.entries().front() {
+                            shot_image = Some((latest.id, png_arc));
+                        }
                     }
                     if recorded {
                         st.bar_anim.trigger_clipboard_pop();
                         st.sync_bar_anim_timer();
                         st.save_clipboard_encrypted_async();
+                        // Launch smooth fly-to-icon animation into `"user"` bar pill (unless self-copied!).
+                        let suppressed = st
+                            .suppress_shot_fly_until
+                            .is_some_and(|t| Instant::now() < t);
+                        if !suppressed && let Some((cid, bytes)) = shot_image {
+                            let scale = st.dpi.max(96) as f32 / 96.0;
+                            let dest = st
+                                .hits
+                                .iter()
+                                .find(|h| h.wid == "user")
+                                .map(|h| {
+                                    (
+                                        st.monitor_bounds.left as f32 + h.rect.x * scale,
+                                        st.screen_y as f32 + h.rect.y * scale,
+                                        h.rect.w * scale,
+                                        h.rect.h * scale,
+                                    )
+                                })
+                                .unwrap_or((
+                                    st.monitor_bounds.left as f32 + 24.0 * scale,
+                                    st.screen_y as f32 + 4.0 * scale,
+                                    32.0 * scale,
+                                    22.0 * scale,
+                                ));
+                            let reduce = st.effective_motion_mode()
+                                == crate::render::anim::MotionMode::Reduced;
+                            if let Some(old_fly) = st.shot_fly.take() {
+                                old_fly.destroy();
+                            }
+                            if !reduce
+                                && let Some(fly) = shot_fly::spawn_shot_fly(
+                                    &st.gpu,
+                                    st.monitor_bounds.left,
+                                    st.monitor_bounds.top,
+                                    st.monitor_bounds.right - st.monitor_bounds.left,
+                                    st.monitor_bounds.bottom - st.monitor_bounds.top,
+                                    st.dpi,
+                                    cid,
+                                    bytes.clone(),
+                                    dest,
+                                    hwnd,
+                                )
+                            {
+                                st.shot_fly = Some(fly);
+                                st.shot_peek = Some(
+                                    crate::widgets::user::ScreenshotPeekState::new(cid, bytes, true),
+                                );
+                            } else {
+                                st.shot_peek = Some(
+                                    crate::widgets::user::ScreenshotPeekState::new(cid, bytes, false),
+                                );
+                            }
+                            st.sync_master_anim_timer();
+                        }
                         let _ = st.render_bar();
                         if st.popups.active_widget() == Some("clipboard") {
                             let _ = st.render_widget_for("clipboard");
+                        } else if st.popups.active_widget() == Some("user") {
+                            let _ = st.render_widget_for("user");
                         }
                     }
                 }
                 return LRESULT(0);
             }
             WM_DESTROY => {
-                st.destroy_toast_window();
+                if !st.safe_mode {
+                    // Always unclip & restore hidden tray/clock on exit so Explorer stays usable.
+                    let _ = crate::taskbar::live::apply_taskbar_pill(false, false, 0, 0);
+                    crate::taskbar::live::apply_tray_visibility(false, false);
+                    if st.runtime.config().taskbar_restore_on_exit {
+                        let jpath = st.runtime.data_dir.join("taskbar_journal.json");
+                        let _ = crate::taskbar::live::restore_taskbar_from_journal(&jpath);
+                    }
+                }
+                if let Some(fly) = st.shot_fly.take() {
+                    fly.destroy();
+                }
                 unsafe {
                     let _ =
                         windows::Win32::System::DataExchange::RemoveClipboardFormatListener(hwnd);

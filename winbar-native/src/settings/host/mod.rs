@@ -31,7 +31,7 @@ use crate::error::{Result, WinBarError};
 use crate::render::anim::MotionMode;
 use crate::render::compositor::CompositionHost;
 use crate::render::device::GpuDevice;
-use crate::render::glass::{GlassMaterial, resolve_glass, system_transparency_enabled};
+use crate::render::glass::system_transparency_enabled;
 use crate::render::text::TextRenderer;
 use crate::services::theme_probe;
 use crate::settings::render::{
@@ -84,6 +84,7 @@ pub struct SettingsHostState {
     host: CompositionHost,
     state: SettingsState,
     data_dir: PathBuf,
+    window_hwnd: HWND,
     notify_hwnd: Option<HWND>,
     quit_on_destroy: bool,
     dpi: u32,
@@ -261,8 +262,8 @@ pub fn open_live_settings_window(
     let ch_px = (rc.bottom - rc.top).max(1) as u32;
     let gpu = GpuDevice::create()?;
     let text = TextRenderer::new(gpu.dwrite_factory.clone());
-    // Settings paints opaque surfaces matching V2 `backdrop="none"`, so skip `HostBackdropBrush`.
-    let host = CompositionHost::new_with_options(hwnd, &gpu, cw_px, ch_px, 8.0 * scale, false)?;
+    // Enable real Composition `HostBackdropBrush` so Settings mirrors v4's live liquid glass.
+    let host = CompositionHost::new_with_options(hwnd, &gpu, cw_px, ch_px, 12.0 * scale, true)?;
 
     let mut state = SettingsState::new(config);
     state.launch_at_login = actions::is_launch_at_login_enabled();
@@ -277,6 +278,7 @@ pub fn open_live_settings_window(
         host,
         state,
         data_dir: data_dir.to_path_buf(),
+        window_hwnd: hwnd,
         notify_hwnd,
         quit_on_destroy,
         dpi,
@@ -490,10 +492,27 @@ unsafe extern "system" fn settings_wnd_proc(
             WM_CHAR => {
                 let ch_u = wparam.0 as u32;
                 if let Some(ch) = char::from_u32(ch_u) {
+                    if st.state.search_focus == SearchFocus::ProfileName {
+                        let changed = if ch_u == VK_BACK as u32 {
+                            st.state.config.user_display_name.pop().is_some()
+                        } else if !ch.is_control()
+                            && st.state.config.user_display_name.chars().count() < 28
+                        {
+                            st.state.config.user_display_name.push(ch);
+                            true
+                        } else {
+                            false
+                        };
+                        if changed {
+                            st.persist_and_notify();
+                            let _ = st.render();
+                        }
+                        return LRESULT(0);
+                    }
                     let target = match st.state.search_focus {
                         SearchFocus::Sidebar => Some(&mut st.state.nav_search),
                         SearchFocus::Widgets => Some(&mut st.state.widget_search),
-                        SearchFocus::None => None,
+                        _ => None,
                     };
                     if let Some(buf) = target {
                         if ch_u == VK_BACK as u32 {
@@ -577,6 +596,10 @@ unsafe extern "system" fn settings_wnd_proc(
                     match st.state.search_focus {
                         SearchFocus::Sidebar => st.state.nav_search.clear(),
                         SearchFocus::Widgets => st.state.widget_search.clear(),
+                        SearchFocus::ProfileName => {
+                            st.state.config.user_display_name.clear();
+                            st.persist_and_notify();
+                        }
                         SearchFocus::None => {}
                     }
                     st.state.search_focus = SearchFocus::None;

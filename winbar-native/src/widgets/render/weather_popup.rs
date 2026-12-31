@@ -32,10 +32,10 @@ pub(super) fn draw_weather(
         0.0
     };
 
-    // 1. Living atmospheric gradient wash layered over WinBar's frosted glass.
+    // 1. Living atmospheric gradient wash layered softly over saturated frosted glass.
     let (sky_top, sky_bot) = ui.anim.current_sky(kind, is_day);
-    let top_a = if tok.is_dark { 0.56 } else { 0.34 };
-    let bot_a = if tok.is_dark { 0.42 } else { 0.24 };
+    let top_a = if tok.is_dark { 0.44 } else { 0.28 };
+    let bot_a = if tok.is_dark { 0.30 } else { 0.18 };
     let stops = [
         windows::Win32::Graphics::Direct2D::Common::D2D1_GRADIENT_STOP {
             position: 0.0,
@@ -81,8 +81,8 @@ pub(super) fn draw_weather(
                             right: lw,
                             bottom: lh,
                         },
-                        radiusX: 8.0,
-                        radiusY: 8.0,
+                        radiusX: 0.0,
+                        radiusY: 0.0,
                     },
                     &grad,
                 );
@@ -94,7 +94,7 @@ pub(super) fn draw_weather(
             dc,
             Rgba::new(220, 232, 255, (lightning * 52.0).round() as u8),
         )?;
-        fill_rr(dc, Rect::new(0.0, 0.0, lw, lh), 8.0, &flash_b);
+        fill_rr(dc, Rect::new(0.0, 0.0, lw, lh), 0.0, &flash_b);
     }
 
     let fg_col = if tok.is_dark {

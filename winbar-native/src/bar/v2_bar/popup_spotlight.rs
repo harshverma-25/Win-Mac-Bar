@@ -283,15 +283,13 @@ impl UnifiedBarState {
         };
         let tok = self.runtime.tokens();
         let cfg = self.runtime.config();
-        let blur_rgb = crate::render::glass::acrylic_tint_rgb(tok.popup_bg_rgb, tok.is_dark);
-        let blur_on =
-            !tok.high_contrast && self.transparency_on && cfg.popup_blur && cfg.blur_strength > 0;
-        let glass = resolve_glass_for_tokens(
-            if blur_on {
-                GlassMaterial::Frosted
+        let glass = crate::render::glass::resolve_glass_for_config(
+            if cfg.popup_blur {
+                cfg.glass_background
             } else {
-                GlassMaterial::Solid
+                crate::config::schema::GlassBackground::Solid
             },
+            cfg.glass_tint,
             &tok,
             cfg.bar_opacity as f32,
             cfg.blur_strength,
@@ -299,23 +297,7 @@ impl UnifiedBarState {
             true,
             self.transparency_on,
         );
-        if let Some(ph) = self.popup_hwnd {
-            if blur_on {
-                let eff_a = crate::render::glass::acrylic_tint_alpha(
-                    cfg.bar_opacity as f32,
-                    cfg.blur_strength,
-                    tok.is_dark,
-                );
-                crate::render::win32_blur::apply_window_acrylic(
-                    ph,
-                    blur_rgb,
-                    eff_a,
-                    cfg.blur_strength,
-                );
-            } else {
-                crate::render::win32_blur::clear_window_blur(ph);
-            }
-        }
+        // Do NOT call `clear_window_blur` — `ACCENT_DISABLED` disables `HostBackdropBrush` on Win11!
         host.apply_glass(&glass)?;
         let factory = self.gpu.d2d_factory.clone();
         let dpi = self.dpi;
@@ -325,8 +307,11 @@ impl UnifiedBarState {
         let state = &self.spot_state;
         let text = &mut self.text;
         let pop_radius_dip = Self::popup_corner_radius(self.runtime.config().corner_style);
+        let popup_hwnd = self.popup_hwnd;
+        let mon_bounds = self.monitor_bounds;
         let mut new_hits = Vec::new();
         host.draw_content(dpi, |dc, _, _| {
+            Self::draw_popup_wallpaper_layer(dc, &factory, popup_hwnd, mon_bounds, lw, lh, pop_radius_dip, &glass);
             new_hits = draw_spotlight(dc, &factory, text, lw, lh, state, &tok)?;
             Self::draw_popup_rim(dc, lw, lh, pop_radius_dip, &tok)?;
             Ok(())

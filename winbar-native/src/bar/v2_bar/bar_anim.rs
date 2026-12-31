@@ -8,10 +8,9 @@ use std::time::Instant;
 
 use crate::render::anim::MotionMode;
 
-const TRACKED_SLOTS: [&str; 8] = [
+const TRACKED_SLOTS: [&str; 7] = [
     "search",
     "tools",
-    "notifications",
     "screenshot",
     "clipboard",
     "timer",
@@ -27,7 +26,7 @@ fn slot_index(wid: &str) -> Option<usize> {
 #[derive(Debug, Clone)]
 pub struct BarIconAnimState {
     /// Smoothed hover intensity (`0.0..=1.0`) per icon widget slot.
-    pub hover_t: [f32; 8],
+    pub hover_t: [f32; 7],
     /// Smoothed battery percentage (`0.0..=100.0`) for liquid fill transitions.
     pub battery_fill: f32,
     /// Continuous charging shimmer sweep (`0.0..=1.0`) while plugged in & popup/bar visible.
@@ -54,7 +53,7 @@ pub struct BarIconAnimState {
 impl Default for BarIconAnimState {
     fn default() -> Self {
         Self {
-            hover_t: [0.0; 8],
+            hover_t: [0.0; 7],
             battery_fill: 100.0,
             charge_shimmer: 0.0,
             volume_pop_t: 1.0,

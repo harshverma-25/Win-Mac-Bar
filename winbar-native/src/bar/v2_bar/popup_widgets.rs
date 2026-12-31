@@ -56,7 +56,7 @@ impl UnifiedBarState {
             let w_px = (self.screen_w * scale).round().max(1.0) as u32;
             let h_px = (self.window_height * scale).round().max(1.0) as u32;
             if let Ok(new_host) =
-                CompositionHost::new_with_options(self.bar_hwnd, &self.gpu, w_px, h_px, 0.0, false)
+                CompositionHost::new_with_options(self.bar_hwnd, &self.gpu, w_px, h_px, 0.0, true)
             {
                 self.host = new_host;
                 return true;
@@ -220,19 +220,15 @@ impl UnifiedBarState {
             || self.clip_anim_active
             || self.timer_anim_active
             || self.clock_anim_active
-            || (self.notif_anim_active
-                && (self.notif_anim.bell_swing_t < 1.0
-                    || self.notif_anim.badge_pop_t < 1.0
-                    || (self.notif_state.active_toast.is_some() && self.notif_anim.toast_t < 1.0)
-                    || (self.notif_state.active_toast.is_none() && self.notif_anim.toast_t > 0.0)))
             || self.user_spin_t < 1.0
+            || self.home_panel.needs_tick()
+            || self.shot_fly.is_some()
+            || self.shot_peek.is_some()
             || (self.weather_anim_active && self.weather_anim_fast);
         let desired_ms: u32 = if any_fast {
             16
         } else if self.weather_anim_active {
             80
-        } else if self.notif_anim_active {
-            250 // Countdown has no visible progress indicator; no frame-rate polling needed.
         } else {
             0
         };
@@ -328,27 +324,6 @@ impl UnifiedBarState {
                         }
                     }
                 }
-                WidgetAsyncEvent::Notifications { access, items } => {
-                    let prev_count = self.notif_state.items.len();
-                    let prev_access = self.notif_state.access;
-                    let suppress = self.popups.active_widget() == Some("notifications")
-                        || self.fullscreen_hidden;
-                    let arrived = self.notif_state.apply_poll(access, items, suppress);
-                    if arrived.is_some() {
-                        self.notif_anim.trigger_arrival();
-                        self.sync_toast_window();
-                        self.sync_notif_anim_timer();
-                        let _ = self.render_bar();
-                    } else if prev_count != self.notif_state.items.len()
-                        || prev_access != self.notif_state.access
-                    {
-                        self.sync_toast_window();
-                        let _ = self.render_bar();
-                    }
-                    if self.popups.active_widget() == Some("notifications") {
-                        dirty = true;
-                    }
-                }
                 WidgetAsyncEvent::Weather(cache) => {
                     let should_fetch = cache
                         .as_ref()
@@ -430,15 +405,27 @@ impl UnifiedBarState {
             return;
         }
         let mode = self.effective_motion_mode();
-        let dur_ms = mode.scaled_ms(110);
+        let dur_ms = mode.scaled_ms(145);
         if dur_ms == 0 {
             self.close_popup();
             let _ = self.render_bar();
             return;
         }
-        if let Some(ref host) = self.popup_host
-            && host.play_exit(mode).is_ok()
-        {
+        let scale = self.dpi.max(96) as f32 / 96.0;
+        let pop_r = Self::popup_corner_radius(self.runtime.config().corner_style) * scale;
+        let collapsed = if let Some(ref host) = self.popup_host {
+            if let Some((ax, aw, ah, ar)) = self.popup_anchor_px
+                && self.popups.active_widget() != Some("search")
+            {
+                host.play_collapse_to_anchor(mode, scale, ax, aw, ah, ar, pop_r)
+                    .is_ok()
+            } else {
+                host.play_exit(mode).is_ok()
+            }
+        } else {
+            false
+        };
+        if collapsed {
             self.popup_closing = true;
             unsafe {
                 let _ = windows::Win32::UI::WindowsAndMessaging::SetTimer(
@@ -511,9 +498,11 @@ impl UnifiedBarState {
         self.sys_stats_cursor = crate::ui::CursorKind::Arrow;
         self.notes_hovered = None;
         self.tools_hovered = None;
-        self.notif_state.hovered_id = None;
-        self.notif_state.hovered_dismiss_id = None;
-        self.notif_state.hovered_header = None;
+        self.home_hovered = None;
+        self.home_cursor = crate::ui::CursorKind::Arrow;
+        self.home_panel.todo_focused = false;
+        self.home_panel.confirm_clear_stash = false;
+        self.home_panel.clear_preview_immediate();
         self.weather_ui.hovered_action = None;
         self.clipboard_ui.hovered_action = None;
         self.timer_ui.hovered_action = None;
@@ -527,6 +516,7 @@ impl UnifiedBarState {
         self.cc_dragging = None;
         self.cc_suspend_dismiss = false;
         self.popup_opened_at = None;
+        self.popup_anchor_px = None;
         self.popups.close();
         self.popup_host = None;
         if let Some(ph) = self.popup_hwnd.take() {
@@ -553,15 +543,13 @@ impl UnifiedBarState {
         };
         let tok = self.runtime.tokens();
         let cfg = self.runtime.config();
-        let blur_rgb = crate::render::glass::acrylic_tint_rgb(tok.popup_bg_rgb, tok.is_dark);
-        let blur_on =
-            !tok.high_contrast && self.transparency_on && cfg.popup_blur && cfg.blur_strength > 0;
-        let glass = resolve_glass_for_tokens(
-            if blur_on {
-                GlassMaterial::Frosted
+        let glass = crate::render::glass::resolve_glass_for_config(
+            if cfg.popup_blur {
+                cfg.glass_background
             } else {
-                GlassMaterial::Solid
+                crate::config::schema::GlassBackground::Solid
             },
+            cfg.glass_tint,
             &tok,
             cfg.bar_opacity as f32,
             cfg.blur_strength,
@@ -569,23 +557,7 @@ impl UnifiedBarState {
             true,
             self.transparency_on,
         );
-        if let Some(ph) = self.popup_hwnd {
-            if blur_on {
-                let eff_a = crate::render::glass::acrylic_tint_alpha(
-                    cfg.bar_opacity as f32,
-                    cfg.blur_strength,
-                    tok.is_dark,
-                );
-                crate::render::win32_blur::apply_window_acrylic(
-                    ph,
-                    blur_rgb,
-                    eff_a,
-                    cfg.blur_strength,
-                );
-            } else {
-                crate::render::win32_blur::clear_window_blur(ph);
-            }
-        }
+        // Do NOT call `clear_window_blur` — `ACCENT_DISABLED` disables `HostBackdropBrush` on Win11!
         host.apply_glass(&glass)?;
         let factory = self.gpu.d2d_factory.clone();
         let dpi = self.dpi;
@@ -598,19 +570,21 @@ impl UnifiedBarState {
             aa.is_pinned = crate::services::active_app::is_window_topmost(cur.hwnd);
         }
         let pop_radius_dip = Self::popup_corner_radius(self.runtime.config().corner_style);
+        let eff_name = crate::widgets::user::effective_display_name(
+            &self.runtime.config().user_display_name,
+            &self.runtime.user_name,
+        );
         let mut bundle = WidgetPreviewBundle {
             widget_id: wid.to_owned(),
-            user: UserState::with_name(
-                self.runtime.user_name.clone(),
-                self.available_update.is_some(),
-            )
-            .with_avatar(self.user_avatar_bytes.clone())
-            .with_update(
-                self.available_update.as_ref().map(|u| u.latest_tag.clone()),
-                self.bar_update_downloading,
-                self.bar_update_progress,
-                self.bar_update_status.clone(),
-            ),
+            user: UserState::with_name(eff_name, self.available_update.is_some())
+                .with_greeting(lt.wHour)
+                .with_avatar(self.user_avatar_bytes.clone())
+                .with_update(
+                    self.available_update.as_ref().map(|u| u.latest_tag.clone()),
+                    self.bar_update_downloading,
+                    self.bar_update_progress,
+                    self.bar_update_status.clone(),
+                ),
             active_app: aa,
             sys_stats: self.widget_sys_history.clone(),
             sys_stats_ui: self.sys_stats_ui.clone(),
@@ -639,10 +613,15 @@ impl UnifiedBarState {
             weather: self.widget_weather_cache.clone(),
             weather_unit: self.widget_weather_unit,
             weather_ui: self.weather_ui.clone(),
-            notifications: self.notif_state.clone(),
+            todos: self.todos.clone(),
+            home: self.home_panel.clone(),
+            home_hovered: self.home_hovered,
         };
+        let popup_hwnd = self.popup_hwnd;
+        let mon_bounds = self.monitor_bounds;
         let mut new_hits = Vec::new();
         host.draw_content(dpi, |dc, _, _| {
+            Self::draw_popup_wallpaper_layer(dc, &factory, popup_hwnd, mon_bounds, lw, lh, pop_radius_dip, &glass);
             new_hits = draw_widget_popup(dc, &factory, &mut self.text, lw, lh, &mut bundle, &tok)?;
             Self::draw_popup_rim(dc, lw, lh, pop_radius_dip, &tok)?;
             Ok(())
@@ -678,80 +657,6 @@ impl UnifiedBarState {
                     let scale = self.dpi.max(96) as f32 / 96.0;
                     let _ = h.play_tool_transition(mode, scale);
                 }
-            }
-            WidgetAction::NotifToggleDnd => {
-                self.notif_state.toggle_dnd();
-                self.sync_notif_anim_timer();
-                let _ = self.render_bar();
-                let _ = self.render_widget_for("notifications");
-            }
-            WidgetAction::NotifDismiss(id) => {
-                self.notif_state.dismiss(id);
-                let _ = std::thread::Builder::new()
-                    .name("winbar-v3-notif-rm".to_owned())
-                    .spawn(move || {
-                        let _apt = crate::platform::com::ApartmentGuard::init_mta("notif-rm").ok();
-                        crate::widgets::notifications_winrt::remove_windows_notification(id);
-                    });
-                let _ = self.render_bar();
-                let _ = self.render_widget_for("notifications");
-            }
-            WidgetAction::NotifClearAll => {
-                if self.notif_state.confirm_clear_all {
-                    self.notif_state.clear_all();
-                    let _ = std::thread::Builder::new()
-                        .name("winbar-v3-notif-clr".to_owned())
-                        .spawn(|| {
-                            let _apt =
-                                crate::platform::com::ApartmentGuard::init_mta("notif-clr").ok();
-                            crate::widgets::notifications_winrt::clear_windows_notifications();
-                        });
-                    let _ = self.render_bar();
-                } else {
-                    self.notif_state.confirm_clear_all = true;
-                }
-                let _ = self.render_widget_for("notifications");
-            }
-            WidgetAction::NotifOpen(id) => {
-                let app_id = self
-                    .notif_state
-                    .items
-                    .iter()
-                    .find(|n| n.id == id)
-                    .map(|n| n.app_id.clone())
-                    .unwrap_or_default();
-                let launched = if !app_id.is_empty() {
-                    let target = format!("shell:AppsFolder\\{app_id}");
-                    open_shell_target(&target)
-                } else {
-                    false
-                };
-                if launched {
-                    self.notif_state.dismiss(id);
-                    let _ = std::thread::Builder::new()
-                        .name("winbar-v3-notif-open-rm".to_owned())
-                        .spawn(move || {
-                            let _apt =
-                                crate::platform::com::ApartmentGuard::init_mta("notif-open-rm")
-                                    .ok();
-                            crate::widgets::notifications_winrt::remove_windows_notification(id);
-                        });
-                    self.close_popup();
-                    let _ = self.render_bar();
-                } else {
-                    tracing::warn!(notification_id = id, "could not open notification app");
-                }
-            }
-            WidgetAction::NotifOpenPrivacySettings => {
-                let _ = open_shell_target("ms-settings:privacy-notifications");
-                self.close_popup();
-            }
-            WidgetAction::NotifOpenBannerSettings => {
-                let _ = open_shell_target("ms-settings:notifications");
-                self.close_popup();
-            }
-            WidgetAction::NotifRetryAccess => {
-                self.spawn_notif_listener();
             }
             WidgetAction::OpenDateTimeSettings => {
                 self.close_popup();
@@ -1127,11 +1032,18 @@ impl UnifiedBarState {
                 let mode = self.effective_motion_mode();
                 self.timer_ui.anim.trigger_press(mode);
                 self.widget_timer.reset();
+                if let Some(prev_dnd) = self.focus_prev_dnd.take() {
+                    let _ = crate::services::system_actions::set_dnd_state(prev_dnd);
+                }
                 self.timer_ui
                     .anim
                     .set_bar_width_target(Self::timer_bar_width_for(self.widget_timer.status));
                 self.sync_timer_anim_timer();
-                let _ = self.render_widget_for("timer");
+                if self.popups.active_widget() == Some("user") {
+                    let _ = self.render_widget_for("user");
+                } else {
+                    let _ = self.render_widget_for("timer");
+                }
                 let _ = self.render_bar();
             }
             WidgetAction::TimerPreset(idx) => {
@@ -1297,25 +1209,263 @@ impl UnifiedBarState {
             WidgetAction::UserCheckUpdate => {
                 self.trigger_bar_update_check();
             }
+            WidgetAction::HomeTab(tab) => {
+                let mode = self.effective_motion_mode();
+                self.home_panel.on_tab_changed(tab, mode);
+                self.sync_master_anim_timer();
+                let _ = self.render_widget_for("user");
+            }
+            WidgetAction::HomeStartFocus => {
+                if self.focus_prev_dnd.is_none() {
+                    self.focus_prev_dnd = Some(crate::services::system_actions::get_dnd_state());
+                }
+                let _ = crate::services::system_actions::set_dnd_state(true);
+                self.widget_timer = crate::widgets::timer::TimerState::new_seconds(25 * 60);
+                self.widget_timer.phase = crate::widgets::timer::TimerPhase::Focus;
+                let _ = self.widget_timer.start(crate::widgets::timer::monotonic_now_ms());
+                self.sync_timer_anim_timer();
+                let _ = self.render_bar();
+                let _ = self.render_widget_for("user");
+            }
+            WidgetAction::HomeStartTimer(secs) => {
+                self.widget_timer = crate::widgets::timer::TimerState::new_seconds(secs);
+                let _ = self.widget_timer.start(crate::widgets::timer::monotonic_now_ms());
+                self.sync_timer_anim_timer();
+                let _ = self.render_bar();
+                let _ = self.render_widget_for("user");
+            }
+            WidgetAction::HomeTimerBumpMin => {
+                self.widget_timer
+                    .adjust_seconds(60, crate::widgets::timer::monotonic_now_ms());
+                self.sync_timer_anim_timer();
+                let _ = self.render_bar();
+                let _ = self.render_widget_for("user");
+            }
+            WidgetAction::HomeCopyClip(id) => {
+                if let Some(entry) = self.widget_clipboard.entry_by_id(id).cloned() {
+                    self.suppress_shot_fly_until =
+                        Some(Instant::now() + std::time::Duration::from_millis(800));
+                    match entry.kind {
+                        crate::widgets::clipboard::ClipboardKind::Image => {
+                            if let Some(ref png) = entry.image_bytes {
+                                let _ = crate::widgets::clipboard::write_os_clipboard_image_png(
+                                    self.bar_hwnd.0 as isize,
+                                    png,
+                                );
+                            }
+                        }
+                        crate::widgets::clipboard::ClipboardKind::Files => {
+                            let joined = entry.file_paths.join("\r\n");
+                            if !joined.is_empty() {
+                                let _ = copy_text_to_clipboard(self.bar_hwnd, &joined);
+                            }
+                        }
+                        _ => {
+                            let _ = copy_text_to_clipboard(self.bar_hwnd, &entry.content);
+                        }
+                    }
+                    self.home_panel.trigger_copied(id);
+                    self.sync_master_anim_timer();
+                    let _ = self.render_widget_for("user");
+                }
+            }
+            WidgetAction::HomePreviewClip(id) => {
+                let mode = self.effective_motion_mode();
+                self.home_panel.open_preview(id, mode);
+                self.sync_master_anim_timer();
+                let _ = self.render_widget_for("user");
+            }
+            WidgetAction::HomeClosePreview => {
+                let mode = self.effective_motion_mode();
+                self.home_panel.close_preview(mode);
+                self.sync_master_anim_timer();
+                let _ = self.render_widget_for("user");
+            }
+            WidgetAction::HomeDragClip(id) => {
+                self.start_clipboard_entry_drag(id);
+            }
+            WidgetAction::HomePinClip(id) => {
+                if self.widget_clipboard.toggle_pin(id) {
+                    self.save_clipboard_encrypted_async();
+                    let _ = self.render_widget_for("user");
+                }
+            }
+            WidgetAction::HomeDeleteClip(id) => {
+                if self.widget_clipboard.delete_entry(id) {
+                    if self.home_panel.preview_clip_id == Some(id) {
+                        self.home_panel.clear_preview_immediate();
+                    }
+                    self.home_hovered = None;
+                    self.save_clipboard_encrypted_async();
+                    let _ = self.render_widget_for("user");
+                }
+            }
+            WidgetAction::HomeOpenClip(id) => {
+                if let Some(entry) = self.widget_clipboard.entry_by_id(id).cloned() {
+                    match entry.kind {
+                        crate::widgets::clipboard::ClipboardKind::Link => {
+                            let _ = open_shell_target(&entry.content);
+                            self.close_popup();
+                        }
+                        crate::widgets::clipboard::ClipboardKind::Files => {
+                            if let Some(p) = entry.file_paths.first() {
+                                let _ = open_shell_target(p);
+                                self.close_popup();
+                            }
+                        }
+                        crate::widgets::clipboard::ClipboardKind::Image => {
+                            if let Some(ref png) = entry.image_bytes {
+                                let p = std::env::temp_dir()
+                                    .join(format!("InfinityBar-preview-{}.png", entry.id));
+                                if std::fs::write(&p, png).is_ok() {
+                                    let _ = open_shell_target(&p.to_string_lossy());
+                                    self.close_popup();
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            WidgetAction::HomeOpenAllClipboard => {
+                let anchor = self
+                    .hits
+                    .iter()
+                    .find(|h| h.wid == "user")
+                    .map(|h| h.rect)
+                    .unwrap_or_else(|| Rect::new(12.0, 0.0, 120.0, self.window_height));
+                let _ = self.toggle_popup_for("clipboard", anchor);
+            }
+            WidgetAction::HomeClearStash => {
+                if self.home_panel.confirm_clear_stash {
+                    self.home_panel.confirm_clear_stash = false;
+                    self.home_panel.clear_preview_immediate();
+                    self.widget_clipboard.clear_unpinned();
+                    self.save_clipboard_encrypted_async();
+                } else {
+                    self.home_panel.confirm_clear_stash = true;
+                }
+                let _ = self.render_widget_for("user");
+            }
+            WidgetAction::HomeTodoToggle(id) => {
+                if self.todos.toggle(id) {
+                    self.todos.save(&self.runtime.data_dir.join("todos.json"));
+                    let _ = self.render_widget_for("user");
+                }
+            }
+            WidgetAction::HomeTodoDelete(id) => {
+                if self.todos.delete(id) {
+                    self.todos.save(&self.runtime.data_dir.join("todos.json"));
+                    let _ = self.render_widget_for("user");
+                }
+            }
+            WidgetAction::HomeClearDoneTodos => {
+                if self.todos.clear_done() {
+                    self.todos.save(&self.runtime.data_dir.join("todos.json"));
+                    let _ = self.render_widget_for("user");
+                }
+            }
+            WidgetAction::HomeFocusTodoInput => {
+                self.home_panel.todo_focused = true;
+                self.home_panel.caret_phase = 0.0;
+                self.sync_master_anim_timer();
+                if let Some(ph) = self.popup_hwnd {
+                    unsafe {
+                        let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(ph);
+                        let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(ph));
+                    }
+                }
+                let _ = self.render_widget_for("user");
+            }
+            WidgetAction::HomeAddTodoSubmit => {
+                let draft = std::mem::take(&mut self.home_panel.todo_draft);
+                if self.todos.add(&draft) {
+                    self.todos.save(&self.runtime.data_dir.join("todos.json"));
+                    self.home_panel.trigger_todo_added();
+                }
+                self.home_panel.todo_focused = true;
+                self.home_panel.caret_phase = 0.0;
+                self.sync_master_anim_timer();
+                let _ = self.render_widget_for("user");
+            }
             WidgetAction::UserLock
             | WidgetAction::UserSleep
             | WidgetAction::UserRestart
-            | WidgetAction::UserShutdown => {
-                let power = match action {
-                    WidgetAction::UserLock => PowerAction::Lock,
-                    WidgetAction::UserSleep => PowerAction::Sleep,
-                    WidgetAction::UserRestart => PowerAction::Restart,
-                    WidgetAction::UserShutdown => PowerAction::Shutdown,
-                    _ => unreachable!(),
-                };
-                self.close_popup();
-                let _ = self.render_bar();
-                let res = execute_power_action(power);
-                if !res.is_ok() && res != ServiceOutcome::Cancelled {
-                    tracing::warn!(outcome = %res.user_message(), ?power, "Power action failed");
+            | WidgetAction::UserShutdown => {}
+        }
+    }
+
+    /// Native Windows OLE drag-and-drop for any clipboard entry (shared by Clipboard & Home Panel).
+    /// Keeps temp share files for 24 hours so async drop targets (Discord, WhatsApp, Chrome,
+    /// Antigravity, Slack) can finish reading the dropped path after `DoDragDrop` returns.
+    pub(super) fn start_clipboard_entry_drag(&mut self, id: u64) {
+        let Some(entry) = self.widget_clipboard.entry_by_id(id).cloned() else {
+            return;
+        };
+        let temp_dir = std::env::temp_dir();
+        if let Ok(rd) = std::fs::read_dir(&temp_dir) {
+            let max_age = std::time::Duration::from_secs(24 * 60 * 60);
+            for item in rd.flatten() {
+                let name = item.file_name();
+                let s = name.to_string_lossy();
+                if s.starts_with("WinBar-share-")
+                    && let Ok(meta) = item.metadata()
+                    && let Ok(modified) = meta.modified()
+                    && modified.elapsed().is_ok_and(|age| age > max_age)
+                {
+                    let _ = std::fs::remove_file(item.path());
                 }
             }
         }
+        let share_path = match entry.kind {
+            crate::widgets::clipboard::ClipboardKind::Files => {
+                entry.file_paths.first().map(std::path::PathBuf::from)
+            }
+            crate::widgets::clipboard::ClipboardKind::Image => {
+                entry.image_bytes.as_ref().and_then(|bytes| {
+                    let p = temp_dir.join(format!("WinBar-share-{}.png", entry.id));
+                    std::fs::write(&p, bytes).ok().map(|_| p)
+                })
+            }
+            _ => {
+                let p = temp_dir.join(format!("WinBar-share-{}.txt", entry.id));
+                std::fs::write(&p, entry.content.as_bytes())
+                    .ok()
+                    .map(|_| p)
+            }
+        };
+        if let Some(p) = share_path {
+            self.cc_suspend_dismiss = true;
+            if let Err(err) =
+                crate::widgets::screenshot::start_file_drag_drop(self.bar_hwnd.0 as isize, &p)
+            {
+                tracing::warn!(error = %err, "Clipboard drag-to-share failed");
+            }
+            self.cc_suspend_dismiss = false;
+        }
+    }
+
+    /// Applies Windows taskbar customization (tray/clock hide, cleanup, rounded pill) safely.
+    pub(super) fn apply_live_taskbar_settings(&self) {
+        let cfg = self.runtime.config();
+        let jpath = self.runtime.data_dir.join("taskbar_journal.json");
+        crate::taskbar::live::apply_taskbar_from_config(
+            &jpath,
+            cfg.taskbar_restore_on_exit,
+            cfg.taskbar_hide_tray,
+            cfg.taskbar_hide_clock,
+            cfg.taskbar_pill_mode,
+            cfg.taskbar_autofit_pill,
+            cfg.taskbar_pill_radius,
+            cfg.taskbar_pill_padding,
+            cfg.taskbar_search_mode,
+            cfg.taskbar_hide_task_view,
+            cfg.taskbar_hide_widgets,
+            cfg.taskbar_alignment,
+            cfg.taskbar_size,
+            cfg.taskbar_combine,
+            cfg.taskbar_auto_hide,
+        );
     }
 
     pub(super) fn open_settings_window(&mut self, page: SettingsPage) {
@@ -1414,7 +1564,6 @@ impl UnifiedBarState {
                 let _ = host.resize(wp as u32, hp as u32, r_px);
             }
         }
-        self.sync_toast_window();
     }
 
     pub(super) fn apply_reloaded_settings(&mut self) {
@@ -1510,7 +1659,27 @@ impl UnifiedBarState {
         }
         self.last_clock = self.runtime.clock_parts();
         self.sync_media_spin_timer();
+        if !self.safe_mode {
+            self.apply_live_taskbar_settings();
+        }
         let _ = self.render_bar();
+        // Immediately repaint any open popup so Glass Background / Tint / Theme changes show live!
+        if let Some(active) = self.popups.active_widget().map(str::to_owned) {
+            match active.as_str() {
+                "control_center" => {
+                    let _ = self.render_cc_popup();
+                }
+                "media" => {
+                    let _ = self.render_media_popup();
+                }
+                "search" => {
+                    let _ = self.render_spotlight_popup();
+                }
+                other => {
+                    let _ = self.render_widget_for(other);
+                }
+            }
+        }
     }
 
     /// Computes the target bar zone (`left` / `center` / `right`), insertion index, and
@@ -1812,10 +1981,10 @@ impl UnifiedBarState {
                 compute_media_popup_height(&self.runtime.media),
             ),
             "search" => (SPOTLIGHT_W_DIP, SPOTLIGHT_H_DIP),
-            "clock" => (340.0, 496.0),
+            "clock" => (356.0, 512.0),
             "sys_stats" => (356.0, 476.0),
             "user" => (
-                296.0,
+                crate::widgets::render::user_popup::HOME_POPUP_W_DIP,
                 crate::widgets::render::user_popup::user_popup_height(
                     self.available_update.is_some()
                         || self.bar_update_downloading
@@ -1829,7 +1998,6 @@ impl UnifiedBarState {
             "notes" => (600.0, 380.0),
             "weather" => (320.0, 456.0),
             "tools" => (300.0, 288.0),
-            "notifications" => (380.0, 440.0),
             _ => (320.0, 180.0),
         };
         let scale = self.dpi.max(96) as f32 / 96.0;
@@ -1860,10 +2028,6 @@ impl UnifiedBarState {
         // Display cached content immediately; refresh disk-backed content off-thread.
         if wid == "notes" {
             self.sync_bar_anim_timer();
-        }
-        if wid == "notifications" {
-            self.notif_state.mark_all_read();
-            self.destroy_toast_window();
         }
         if wid == "user" {
             if self.effective_motion_mode() != crate::render::anim::MotionMode::Reduced {
@@ -1915,7 +2079,8 @@ impl UnifiedBarState {
                 .clamp(self.window_height + 16.0, (mon_h_dip - ph - 24.0).max(16.0));
             Rect::new(x, y, pw, ph)
         } else {
-            place_popup_below(anchor, pw, ph, self.work_area, 8.0)
+            // Sit snugly flush beneath the bar pill (`3 DIP` seam) so expand-morph feels attached like v4.
+            place_popup_below(anchor, pw, ph, self.work_area, 3.0)
         };
         let x_px = self.monitor_bounds.left + (placed.x * scale).round() as i32;
         let y_px = self.screen_y + (placed.y * scale).round() as i32;
@@ -1974,7 +2139,9 @@ impl UnifiedBarState {
                 SWP_NOACTIVATE,
             );
         }
-        crate::render::win32_blur::apply_window_corner_preference(hwnd, pop_radius_dip);
+        // Disable DWM's 8px corner override so CompositionHost's crisp anti-aliased rounded clip
+        // (`22 DIP` in Rounded mode) owns both the saturated glass backdrop and outer edge cleanly.
+        crate::render::win32_blur::apply_window_corner_preference(hwnd, 0.0);
 
         let host = CompositionHost::new_with_options(
             hwnd,
@@ -1982,7 +2149,7 @@ impl UnifiedBarState {
             w_px,
             h_px,
             pop_radius_dip * scale,
-            false,
+            true,
         )?;
         let lw = placed.w;
         let lh = placed.h;
@@ -1990,6 +2157,12 @@ impl UnifiedBarState {
         self.popup_host = Some(host);
         self.popup_w_dip = lw;
         self.popup_h_dip = lh;
+        let pill_h_dip = (anchor.h - 6.0).clamp(18.0, 26.0);
+        let ax_px = (anchor.x - placed.x) * scale;
+        let aw_px = anchor.w.max(28.0) * scale;
+        let ah_px = pill_h_dip * scale;
+        let ar_px = pill_h_dip * 0.5 * scale;
+        self.popup_anchor_px = Some((ax_px, aw_px, ah_px, ar_px));
         self.popup_opened_at = Some(Instant::now());
         if wid == "sys_stats" {
             self.spawn_widget_drives_refresh();
@@ -2047,6 +2220,7 @@ impl UnifiedBarState {
                 match self.cc_state.page {
                     ControlCenterPage::Main => {
                         self.spawn_cc_bt_scan(false);
+                        self.spawn_cc_mixer_refresh();
                     }
                     ControlCenterPage::Wifi => {
                         self.spawn_cc_wifi_scan(false);
@@ -2134,6 +2308,8 @@ impl UnifiedBarState {
             );
             if wid == "search" {
                 h.play_spotlight_entrance(mode, scale)?;
+            } else if let Some((ax, aw, ah, ar)) = self.popup_anchor_px {
+                h.play_expand_from_anchor(mode, scale, ax, aw, ah, ar, pop_radius_dip * scale)?;
             } else {
                 h.play_entrance_scaled(mode, scale)?;
             }
@@ -2339,148 +2515,5 @@ impl UnifiedBarState {
             self.clock_ui.anim.reset_tick();
             self.sync_master_anim_timer();
         }
-    }
-
-    pub(super) fn sync_notif_anim_timer(&mut self) {
-        let want = !self
-            .notif_anim
-            .is_idle(self.notif_state.active_toast.is_some());
-        if want && !self.notif_anim_active {
-            self.notif_anim_active = true;
-            self.sync_master_anim_timer();
-        } else if !want && self.notif_anim_active {
-            self.notif_anim_active = false;
-            self.notif_anim.reset_tick();
-            self.sync_master_anim_timer();
-        }
-        self.sync_master_anim_timer();
-    }
-
-    /// Spawns the dedicated MTA Windows `UserNotificationListener` poller (`1.5s` cadence,
-    /// exponential backoff when denied/unavailable, clean exit when bar window closes).
-    pub(super) fn spawn_notif_listener(&self) {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        static NOTIF_RUNNING: AtomicBool = AtomicBool::new(false);
-        static NOTIF_RETRY_NOW: AtomicBool = AtomicBool::new(false);
-
-        if NOTIF_RUNNING.swap(true, Ordering::AcqRel) {
-            NOTIF_RETRY_NOW.store(true, Ordering::Release);
-            return;
-        }
-        let tx = self.widget_tx.clone();
-        let hwnd_raw = self.bar_hwnd.0 as isize;
-        let _ = std::thread::Builder::new()
-            .name("winbar-v3-notif-mta".to_owned())
-            .spawn(move || {
-                struct ResetFlag(&'static AtomicBool);
-                impl Drop for ResetFlag {
-                    fn drop(&mut self) {
-                        self.0.store(false, Ordering::Release);
-                    }
-                }
-                let _guard = ResetFlag(&NOTIF_RUNNING);
-                let _apt = crate::platform::com::ApartmentGuard::init_mta("notif-mta").ok();
-                let mut listener_opt = None;
-                let mut last_access = crate::widgets::notifications::NotifAccessState::Pending;
-                let mut backoff_secs: u64 = 5;
-                let mut next_retry = std::time::Instant::now();
-                let mut last_sig: Option<Vec<(u32, u64, u64)>> = None;
-
-                loop {
-                    if !unsafe {
-                        windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(HWND(
-                            hwnd_raw as *mut _,
-                        )))
-                        .as_bool()
-                    } {
-                        break;
-                    }
-                    if NOTIF_RETRY_NOW.swap(false, Ordering::AcqRel) {
-                        next_retry = std::time::Instant::now();
-                        backoff_secs = 5;
-                    }
-                    if listener_opt.is_none() && std::time::Instant::now() >= next_retry {
-                        let (access, listener) =
-                            crate::widgets::notifications_winrt::request_listener();
-                        if access != last_access {
-                            last_access = access;
-                            let _ = tx.try_send(WidgetAsyncEvent::Notifications {
-                                access,
-                                items: Vec::new(),
-                            });
-                            unsafe {
-                                let _ = PostMessageW(
-                                    Some(HWND(hwnd_raw as *mut _)),
-                                    WM_APP_NOTIF_UPDATE,
-                                    WPARAM(0),
-                                    LPARAM(0),
-                                );
-                            }
-                        }
-                        if let Some(l) = listener {
-                            listener_opt = Some(l);
-                            backoff_secs = 5;
-                        } else {
-                            next_retry = std::time::Instant::now()
-                                + std::time::Duration::from_secs(backoff_secs);
-                            backoff_secs = (backoff_secs * 2).min(60);
-                        }
-                    }
-
-                    if let Some(ref l) = listener_opt {
-                        match crate::widgets::notifications_winrt::poll_toast_notifications(l) {
-                            Ok(items) => {
-                                // Typed FNV-1a snapshot signature (zero full-body String joining per poll).
-                                let sig: Vec<(u32, u64, u64)> = items
-                                    .iter()
-                                    .map(|n| {
-                                        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-                                        for s in [
-                                            n.app_name.as_bytes(),
-                                            n.title.as_bytes(),
-                                            n.body.as_bytes(),
-                                        ] {
-                                            for &b in s {
-                                                h ^= b as u64;
-                                                h = h.wrapping_mul(0x0100_0000_01b3);
-                                            }
-                                            h ^= 0xFF;
-                                            h = h.wrapping_mul(0x0100_0000_01b3);
-                                        }
-                                        (n.id, n.created_epoch_sec, h)
-                                    })
-                                    .collect();
-                                if last_sig.as_deref() != Some(sig.as_slice())
-                                    && tx
-                                        .try_send(WidgetAsyncEvent::Notifications {
-                                            access:
-                                                crate::widgets::notifications::NotifAccessState::Allowed,
-                                            items,
-                                        })
-                                        .is_ok()
-                                {
-                                    // Only advance signature after confirmed delivery so a full queue retries.
-                                    last_sig = Some(sig);
-                                    unsafe {
-                                        let _ = PostMessageW(
-                                            Some(HWND(hwnd_raw as *mut _)),
-                                            WM_APP_NOTIF_UPDATE,
-                                            WPARAM(0),
-                                            LPARAM(0),
-                                        );
-                                    }
-                                }
-                            }
-                            Err(()) => {
-                                listener_opt = None;
-                                next_retry = std::time::Instant::now()
-                                    + std::time::Duration::from_secs(backoff_secs);
-                                backoff_secs = (backoff_secs * 2).min(60);
-                            }
-                        }
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(1600));
-                }
-            });
     }
 }

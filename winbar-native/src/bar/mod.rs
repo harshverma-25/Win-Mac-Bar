@@ -100,14 +100,6 @@ pub const WIDGET_REGISTRY: &[WidgetMeta] = &[
         priority: 80,
     },
     WidgetMeta {
-        id: "notifications",
-        label: "Notifications",
-        desc: "Bell icon, toast banner & DND center",
-        icon_key: "bell",
-        default_zone: "right",
-        priority: 85,
-    },
-    WidgetMeta {
         id: "control_center",
         label: "Control Center",
         desc: "Wi-Fi, Bluetooth, Battery, Display & Sound",
@@ -211,7 +203,7 @@ mod tests {
 
     #[test]
     fn clock_is_always_centered_regardless_of_stored_side() {
-        assert_eq!(WIDGET_REGISTRY.len(), 13);
+        assert_eq!(WIDGET_REGISTRY.len(), 12);
         let l = LayoutConfig {
             left: vec!["clock".into(), "active_app".into()],
             center: Vec::new(),

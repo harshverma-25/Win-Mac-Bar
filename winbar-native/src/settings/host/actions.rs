@@ -24,13 +24,18 @@ impl SettingsHostState {
 
     pub(super) fn render(&mut self) -> Result<()> {
         let tok = self.tokens();
-        let glass = resolve_glass(
+        let cfg = &self.state.config;
+        let glass = crate::render::glass::resolve_glass_for_config(
             if tok.high_contrast {
-                GlassMaterial::Solid
+                crate::config::schema::GlassBackground::Solid
             } else {
-                GlassMaterial::Frosted
+                cfg.glass_background
             },
-            tok.is_dark,
+            cfg.glass_tint,
+            &tok,
+            cfg.bar_opacity as f32,
+            cfg.blur_strength,
+            crate::render::glass::GlassSurface::Popup,
             self.host.backdrop_supported,
             self.transparency_on,
         );
@@ -43,8 +48,84 @@ impl SettingsHostState {
         let state = &self.state;
         let hovered_action = self.hovered_action.as_ref();
         let focused_action = self.focused_action.as_ref();
+        let use_wall = glass.use_wallpaper_backdrop;
+        let hwnd = self.window_hwnd;
         let mut frame = None;
         self.host.draw_content(dpi, |dc, _w, _h| {
+            if use_wall {
+                let mut wr = windows::Win32::Foundation::RECT::default();
+                if unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut wr) }
+                    .is_ok()
+                {
+                    let mon = crate::window::monitors::enumerate_monitors()
+                        .into_iter()
+                        .find(|m| {
+                            let cx = (wr.left + wr.right) / 2;
+                            let cy = (wr.top + wr.bottom) / 2;
+                            cx >= m.bounds.left
+                                && cx < m.bounds.right
+                                && cy >= m.bounds.top
+                                && cy < m.bounds.bottom
+                        })
+                        .map(|m| m.bounds)
+                        .unwrap_or(wr);
+                    crate::render::wallpaper_backdrop::draw_wallpaper_slice(
+                        dc,
+                        &factory,
+                        Rect::new(0.0, 0.0, lw, lh),
+                        12.0,
+                        wr,
+                        mon,
+                    );
+                    let to_c = |c: crate::render::glass::Rgba| {
+                        windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F {
+                            r: c.r as f32 / 255.0,
+                            g: c.g as f32 / 255.0,
+                            b: c.b as f32 / 255.0,
+                            a: c.a as f32 / 255.0,
+                        }
+                    };
+                    let stops = [
+                        windows::Win32::Graphics::Direct2D::Common::D2D1_GRADIENT_STOP {
+                            position: 0.0,
+                            color: to_c(glass.tint_top),
+                        },
+                        windows::Win32::Graphics::Direct2D::Common::D2D1_GRADIENT_STOP {
+                            position: 1.0,
+                            color: to_c(glass.tint_bot),
+                        },
+                    ];
+                    if let Ok(coll) = unsafe {
+                        windows::Win32::Graphics::Direct2D::ID2D1RenderTarget::CreateGradientStopCollection(
+                            dc,
+                            &stops,
+                            windows::Win32::Graphics::Direct2D::D2D1_GAMMA_2_2,
+                            windows::Win32::Graphics::Direct2D::D2D1_EXTEND_MODE_CLAMP,
+                        )
+                    } && let Ok(br) = unsafe {
+                        dc.CreateLinearGradientBrush(
+                            &windows::Win32::Graphics::Direct2D::D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                                startPoint: windows_numerics::Vector2 { X: 0.0, Y: 0.0 },
+                                endPoint: windows_numerics::Vector2 { X: 0.0, Y: lh },
+                            },
+                            None,
+                            &coll,
+                        )
+                    } {
+                        unsafe {
+                            dc.FillRectangle(
+                                &windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+                                    left: 0.0,
+                                    top: 0.0,
+                                    right: lw,
+                                    bottom: lh,
+                                },
+                                &br,
+                            );
+                        }
+                    }
+                }
+            }
             frame = Some(draw_settings_window(
                 dc,
                 &factory,
@@ -94,6 +175,28 @@ impl SettingsHostState {
         Ok(())
     }
 
+    pub(super) fn apply_taskbar_now(&self) {
+        let cfg = &self.state.config;
+        let jpath = self.data_dir.join("taskbar_journal.json");
+        crate::taskbar::live::apply_taskbar_from_config(
+            &jpath,
+            cfg.taskbar_restore_on_exit,
+            cfg.taskbar_hide_tray,
+            cfg.taskbar_hide_clock,
+            cfg.taskbar_pill_mode,
+            cfg.taskbar_autofit_pill,
+            cfg.taskbar_pill_radius,
+            cfg.taskbar_pill_padding,
+            cfg.taskbar_search_mode,
+            cfg.taskbar_hide_task_view,
+            cfg.taskbar_hide_widgets,
+            cfg.taskbar_alignment,
+            cfg.taskbar_size,
+            cfg.taskbar_combine,
+            cfg.taskbar_auto_hide,
+        );
+    }
+
     pub(super) fn persist_and_notify(&mut self) {
         let cfg_path = self.data_dir.join("config.json");
         match self.state.save_to(&cfg_path) {
@@ -128,6 +231,13 @@ impl SettingsHostState {
             }
             SliderId::BlurStrength => self.state.config.blur_strength.clamp(0, 100) as f32 / 100.0,
             SliderId::CornerRadius => self.state.config.corner_radius.clamp(0, 16) as f32 / 16.0,
+            SliderId::GlassTint => self.state.config.glass_tint.clamp(0, 100) as f32 / 100.0,
+            SliderId::TaskbarPillRadius => {
+                self.state.config.taskbar_pill_radius.clamp(0, 24) as f32 / 24.0
+            }
+            SliderId::TaskbarPillPadding => {
+                self.state.config.taskbar_pill_padding.clamp(0, 48) as f32 / 48.0
+            }
         }
     }
 
@@ -161,6 +271,21 @@ impl SettingsHostState {
                 self.state.config.corner_radius = val;
                 self.state.config.corner_style = crate::config::schema::CornerStyle::Rounded;
                 prev != val || prev_style != crate::config::schema::CornerStyle::Rounded
+            }
+            SliderId::GlassTint => {
+                let prev = self.state.config.glass_tint;
+                self.state.config.glass_tint = val;
+                prev != val
+            }
+            SliderId::TaskbarPillRadius => {
+                let prev = self.state.config.taskbar_pill_radius;
+                self.state.config.taskbar_pill_radius = val;
+                prev != val
+            }
+            SliderId::TaskbarPillPadding => {
+                let prev = self.state.config.taskbar_pill_padding;
+                self.state.config.taskbar_pill_padding = val;
+                prev != val
             }
         };
         if changed {
@@ -200,6 +325,9 @@ impl SettingsHostState {
         let _ = Self::cycle_extra;
         match action {
             SettingsAction::SelectPage(p) => {
+                if p == SettingsPage::Taskbar {
+                    return;
+                }
                 self.state.set_page(p);
                 if p == SettingsPage::About {
                     self.state.memory_mb = current_process_memory_mb();
@@ -212,6 +340,10 @@ impl SettingsHostState {
                 match focus {
                     SearchFocus::Sidebar => self.state.nav_search.clear(),
                     SearchFocus::Widgets => self.state.widget_search.clear(),
+                    SearchFocus::ProfileName => {
+                        self.state.config.user_display_name.clear();
+                        dirty = true;
+                    }
                     SearchFocus::None => {}
                 }
                 self.state.search_focus = focus;
@@ -305,6 +437,12 @@ impl SettingsHostState {
             SettingsAction::SetBarStyle(s) => {
                 if self.state.config.bar_style != s {
                     self.state.config.bar_style = s;
+                    dirty = true;
+                }
+            }
+            SettingsAction::SetGlassBackground(bg) => {
+                if self.state.config.glass_background != bg {
+                    self.state.config.glass_background = bg;
                     dirty = true;
                 }
             }
@@ -465,10 +603,97 @@ impl SettingsHostState {
                 self.state.config.spotlight_recents = !self.state.config.spotlight_recents;
                 dirty = true;
             }
+            // Taskbar customization (live journaled Windows taskbar)
+            SettingsAction::ToggleTaskbarHideTray => {
+                self.state.config.taskbar_hide_tray = !self.state.config.taskbar_hide_tray;
+                dirty = true;
+            }
+            SettingsAction::ToggleTaskbarHideClock => {
+                self.state.config.taskbar_hide_clock = !self.state.config.taskbar_hide_clock;
+                dirty = true;
+            }
+            SettingsAction::SetTaskbarSearchMode(m) => {
+                if self.state.config.taskbar_search_mode != m {
+                    self.state.config.taskbar_search_mode = m;
+                    self.apply_taskbar_now();
+                    dirty = true;
+                }
+            }
+            SettingsAction::ToggleTaskbarHideTaskView => {
+                self.state.config.taskbar_hide_task_view =
+                    !self.state.config.taskbar_hide_task_view;
+                self.apply_taskbar_now();
+                dirty = true;
+            }
+            SettingsAction::ToggleTaskbarHideWidgets => {
+                self.state.config.taskbar_hide_widgets = !self.state.config.taskbar_hide_widgets;
+                self.apply_taskbar_now();
+                dirty = true;
+            }
+            SettingsAction::SetTaskbarAlignment(a) => {
+                if self.state.config.taskbar_alignment != a {
+                    self.state.config.taskbar_alignment = a;
+                    self.apply_taskbar_now();
+                    dirty = true;
+                }
+            }
+            SettingsAction::SetTaskbarSize(s) => {
+                if self.state.config.taskbar_size != s {
+                    self.state.config.taskbar_size = s;
+                    self.apply_taskbar_now();
+                    dirty = true;
+                }
+            }
+            SettingsAction::SetTaskbarCombine(c) => {
+                if self.state.config.taskbar_combine != c {
+                    self.state.config.taskbar_combine = c;
+                    self.apply_taskbar_now();
+                    dirty = true;
+                }
+            }
+            SettingsAction::ToggleTaskbarPillMode => {
+                self.state.config.taskbar_pill_mode = !self.state.config.taskbar_pill_mode;
+                dirty = true;
+            }
+            SettingsAction::ToggleTaskbarAutofitPill => {
+                self.state.config.taskbar_autofit_pill = !self.state.config.taskbar_autofit_pill;
+                dirty = true;
+            }
+            SettingsAction::ToggleTaskbarAutoHide => {
+                self.state.config.taskbar_auto_hide = !self.state.config.taskbar_auto_hide;
+                self.apply_taskbar_now();
+                dirty = true;
+            }
+            SettingsAction::ToggleTaskbarRestoreOnExit => {
+                self.state.config.taskbar_restore_on_exit =
+                    !self.state.config.taskbar_restore_on_exit;
+                dirty = true;
+            }
+            SettingsAction::ResetTaskbarNow => {
+                let jpath = self.data_dir.join("taskbar_journal.json");
+                let msg = crate::taskbar::live::restore_taskbar_from_journal(&jpath)
+                    .unwrap_or_else(|e| format!("Reset failed: {e}"));
+                self.state.config.taskbar_hide_tray = false;
+                self.state.config.taskbar_hide_clock = false;
+                self.state.config.taskbar_pill_mode = false;
+                self.state.config.taskbar_hide_task_view = false;
+                self.state.config.taskbar_hide_widgets = false;
+                self.state.config.taskbar_search_mode = 3;
+                self.state.config.taskbar_alignment = 1;
+                self.state.config.taskbar_size = 1;
+                self.state.config.taskbar_combine = 0;
+                self.state.config.taskbar_auto_hide = false;
+                self.state.save_status = Some(msg);
+                dirty = true;
+            }
             // General
-            SettingsAction::ToggleWinBarBanners => {
-                let cur = self.state.extra_bool("show_notif_banners", true);
-                self.state.set_extra_bool("show_notif_banners", !cur);
+            SettingsAction::FocusProfileName => {
+                self.state.search_focus = SearchFocus::ProfileName;
+                let _ = self.render();
+            }
+            SettingsAction::ClearProfileName => {
+                self.state.config.user_display_name.clear();
+                self.state.search_focus = SearchFocus::None;
                 dirty = true;
             }
             SettingsAction::ToggleReserveSpace => {

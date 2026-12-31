@@ -5,27 +5,20 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+pub use ib_core::{await_winrt_op, config, diagnostics, error, events, popups};
+pub use ib_media::media;
+pub use ib_platform::{platform, taskbar, window};
+pub use ib_render::{render, theme, ui};
+pub use ib_services::services;
+pub use ib_updater::updater;
+
 mod app;
 mod bar;
-mod config;
 mod control_center;
-mod diagnostics;
-mod error;
-mod events;
-mod media;
-mod platform;
-mod popups;
-mod render;
 mod runtime;
-mod services;
 mod settings;
 mod spotlight;
-mod taskbar;
-mod theme;
-mod ui;
-mod updater;
 mod widgets;
-mod window;
 
 use app::{DEV_MUTEX_NAME, parse_smoke_close_ms, resolve_dev_data_dir};
 use config::schema::BarStyle;
@@ -55,6 +48,10 @@ fn parse_bar_style(raw: &str) -> Option<BarStyle> {
 
 fn run() -> Result<i32> {
     let args: Vec<String> = std::env::args().collect();
+    // Run pure-Rust silent update handover before acquiring the single-instance mutex or creating UI.
+    if let Some(code) = updater::apply::handle_update_handover(&args) {
+        return Ok(code);
+    }
     let smoke_close = parse_smoke_close_ms(&args);
     let safe_mode = args.iter().any(|a| a == "--safe-mode");
     let no_appbar = args.iter().any(|a| a == "--no-appbar");
@@ -93,8 +90,15 @@ fn run() -> Result<i32> {
         );
         return Ok(0);
     };
+    updater::apply::cleanup_handover_backup();
 
     enable_per_monitor_v2();
+    render::cache::register_dc_drop_hook(media::art::clear_art_cache_for_dc);
+    media::ytdlp::register_ytdlp_downloader(|url, tag| {
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        updater::apply::download_and_verify_update(url, tag, 0, None, &cancel, |_, _| {})
+            .map_err(|e| e.to_string())
+    });
     let _apartment = ApartmentGuard::init_sta("ui-main")?;
     let _dispatcher = DispatcherQueueGuard::create_on_current_thread()?;
 

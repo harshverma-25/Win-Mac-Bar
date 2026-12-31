@@ -122,22 +122,6 @@ pub(super) fn draw_menubar_page(
                 );
                 lx += 18.0;
             }
-            "notifications" => {
-                crate::widgets::render::notif_icons::draw_bell_bar_icon(
-                    dc,
-                    factory,
-                    text,
-                    lx + 6.0,
-                    bar_r.y + bar_r.h * 0.5,
-                    12.0,
-                    Rgba::new(0x4A, 0xDE, 0x80, 255),
-                    false,
-                    0.0,
-                    None,
-                    1.0,
-                )?;
-                lx += 18.0;
-            }
             _ => {
                 let p_b = make_brush(dc, c.muted)?;
                 unsafe {
@@ -181,24 +165,6 @@ pub(super) fn draw_menubar_page(
 
     let mut rx = bar_r.right() - 12.0;
     for wid in resolved_preview.right.iter().rev() {
-        if *wid == "notifications" {
-            rx -= 16.0;
-            crate::widgets::render::notif_icons::draw_bell_bar_icon(
-                dc,
-                factory,
-                text,
-                rx + 6.0,
-                bar_r.y + bar_r.h * 0.5,
-                12.0,
-                Rgba::new(0x4A, 0xDE, 0x80, 255),
-                false,
-                0.0,
-                None,
-                1.0,
-            )?;
-            rx -= 6.0;
-            continue;
-        }
         let icon_k = match *wid {
             "control_center" => "control_center",
             "search" => "search",
@@ -388,35 +354,15 @@ pub(super) fn draw_menubar_page(
             let tile_r = Rect::new(rr.x + 14.0, rr.y + 11.0, 32.0, 32.0);
             let tb = make_brush(dc, c.control_bg)?;
             fill_rr(dc, tile_r, 8.0, &tb);
-            if item.id == "notifications" {
-                crate::widgets::render::notif_icons::draw_bell_bar_icon(
-                    dc,
-                    factory,
-                    text,
-                    tile_r.x + 16.0,
-                    tile_r.y + 16.0,
-                    15.0,
-                    if item.enabled {
-                        Rgba::new(0x4A, 0xDE, 0x80, 255)
-                    } else {
-                        c.dim
-                    },
-                    false,
-                    0.0,
-                    None,
-                    1.0,
-                )?;
-            } else {
-                draw_catalog_icon(
-                    dc,
-                    factory,
-                    item.icon_key,
-                    tile_r.x + 8.5,
-                    tile_r.y + 8.5,
-                    15.0,
-                    if item.enabled { &fg } else { &dim },
-                );
-            }
+            draw_catalog_icon(
+                dc,
+                factory,
+                item.icon_key,
+                tile_r.x + 8.5,
+                tile_r.y + 8.5,
+                15.0,
+                if item.enabled { &fg } else { &dim },
+            );
 
             text.draw_text(
                 dc,

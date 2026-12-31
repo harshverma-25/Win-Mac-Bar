@@ -105,11 +105,10 @@ impl UnifiedBarState {
         if missing.is_empty() {
             return;
         }
-        let tx = self.media_tx.clone();
         let hwnd_raw = self.bar_hwnd.0 as isize;
-        let _ = self.bg_pool.spawn(move || {
-            let _apt = ApartmentGuard::init_sta("media-thumbs").ok();
-            for url in missing.into_iter().take(6) {
+        for url in missing.into_iter().take(6) {
+            let tx = self.media_tx.clone();
+            let _ = self.bg_pool.spawn(move || {
                 if let Some(bytes) = crate::media::ytdlp::download_thumb_cached(&url) {
                     let ambient = if for_current_gen.is_some() {
                         crate::media::art::extract_dominant_color(&bytes)
@@ -132,8 +131,8 @@ impl UnifiedBarState {
                         );
                     }
                 }
-            }
-        });
+            });
+        }
     }
 
     pub(super) fn effective_motion_mode(&self) -> crate::render::anim::MotionMode {
@@ -647,6 +646,18 @@ impl UnifiedBarState {
                                 self.runtime.media.online_status = None;
                             }
                             self.runtime.media.online_results = tracks;
+                            // Warm the #1 search result immediately so clicking Play starts near-instantly.
+                            if let Some(first) = self
+                                .runtime
+                                .media
+                                .online_results
+                                .first()
+                                .filter(|t| t.source == TrackSource::YouTube)
+                            {
+                                let first_url = first.reference.clone();
+                                let pref_tier = self.runtime.media.preferred_tier;
+                                crate::media::ytdlp::preload_youtube_stream(first_url, pref_tier);
+                            }
                             self.spawn_thumbs_fetch(thumb_urls, None);
                         }
                         other => {
@@ -961,7 +972,9 @@ impl UnifiedBarState {
         self.local_player.stop();
         self.runtime.media.resolving_track = true;
         self.runtime.media.local_active = true;
+        let mode = self.effective_motion_mode();
         self.runtime.media.active_tab = MediaTab::Player;
+        self.runtime.media.anim.on_tab_changed(0, mode);
         let cached_bytes = self.runtime.media.result_thumbs.get(&tr.thumb_url).cloned();
         self.runtime.media.snapshot = MediaSnapshot {
             has_session: true,
@@ -992,14 +1005,11 @@ impl UnifiedBarState {
                         ServiceOutcome::Success(res) => {
                             // Prefer local WinHTTP range-cache proxy (forwards exact yt_dlp headers,
                             // kills 0x80070005, and makes 5s->20s seeks < 1 ms on cached blocks!).
+                            // Open immediately without blocking on a full 256 KB head block; the proxy
+                            // serves Range reads on demand and prefetches 768 KB ahead while playing.
                             let target_url =
                                 crate::media::stream_proxy::register_stream(&url, &res)
                                     .unwrap_or_else(|| res.stream_url.clone());
-                            // Pre-play buffer gate: warm block 0 (256 KB) before handing to MF
-                            // so playback starts smoothly instead of stalling at 0:02 on slow links.
-                            if target_url != res.stream_url {
-                                let _ = crate::media::stream_proxy::ensure_head_buffered(&url);
-                            }
                             match MediaFoundationPlayer::open_stream_source(&target_url) {
                                 ServiceOutcome::Success(source) => {
                                     ServiceOutcome::Success((res, source))
@@ -1197,15 +1207,13 @@ impl UnifiedBarState {
         }
         let tok = self.runtime.tokens();
         let cfg = self.runtime.config();
-        let blur_rgb = crate::render::glass::acrylic_tint_rgb(tok.popup_bg_rgb, tok.is_dark);
-        let blur_on =
-            !tok.high_contrast && self.transparency_on && cfg.popup_blur && cfg.blur_strength > 0;
-        let glass = resolve_glass_for_tokens(
-            if blur_on {
-                GlassMaterial::Frosted
+        let glass = crate::render::glass::resolve_glass_for_config(
+            if cfg.popup_blur {
+                cfg.glass_background
             } else {
-                GlassMaterial::Solid
+                crate::config::schema::GlassBackground::Solid
             },
+            cfg.glass_tint,
             &tok,
             cfg.bar_opacity as f32,
             cfg.blur_strength,
@@ -1213,23 +1221,7 @@ impl UnifiedBarState {
             true,
             self.transparency_on,
         );
-        if let Some(ph) = self.popup_hwnd {
-            if blur_on {
-                let eff_a = crate::render::glass::acrylic_tint_alpha(
-                    cfg.bar_opacity as f32,
-                    cfg.blur_strength,
-                    tok.is_dark,
-                );
-                crate::render::win32_blur::apply_window_acrylic(
-                    ph,
-                    blur_rgb,
-                    eff_a,
-                    cfg.blur_strength,
-                );
-            } else {
-                crate::render::win32_blur::clear_window_blur(ph);
-            }
-        }
+        // Do NOT call `clear_window_blur` — `ACCENT_DISABLED` disables `HostBackdropBrush` on Win11!
         host.apply_glass(&glass)?;
         let factory = self.gpu.d2d_factory.clone();
         let dpi = self.dpi;
@@ -1243,8 +1235,11 @@ impl UnifiedBarState {
         }
         let state = &self.runtime.media;
         let text = &mut self.text;
+        let popup_hwnd = self.popup_hwnd;
+        let mon_bounds = self.monitor_bounds;
         let mut new_hits = Vec::new();
         let res = host.draw_content(dpi, |dc, _, _| {
+            Self::draw_popup_wallpaper_layer(dc, &factory, popup_hwnd, mon_bounds, lw, lh, pop_radius_dip, &glass);
             new_hits = draw_media_popup(dc, &factory, text, lw, lh, state, hovered, &tok)?;
             Self::draw_popup_rim(dc, lw, lh, pop_radius_dip, &tok)?;
             Ok(())
@@ -1277,7 +1272,9 @@ impl UnifiedBarState {
                     ..Default::default()
                 };
                 self.record_track_history(&tr);
+                let mode = self.effective_motion_mode();
                 self.runtime.media.active_tab = MediaTab::Player;
+                self.runtime.media.anim.on_tab_changed(0, mode);
                 self.sync_media_spin_timer();
             }
             other => {
@@ -1344,24 +1341,27 @@ impl UnifiedBarState {
     ) {
         match action {
             MediaAction::TabPlayer => {
+                let mode = self.effective_motion_mode();
                 self.runtime.media.active_tab = MediaTab::Player;
-                self.runtime.media.anim.tab_indicator_target = 0.0;
+                self.runtime.media.anim.on_tab_changed(0, mode);
                 self.runtime.media.search_focused = false;
                 self.runtime.media.more_menu_open = false;
                 self.sync_media_spin_timer();
                 let _ = self.render_media_popup();
             }
             MediaAction::TabUpNext => {
+                let mode = self.effective_motion_mode();
                 self.runtime.media.active_tab = MediaTab::UpNext;
-                self.runtime.media.anim.tab_indicator_target = 1.0;
+                self.runtime.media.anim.on_tab_changed(1, mode);
                 self.runtime.media.search_focused = false;
                 self.runtime.media.more_menu_open = false;
                 self.sync_media_spin_timer();
                 let _ = self.render_media_popup();
             }
             MediaAction::TabLocal => {
+                let mode = self.effective_motion_mode();
                 self.runtime.media.active_tab = MediaTab::Local;
-                self.runtime.media.anim.tab_indicator_target = 2.0;
+                self.runtime.media.anim.on_tab_changed(2, mode);
                 self.runtime.media.more_menu_open = false;
                 if self.runtime.media.local_tracks.is_empty() {
                     self.spawn_local_library_scan(false);

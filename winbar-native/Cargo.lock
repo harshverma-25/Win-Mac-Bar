@@ -18,6 +18,78 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
+name = "ib-core"
+version = "3.0.7"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tracing",
+ "tracing-subscriber",
+ "windows",
+]
+
+[[package]]
+name = "ib-media"
+version = "3.0.7"
+dependencies = [
+ "ib-core",
+ "ib-render",
+ "serde",
+ "serde_json",
+ "tracing",
+ "windows",
+ "windows-numerics",
+]
+
+[[package]]
+name = "ib-platform"
+version = "3.0.7"
+dependencies = [
+ "ib-core",
+ "serde",
+ "serde_json",
+ "tracing",
+ "windows",
+]
+
+[[package]]
+name = "ib-render"
+version = "3.0.7"
+dependencies = [
+ "ib-core",
+ "tracing",
+ "windows",
+ "windows-core",
+ "windows-numerics",
+]
+
+[[package]]
+name = "ib-services"
+version = "3.0.7"
+dependencies = [
+ "ib-core",
+ "ib-media",
+ "ib-platform",
+ "ib-render",
+ "tracing",
+ "windows",
+ "windows-collections",
+ "windows-core",
+]
+
+[[package]]
+name = "ib-updater"
+version = "3.0.7"
+dependencies = [
+ "ib-core",
+ "ib-media",
+ "serde",
+ "serde_json",
+ "tracing",
+ "windows",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -225,14 +297,21 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "winbar-native"
-version = "3.0.6"
+version = "3.0.7"
 dependencies = [
+ "ib-core",
+ "ib-media",
+ "ib-platform",
+ "ib-render",
+ "ib-services",
+ "ib-updater",
  "serde",
  "serde_json",
  "tracing",
  "tracing-subscriber",
  "windows",
  "windows-collections",
+ "windows-core",
  "windows-numerics",
 ]
 

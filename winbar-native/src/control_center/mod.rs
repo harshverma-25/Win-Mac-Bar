@@ -15,9 +15,9 @@ use crate::services::{RequestTracker, ServiceOutcome};
 use crate::ui::ControlId;
 use crate::ui::a11y::AccessibleNode;
 
-/// Exact V2 Control Center popup dimensions (`winbar/popups/items.py`: `width=360`, body `452`).
-pub const CC_POPUP_W_DIP: f32 = 360.0;
-pub const CC_POPUP_H_DIP: f32 = 452.0;
+/// Spacious v4-inspired Control Center popup dimensions (`infinity-v4/views/quick.rs`: `W = 384`).
+pub const CC_POPUP_W_DIP: f32 = 384.0;
+pub const CC_POPUP_H_DIP: f32 = 458.0;
 
 /// Active Control Center view page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -53,6 +53,7 @@ pub struct ControlCenterState {
     pub pressed_action: Option<crate::control_center::render::CcAction>,
     pub anim: CcAnimState,
     pub audio: ServiceOutcome<AudioSnapshot>,
+    pub audio_outputs: Vec<crate::services::audio::AudioOutputDevice>,
     pub audio_sessions: Vec<AudioSessionEntry>,
     pub brightness: ServiceOutcome<u8>,
     pub battery: ServiceOutcome<BatterySnapshot>,
@@ -92,6 +93,7 @@ impl Default for ControlCenterState {
             pressed_action: None,
             anim: CcAnimState::default(),
             audio: ServiceOutcome::Pending,
+            audio_outputs: Vec::new(),
             audio_sessions: Vec::new(),
             brightness: ServiceOutcome::Pending,
             battery: ServiceOutcome::Pending,

@@ -56,6 +56,8 @@ pub enum CcAction {
     PairBtIndex(usize),
     ToggleAppMute(u32),
     DragAppVolume(u32),
+    SelectAudioOutput(usize),
+    LockSession,
     Close,
 }
 
@@ -634,6 +636,309 @@ fn draw_bento_card(
     fill_rr(dc, rect, radius, &bg_b);
     stroke_rr(dc, rect, radius, &bd_b, 1.0);
     Ok(())
+}
+
+fn on_accent_ink(col: Rgba) -> Rgba {
+    let luma = 0.2126 * col.r as f32 + 0.7152 * col.g as f32 + 0.0722 * col.b as f32;
+    if luma > 152.0 {
+        Rgba::new(16, 18, 24, 255)
+    } else {
+        Rgba::new(255, 255, 255, 255)
+    }
+}
+
+/// v4 wide connectivity/utility tile (`62 DIP` tall, `17 DIP` radius, `chosen()` accent wash,
+/// circular `36 DIP` icon badge, split right-side `>` chevron).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_v4_wide_tile(
+    dc: &ID2D1DeviceContext,
+    factory: &ID2D1Factory1,
+    text: &mut TextRenderer,
+    rect: Rect,
+    icon_key: &str,
+    title: &str,
+    subtitle: &str,
+    active: bool,
+    accent: Rgba,
+    hovered_main: bool,
+    hovered_more: bool,
+    has_more: bool,
+    tok: &SemanticTokens,
+) -> Result<(Rect, Option<Rect>)> {
+    let r = 17.0;
+    if active {
+        let a_bg = if tok.is_dark {
+            if hovered_main { 76 } else { 58 }
+        } else if hovered_main {
+            64
+        } else {
+            46
+        };
+        let bg = make_brush(dc, Rgba::new(accent.r, accent.g, accent.b, a_bg))?;
+        let bd = make_brush(
+            dc,
+            Rgba::new(
+                accent.r,
+                accent.g,
+                accent.b,
+                if hovered_main { 112 } else { 78 },
+            ),
+        )?;
+        fill_rr(dc, rect, r, &bg);
+        stroke_rr(dc, rect, r, &bd, 0.9);
+    } else {
+        draw_bento_card(dc, rect, r, false, hovered_main, tok)?;
+    }
+
+    let more_r = if has_more {
+        let mr = Rect::new(rect.right() - 28.0, rect.y + 4.0, 24.0, rect.h - 8.0);
+        if hovered_more {
+            let hb = make_brush(dc, tok.control_hover)?;
+            fill_rr(dc, mr, 10.0, &hb);
+        }
+        let muted = as_brush(&make_brush(dc, tok.fg_muted)?)?;
+        draw_catalog_icon(
+            dc,
+            factory,
+            "chevron_right",
+            mr.x + 6.0,
+            mr.y + (mr.h - 12.0) * 0.5,
+            12.0,
+            &muted,
+        );
+        Some(mr)
+    } else {
+        None
+    };
+
+    let main_w = if has_more { rect.w - 30.0 } else { rect.w };
+    let main_r = Rect::new(rect.x, rect.y, main_w, rect.h);
+
+    let cx = rect.x + 29.0;
+    let cy = rect.y + rect.h * 0.5;
+    let badge_col = if active {
+        accent
+    } else if tok.is_dark {
+        Rgba::new(255, 255, 255, 28)
+    } else {
+        Rgba::new(0, 0, 0, 18)
+    };
+    let badge_b = make_brush(dc, badge_col)?;
+    unsafe {
+        dc.FillEllipse(
+            &D2D1_ELLIPSE {
+                point: Vector2 { X: cx, Y: cy },
+                radiusX: 18.0,
+                radiusY: 18.0,
+            },
+            &badge_b,
+        );
+    }
+    let ic_col = if active {
+        on_accent_ink(accent)
+    } else {
+        tok.fg
+    };
+    let ic_b = as_brush(&make_brush(dc, ic_col)?)?;
+    draw_catalog_icon(dc, factory, icon_key, cx - 8.0, cy - 8.0, 16.0, &ic_b);
+
+    let fg = as_brush(&make_brush(dc, tok.fg)?)?;
+    let muted = as_brush(&make_brush(dc, tok.fg_muted)?)?;
+    let tx_r = rect.x + main_w - 4.0;
+    text.draw_text(
+        dc,
+        title,
+        D2D_RECT_F {
+            left: rect.x + 56.0,
+            top: cy - 17.0,
+            right: tx_r,
+            bottom: cy + 1.0,
+        },
+        &fg,
+        TextStyle {
+            family: DEFAULT_FONT_FAMILY,
+            size_dip: FONT_BODY + 0.5,
+            semibold: true,
+            centered: false,
+        },
+    )?;
+    text.draw_text(
+        dc,
+        subtitle,
+        D2D_RECT_F {
+            left: rect.x + 56.0,
+            top: cy + 1.0,
+            right: tx_r,
+            bottom: cy + 17.0,
+        },
+        &muted,
+        TextStyle {
+            family: DEFAULT_FONT_FAMILY,
+            size_dip: FONT_CAPTION,
+            semibold: false,
+            centered: false,
+        },
+    )?;
+    Ok((main_r, more_r))
+}
+
+/// v4 compact quick toggle tile (`64 DIP` tall, `15 DIP` radius, solid vibrant accent when ON).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_v4_small_tile(
+    dc: &ID2D1DeviceContext,
+    factory: &ID2D1Factory1,
+    text: &mut TextRenderer,
+    rect: Rect,
+    icon_key: &str,
+    label: &str,
+    active: bool,
+    accent: Rgba,
+    hovered: bool,
+    tok: &SemanticTokens,
+) -> Result<()> {
+    let r = 15.0;
+    let ink_col = if active {
+        let fill_col = if hovered {
+            Rgba::new(
+                accent.r.saturating_add(14),
+                accent.g.saturating_add(14),
+                accent.b.saturating_add(14),
+                255,
+            )
+        } else {
+            accent
+        };
+        let fb = make_brush(dc, fill_col)?;
+        fill_rr(dc, rect, r, &fb);
+        on_accent_ink(fill_col)
+    } else {
+        draw_bento_card(dc, rect, r, false, hovered, tok)?;
+        tok.fg
+    };
+    let ic_b = as_brush(&make_brush(dc, ink_col)?)?;
+    draw_catalog_icon(
+        dc,
+        factory,
+        icon_key,
+        rect.x + (rect.w - 17.0) * 0.5,
+        rect.y + 13.0,
+        17.0,
+        &ic_b,
+    );
+    let lbl_col = if active {
+        ink_col
+    } else if hovered {
+        tok.fg
+    } else {
+        tok.fg_muted
+    };
+    let lbl_b = as_brush(&make_brush(dc, lbl_col)?)?;
+    text.draw_text(
+        dc,
+        label,
+        D2D_RECT_F {
+            left: rect.x + 2.0,
+            top: rect.bottom() - 25.0,
+            right: rect.right() - 2.0,
+            bottom: rect.bottom() - 7.0,
+        },
+        &lbl_b,
+        TextStyle {
+            family: DEFAULT_FONT_FAMILY,
+            size_dip: FONT_CAPTION - 0.5,
+            semibold: active,
+            centered: true,
+        },
+    )?;
+    Ok(())
+}
+
+/// v4 thick accent capsule slider (`38 DIP` tall, `r=19`) with embedded left icon and split-clipped
+/// percentage label that flips color cleanly right as the fill bar crosses it!
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_v4_slider(
+    dc: &ID2D1DeviceContext,
+    factory: &ID2D1Factory1,
+    text: &mut TextRenderer,
+    rect: Rect,
+    ratio: f32,
+    icon_key: &str,
+    label: &str,
+    enabled: bool,
+    tok: &SemanticTokens,
+) -> Result<Rect> {
+    let r = rect.h * 0.5;
+    let clamped = ratio.clamp(0.0, 1.0);
+    let track_col = if tok.is_dark {
+        Rgba::new(255, 255, 255, if enabled { 28 } else { 15 })
+    } else {
+        Rgba::new(0, 0, 0, if enabled { 22 } else { 12 })
+    };
+    let track_b = make_brush(dc, track_col)?;
+    fill_rr(dc, rect, r, &track_b);
+
+    let fill_w = (rect.h + (rect.w - rect.h) * clamped).max(rect.h).min(rect.w);
+    let fill_col = if !enabled {
+        if tok.is_dark {
+            Rgba::new(255, 255, 255, 42)
+        } else {
+            Rgba::new(0, 0, 0, 28)
+        }
+    } else {
+        tok.accent
+    };
+    let fill_b = make_brush(dc, fill_col)?;
+    let filled = Rect::new(rect.x, rect.y, fill_w, rect.h);
+    fill_rr(dc, filled, r, &fill_b);
+
+    let icon_col = if !enabled {
+        tok.fg_muted
+    } else {
+        on_accent_ink(fill_col)
+    };
+    let icon_b = as_brush(&make_brush(dc, icon_col)?)?;
+    let ic_sz = (rect.h * 0.44).clamp(13.0, 17.0);
+    draw_catalog_icon(
+        dc,
+        factory,
+        icon_key,
+        rect.x + (rect.h - ic_sz) * 0.5,
+        rect.y + (rect.h - ic_sz) * 0.5,
+        ic_sz,
+        &icon_b,
+    );
+
+    // Split-clipped percentage readout (matches `infinity-v4::views::quick::level`).
+    let lbl_style = TextStyle {
+        family: DEFAULT_FONT_FAMILY,
+        size_dip: FONT_BODY - 0.5,
+        semibold: true,
+        centered: false,
+    };
+    let tw = text.measure_width(label, lbl_style);
+    let tx_r = rect.right() - 14.0;
+    let tx_l = (tx_r - tw - 4.0).max(rect.x + rect.h);
+    let lbl_d2d = D2D_RECT_F {
+        left: tx_l,
+        top: rect.y,
+        right: tx_r,
+        bottom: rect.bottom(),
+    };
+    let rest_r = Rect::new(rect.x + fill_w, rect.y, (rect.w - fill_w).max(0.0), rect.h);
+    let ink_on = as_brush(&make_brush(dc, on_accent_ink(fill_col))?)?;
+    let ink_off = as_brush(&make_brush(dc, if enabled { tok.fg } else { tok.fg_muted })?)?;
+    if filled.w > 0.5 {
+        let _ = crate::render::d2d_helpers::with_axis_clip(dc, filled, |dc| {
+            text.draw_text(dc, label, lbl_d2d, &ink_on, lbl_style)
+        });
+    }
+    if rest_r.w > 0.5 {
+        let _ = crate::render::d2d_helpers::with_axis_clip(dc, rest_r, |dc| {
+            text.draw_text(dc, label, lbl_d2d, &ink_off, lbl_style)
+        });
+    }
+
+    Ok(Rect::new(rect.x, rect.y, rect.h, rect.h))
 }
 
 /// Draws thick flat capsule slider (`28 px` tall, `r=14`) with embedded icon on the left.

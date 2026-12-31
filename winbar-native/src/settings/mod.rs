@@ -15,16 +15,15 @@ use crate::config::schema::{ACTIVE_WIDGET_IDS, LAYOUT_PRESETS, WinBarConfig};
 use crate::config::storage::atomic_write_text;
 use crate::render::glass::Rgba;
 
-/// All 7 clean, honest Settings navigation pages (zero dead cards, zero duplicates).
+/// All 5 clean, concise Settings navigation pages (zero dead cards, zero duplicates).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SettingsPage {
     #[default]
     General,
     Appearance,
+    Taskbar,
     MenuBar,
-    Music,
-    Calendar,
-    Search,
+    Widgets,
     About,
 }
 
@@ -32,31 +31,29 @@ impl SettingsPage {
     pub const PRIMARY: &'static [Self] = &[
         Self::General,
         Self::Appearance,
+        Self::Taskbar,
         Self::MenuBar,
-        Self::Music,
-        Self::Calendar,
-        Self::Search,
+        Self::Widgets,
     ];
     pub const SYSTEM: &'static [Self] = &[Self::About];
 
     pub const ALL: &'static [Self] = &[
         Self::General,
         Self::Appearance,
+        Self::Taskbar,
         Self::MenuBar,
-        Self::Music,
-        Self::Calendar,
-        Self::Search,
+        Self::Widgets,
         Self::About,
     ];
 
     pub fn parse(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "general" | "taskbar" | "notifications" | "notif" | "toasts" => Self::General,
+            "general" | "notifications" | "notif" | "toasts" => Self::General,
             "appearance" => Self::Appearance,
+            "taskbar" => Self::General, // Temporarily disabled in Settings (planned for future release).
             "menubar" | "menu_bar" | "layout" | "widgets" => Self::MenuBar,
-            "music" | "media" => Self::Music,
-            "calendar" | "datetime" | "date_time" | "date" | "clock" => Self::Calendar,
-            "search" | "clipboard" | "spotlight" => Self::Search,
+            "music" | "media" | "calendar" | "datetime" | "date_time" | "date" | "clock"
+            | "search" | "clipboard" | "spotlight" | "features" => Self::Widgets,
             "updates" | "about" | "data" => Self::About,
             _ => Self::General,
         }
@@ -66,22 +63,20 @@ impl SettingsPage {
         match self {
             Self::General => "General",
             Self::Appearance => "Appearance",
+            Self::Taskbar => "Taskbar",
             Self::MenuBar => "Menu Bar",
-            Self::Music => "Music",
-            Self::Calendar => "Calendar & Status",
-            Self::Search => "Clipboard & Search",
+            Self::Widgets => "Widgets",
             Self::About => "Updates & About",
         }
     }
 
     pub fn subtitle(self) -> &'static str {
         match self {
-            Self::General => "Startup, screen placement, and Windows notifications",
+            Self::General => "Startup, screen placement, and profile greeting",
             Self::Appearance => "Theme mode, accent color, bar style, and motion",
+            Self::Taskbar => "Compact, rounded pill, and cleanup options for the Windows taskbar",
             Self::MenuBar => "Arrange and toggle widgets on the desktop top bar",
-            Self::Music => "Now Playing pill style, animations, and local music folders",
-            Self::Calendar => "Clock format, battery percentage, and weather temperature unit",
-            Self::Search => "Clipboard capture, Spotlight shortcut, and search sources",
+            Self::Widgets => "Music, clock, status, clipboard, and Spotlight",
             Self::About => "Signed updates, maintenance, backups, and version info",
         }
     }
@@ -90,10 +85,9 @@ impl SettingsPage {
         match self {
             Self::General => "settings",
             Self::Appearance => "palette",
-            Self::MenuBar => "widgets_icon",
-            Self::Music => "music_note",
-            Self::Calendar => "clock",
-            Self::Search => "clipboard",
+            Self::Taskbar => "app_window",
+            Self::MenuBar => "layout_icon",
+            Self::Widgets => "widgets_icon",
             Self::About => "info",
         }
     }
@@ -103,10 +97,9 @@ impl SettingsPage {
         match self {
             Self::General => Rgba::new(0x22, 0xD3, 0xEE, 255),
             Self::Appearance => Rgba::new(0xA7, 0x8B, 0xFA, 255),
+            Self::Taskbar => Rgba::new(0xFB, 0x92, 0x3C, 255),
             Self::MenuBar => Rgba::new(0x38, 0xBD, 0xF8, 255),
-            Self::Music => Rgba::new(0xF4, 0x72, 0xB6, 255),
-            Self::Calendar => Rgba::new(0xFB, 0xBF, 0x24, 255),
-            Self::Search => Rgba::new(0x34, 0xD3, 0x99, 255),
+            Self::Widgets => Rgba::new(0x34, 0xD3, 0x99, 255),
             Self::About => Rgba::new(0x9C, 0xA3, 0xAF, 255),
         }
     }
@@ -114,22 +107,19 @@ impl SettingsPage {
     pub fn search_keywords(self) -> &'static str {
         match self {
             Self::General => {
-                "general startup login start with windows reserve top screen space appbar hide in fullscreen monitor screen notifications privacy banner banners popup"
+                "general startup login start with windows reserve top screen space appbar hide in fullscreen monitor screen profile name greeting"
             }
             Self::Appearance => {
                 "appearance color mode theme dark light auto accent color bar style docked floating islands motion expressive crisp reduced popup backdrop blur reactive media tint dimensions glass bar height item spacing surface opacity blur strength corner radius theme presets"
             }
+            Self::Taskbar => {
+                "taskbar windows hide tray wifi sound clock date search box task view widgets alignment center left combine labels small compact rounded pill autofit radius padding restore reset"
+            }
             Self::MenuBar => {
                 "menu bar widgets layout preset left right off drag order tools screenshot clipboard timer notes active app weather control center clock reset layout undo"
             }
-            Self::Music => {
-                "music media now playing style preview controls compact full album art equalizer vinyl spin scroll long song titles scroll wheel action volume skip local music library folder"
-            }
-            Self::Calendar => {
-                "calendar status indicators date time clock 24-hour weekday seconds battery percentage weather unit celsius fahrenheit"
-            }
-            Self::Search => {
-                "clipboard history capture dpapi spotlight search shortcut hotkey alt space ctrl space file search math unit currency conversions recents"
+            Self::Widgets => {
+                "music media now playing style preview controls compact full album art equalizer vinyl spin scroll long song titles scroll wheel action volume skip local music library folder calendar status indicators date time clock 24-hour weekday seconds battery percentage weather unit celsius fahrenheit clipboard history capture dpapi spotlight search shortcut hotkey alt space ctrl space file search math unit currency conversions recents"
             }
             Self::About => {
                 "updates github release version auto-check startup maintenance backup create backup restore backup import logs folder config folder diagnostics memory restore defaults undo reset"
@@ -162,6 +152,7 @@ pub enum SearchFocus {
     None,
     Sidebar,
     Widgets,
+    ProfileName,
 }
 
 /// Active drag-and-drop operation for reordering Menu Bar widgets.
@@ -872,7 +863,6 @@ pub fn widget_description(id: &str) -> &'static str {
         "notes" => "Multi-note scratchpad & file drop shelf",
         "weather" => "Cached forecast & °C/°F unit",
         "search" => "Apps, math, units & commands",
-        "notifications" => "Bell icon, toast banner & DND center",
         "control_center" => "Wi-Fi, BT, audio, brightness & battery",
         "clock" => "Always centered clock & 6×7 calendar",
         _ => "",
@@ -972,7 +962,7 @@ mod tests {
         assert_eq!(st.config.layout.right[0], "media");
         let (l, r, o) = st.grouped_widgets();
         assert_eq!(l.len() + r.len() + o.len(), st.visible_total_count());
-        assert_eq!(st.visible_total_count(), 10);
+        assert_eq!(st.visible_total_count(), 9);
     }
 
     #[test]
@@ -991,7 +981,7 @@ mod tests {
     #[test]
     fn unified_list_always_exposes_all_10_grouped_widgets_and_saves_atomically() {
         let mut st = SettingsState::default();
-        assert_eq!(st.unified_widgets().len(), 10);
+        assert_eq!(st.unified_widgets().len(), 9);
         let p = std::env::temp_dir()
             .join(format!("winbar_v3_settings_test_{}", std::process::id()))
             .join("config.json");
@@ -1036,6 +1026,8 @@ mod tests {
     #[test]
     fn legacy_widgets_alias_routes_to_menubar() {
         assert_eq!(SettingsPage::parse("widgets"), SettingsPage::MenuBar);
-        assert_eq!(SettingsPage::parse("music"), SettingsPage::Music);
+        assert_eq!(SettingsPage::parse("music"), SettingsPage::Widgets);
+        assert_eq!(SettingsPage::parse("calendar"), SettingsPage::Widgets);
+        assert_eq!(SettingsPage::parse("search"), SettingsPage::Widgets);
     }
 }

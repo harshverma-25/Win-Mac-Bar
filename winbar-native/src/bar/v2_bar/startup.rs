@@ -127,7 +127,7 @@ pub fn run_winbar(data_dir: std::path::PathBuf, opts: WinBarOptions) -> Result<i
         screen_w_px as u32,
         win_h_px as u32,
         0.0,
-        false,
+        true,
     )?;
     let last_clock = runtime.clock_parts();
     runtime.start_scheduler(hwnd);
@@ -243,6 +243,7 @@ pub fn run_winbar(data_dir: std::path::PathBuf, opts: WinBarOptions) -> Result<i
         anim_frame_interval_ms: 0,
         popup_w_dip: CC_POPUP_W_DIP,
         popup_h_dip: CC_POPUP_H_DIP,
+        popup_anchor_px: None,
         cc_state: initial_cc,
         cc_hits: Vec::new(),
         cc_hovered: None,
@@ -329,13 +330,14 @@ pub fn run_winbar(data_dir: std::path::PathBuf, opts: WinBarOptions) -> Result<i
         notes_hovered: None,
         notes_copied_toast: false,
         tools_hovered: None,
-        notif_state: crate::widgets::notifications::NotificationsState::default(),
-        notif_anim: crate::widgets::notifications_anim::NotificationsAnimState::default(),
-        notif_anim_active: false,
-        toast_hwnd: None,
-        toast_host: None,
-        toast_hovered: false,
-        toast_x_hovered: false,
+        home_panel: crate::widgets::user::HomePanelState::default(),
+        todos: crate::widgets::todos::TodosState::default(),
+        home_hovered: None,
+        home_cursor: crate::ui::CursorKind::Arrow,
+        shot_peek: None,
+        shot_fly: None,
+        focus_prev_dnd: None,
+        suppress_shot_fly_until: None,
         pending_shelf_drag: None,
         notes_edit_hwnd: None,
         widget_weather_cache: None,
@@ -345,9 +347,9 @@ pub fn run_winbar(data_dir: std::path::PathBuf, opts: WinBarOptions) -> Result<i
         settings_hwnd: None,
         last_clock,
     });
+    st.todos = crate::widgets::todos::TodosState::load(&st.runtime.data_dir.join("todos.json"));
     st.init_media_from_config();
     st.spawn_spot_app_index();
-    st.spawn_notif_listener();
     // Dedicated fast MTA SMTC poller (caches session manager once, detects Brave/YouTube Shorts in <=1.5s!).
     {
         let tx = st.media_tx.clone();
@@ -455,6 +457,25 @@ pub fn run_winbar(data_dir: std::path::PathBuf, opts: WinBarOptions) -> Result<i
         st.bar_anim.seed_battery(b.percent);
     }
     st.render_bar()?;
+    if !opts.safe_mode && !opts.disable_tray {
+        let config = st.runtime.config();
+        if config.taskbar_pill_mode
+            || config.taskbar_hide_tray
+            || config.taskbar_hide_clock
+            || config.taskbar_hide_task_view
+            || config.taskbar_hide_widgets
+            || config.taskbar_auto_hide
+            || config.taskbar_search_mode != 3
+            || config.taskbar_alignment != 1
+            || config.taskbar_size != 1
+            || config.taskbar_combine != 0
+        {
+            st.apply_live_taskbar_settings();
+        } else {
+            let _ = crate::taskbar::live::apply_taskbar_pill(false, false, 0, 0);
+            crate::taskbar::live::apply_tray_visibility(false, false);
+        }
+    }
 
     if let Some(ref popup_id) = opts.open_popup {
         let anchor = st

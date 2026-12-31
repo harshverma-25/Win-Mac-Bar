@@ -106,94 +106,98 @@ pub(super) fn draw_general_page(
     }
 
     y += 12.0;
-    y = draw_section_label(dc, text, cx, y, cw, "NOTIFICATIONS", c)?;
-    let (rh, rr) = draw_toggle_card(
+    y = draw_section_label(dc, text, cx, y, cw, "PROFILE GREETING", c)?;
+    let pr = Rect::new(cx, y, cw, 62.0);
+    draw_card_frame(dc, pr, c)?;
+    text.draw_text(
         dc,
-        text,
-        cx,
-        y,
-        cw,
-        "Infinity Bar popup banners",
-        Some("Show floating toast banners independently of notification history"),
-        state.extra_bool("show_notif_banners", true),
-        hovered_action == Some(&SettingsAction::ToggleWinBarBanners),
-        c,
-        tok,
+        "Greeting name",
+        D2D_RECT_F {
+            left: cx + 18.0,
+            top: y + 10.0,
+            right: cx + cw - 260.0,
+            bottom: y + 30.0,
+        },
+        &fg,
+        TextStyle {
+            family: DEFAULT_FONT_FAMILY,
+            size_dip: FONT_SUBHEAD,
+            semibold: true,
+            centered: false,
+        },
+    )?;
+    text.draw_text(
+        dc,
+        "Leave empty to use your Windows account name",
+        D2D_RECT_F {
+            left: cx + 18.0,
+            top: y + 31.0,
+            right: cx + cw - 260.0,
+            bottom: y + 51.0,
+        },
+        &muted,
+        TextStyle {
+            family: DEFAULT_FONT_FAMILY,
+            size_dip: FONT_CAPTION + 0.5,
+            semibold: false,
+            centered: false,
+        },
+    )?;
+    let has_custom = !state.config.user_display_name.is_empty();
+    let clear_w = if has_custom { 64.0 } else { 0.0 };
+    let input_w = 172.0_f32;
+    let input_r = Rect::new(cx + cw - 18.0 - input_w - if has_custom { clear_w + 8.0 } else { 0.0 }, y + 15.0, input_w, 32.0);
+    let focused = state.search_focus == SearchFocus::ProfileName;
+    let ibg = make_brush(dc, if focused { c.control_hover } else { c.control_bg })?;
+    let ibd = make_brush(dc, if focused { c.accent } else { c.control_border })?;
+    fill_rr(dc, input_r, 9.0, &ibg);
+    stroke_rr(dc, input_r, 9.0, &ibd, if focused { 1.3 } else { 0.9 });
+    let env_name = std::env::var("USERNAME").unwrap_or_else(|_| "User".to_owned());
+    let shown = if has_custom {
+        state.config.user_display_name.as_str()
+    } else {
+        env_name.as_str()
+    };
+    text.draw_text(
+        dc,
+        shown,
+        D2D_RECT_F {
+            left: input_r.x + 11.0,
+            top: input_r.y,
+            right: input_r.right() - 10.0,
+            bottom: input_r.bottom(),
+        },
+        if has_custom || focused { &fg } else { &muted },
+        TextStyle {
+            family: DEFAULT_FONT_FAMILY,
+            size_dip: FONT_BODY,
+            semibold: has_custom,
+            centered: false,
+        },
     )?;
     hits.push(SettingsHit {
-        rect: rr,
-        action: SettingsAction::ToggleWinBarBanners,
+        rect: input_r,
+        action: SettingsAction::FocusProfileName,
     });
-    y += rh + gap;
-
-    for (title, sub, btn_lbl, url) in [
-        (
-            "Windows notification access",
-            "Show Windows notifications in Infinity Bar (permission managed in Windows Privacy)",
-            "Open Privacy ↗",
-            "ms-settings:privacy-notifications",
-        ),
-        (
-            "Windows native banners",
-            "Opens Windows Settings to manage native banners for apps shown in Infinity Bar",
-            "Windows Settings ↗",
-            "ms-settings:notifications",
-        ),
-    ] {
-        let r = Rect::new(cx, y, cw, 62.0);
-        draw_card_frame(dc, r, c)?;
-        text.draw_text(
-            dc,
-            title,
-            D2D_RECT_F {
-                left: cx + 18.0,
-                top: y + 10.0,
-                right: cx + cw - 168.0,
-                bottom: y + 30.0,
-            },
-            &fg,
-            TextStyle {
-                family: DEFAULT_FONT_FAMILY,
-                size_dip: FONT_SUBHEAD,
-                semibold: true,
-                centered: false,
-            },
-        )?;
-        text.draw_text(
-            dc,
-            sub,
-            D2D_RECT_F {
-                left: cx + 18.0,
-                top: y + 31.0,
-                right: cx + cw - 168.0,
-                bottom: y + 51.0,
-            },
-            &muted,
-            TextStyle {
-                family: DEFAULT_FONT_FAMILY,
-                size_dip: FONT_CAPTION + 0.5,
-                semibold: false,
-                centered: false,
-            },
-        )?;
-        let br = Rect::new(cx + cw - 154.0, y + 15.0, 136.0, 32.0);
-        let act = SettingsAction::OpenWindowsUrl(url);
+    if has_custom {
+        let clr_r = Rect::new(cx + cw - 18.0 - clear_w, y + 15.0, clear_w, 32.0);
+        let act = SettingsAction::ClearProfileName;
         draw_pill_btn(
             dc,
             text,
-            br,
-            btn_lbl,
+            clr_r,
+            "Reset",
             false,
             false,
             hovered_action == Some(&act),
             c,
         )?;
         hits.push(SettingsHit {
-            rect: br,
+            rect: clr_r,
             action: act,
         });
-        y += r.h + gap;
     }
+    y += pr.h + gap;
 
     y += 12.0;
     y = draw_section_label(dc, text, cx, y, cw, "KEYBOARD SHORTCUTS", c)?;

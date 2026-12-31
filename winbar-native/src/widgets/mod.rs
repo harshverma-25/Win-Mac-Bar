@@ -10,9 +10,6 @@ pub mod clock;
 pub mod clock_anim;
 pub mod dpapi;
 pub mod notes;
-pub mod notifications;
-pub mod notifications_anim;
-pub mod notifications_winrt;
 pub mod render;
 pub mod screenshot;
 pub mod shelf;
@@ -20,6 +17,7 @@ pub mod sys_stats;
 pub mod sys_stats_anim;
 pub mod timer;
 pub mod timer_anim;
+pub mod todos;
 pub mod user;
 pub mod weather;
 pub mod weather_anim;
@@ -38,7 +36,7 @@ mod tests {
 
     #[test]
     fn all_twelve_active_widgets_are_implemented_and_removed_ones_stay_excluded() {
-        assert_eq!(ACTIVE_WIDGET_IDS.len(), 13);
+        assert_eq!(ACTIVE_WIDGET_IDS.len(), 12);
         for id in ACTIVE_WIDGET_IDS {
             assert!(is_implemented_widget(id), "missing widget: {id}");
         }

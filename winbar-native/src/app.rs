@@ -14,7 +14,7 @@ use crate::events::AppEvent;
 pub const DEV_MUTEX_NAME: &str = "WinBar_V3_Dev_Mutex";
 
 /// Isolated development data directory name under the user profile.
-pub const DEV_DATA_DIR_NAME: &str = ".winbar-v3-dev";
+pub use ib_core::service::DEV_DATA_DIR_NAME;
 
 /// Resolves the isolated development data directory (`%USERPROFILE%\.winbar-v3-dev`).
 pub fn resolve_dev_data_dir() -> PathBuf {

@@ -108,7 +108,9 @@ pub struct WidgetPreviewBundle {
     pub weather: Option<WeatherCache>,
     pub weather_unit: WeatherUnit,
     pub weather_ui: WeatherUiState,
-    pub notifications: crate::widgets::notifications::NotificationsState,
+    pub todos: crate::widgets::todos::TodosState,
+    pub home: crate::widgets::user::HomePanelState,
+    pub home_hovered: Option<WidgetAction>,
 }
 
 /// Interactive button hit actions returned by the 9 widget popups.
@@ -168,14 +170,25 @@ pub enum WidgetAction {
     UserShutdown,
     UserInstallUpdate,
     UserCheckUpdate,
+    HomeTab(crate::widgets::user::HomeTab),
+    HomeStartFocus,
+    HomeStartTimer(u64),
+    HomeTimerBumpMin,
+    HomeCopyClip(u64),
+    HomePreviewClip(u64),
+    HomeClosePreview,
+    HomeDragClip(u64),
+    HomePinClip(u64),
+    HomeOpenClip(u64),
+    HomeDeleteClip(u64),
+    HomeOpenAllClipboard,
+    HomeClearStash,
+    HomeTodoToggle(u64),
+    HomeTodoDelete(u64),
+    HomeFocusTodoInput,
+    HomeAddTodoSubmit,
+    HomeClearDoneTodos,
     OpenTool(&'static str),
-    NotifToggleDnd,
-    NotifDismiss(u32),
-    NotifClearAll,
-    NotifOpen(u32),
-    NotifOpenPrivacySettings,
-    NotifOpenBannerSettings,
-    NotifRetryAccess,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -197,18 +210,8 @@ pub fn draw_widget_popup(
 ) -> Result<Vec<WidgetHit>> {
     let mut hits = Vec::new();
     match bundle.widget_id.as_str() {
-        "user" => draw_user(dc, factory, text, lw, lh, &bundle.user, tok, &mut hits)?,
+        "user" => draw_home_panel(dc, factory, text, lw, lh, bundle, tok, &mut hits)?,
         "tools" => draw_tools_hub(dc, factory, text, lw, lh, bundle, tok, &mut hits)?,
-        "notifications" => draw_notifications(
-            dc,
-            factory,
-            text,
-            lw,
-            lh,
-            &bundle.notifications,
-            tok,
-            &mut hits,
-        )?,
         "active_app" => draw_active_app(
             dc,
             factory,
@@ -432,19 +435,16 @@ pub mod utility;
 pub mod weather_icons;
 
 use calendar::draw_calendar;
-use system::{draw_active_app, draw_sys_stats, draw_user};
+use system::{draw_active_app, draw_home_panel, draw_sys_stats};
 use utility::{draw_clipboard, draw_notes, draw_screenshot, draw_timer, draw_weather};
 mod active_app_popup;
 mod clipboard_popup;
 mod notes_shelf_popup;
-mod notif_popup;
 mod screenshot_popup;
 mod sys_stats_popup;
 mod timer_popup;
-pub mod toast_banner;
 mod tools_popup;
 pub mod user_popup;
 mod weather_icons_scenic;
 mod weather_popup;
-use notif_popup::draw_notifications;
 use tools_popup::draw_tools_hub;

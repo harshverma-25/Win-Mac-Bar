@@ -14,7 +14,33 @@ impl UnifiedBarState {
 
     pub(super) fn widget_width(&mut self, wid: &str) -> f32 {
         match wid {
-            "user" => 28.0,
+            "user" => {
+                // Screenshot 2.8 s peek pill takes priority.
+                if let Some(ref peek) = self.shot_peek
+                    && !peek.waiting_for_fly
+                {
+                    return 134.0;
+                }
+                let style = TextStyle {
+                    family: DEFAULT_FONT_FAMILY,
+                    size_dip: FONT_BODY,
+                    semibold: true,
+                    centered: false,
+                };
+                if self.widget_timer.status != crate::widgets::timer::TimerStatus::Idle {
+                    let lbl = "25:00";
+                    let tw = self.text.measure_width(lbl, style);
+                    return (32.0 + tw + 12.0).clamp(76.0, 96.0);
+                }
+                let lt = unsafe { GetLocalTime() };
+                let name = crate::widgets::user::effective_display_name(
+                    &self.runtime.config().user_display_name,
+                    &self.runtime.user_name,
+                );
+                let greet = crate::widgets::user::greeting_for_hour(lt.wHour, &name);
+                let tw = self.text.measure_width(&greet, style).min(176.0);
+                (30.0 + tw + 12.0).clamp(72.0, 218.0)
+            }
             "active_app" => {
                 let name = self.active_app_short();
                 let style = TextStyle {
@@ -31,15 +57,15 @@ impl UnifiedBarState {
                 let has_session = self.runtime.media.snapshot.has_session
                     || self.runtime.media.snapshot.is_loading;
                 let has_title = has_session && !self.runtime.media.snapshot.title.is_empty();
-                // Mini Frosted Capsule + Idle Wave (~100 DIP) — zero dead Prev/Play/Next buttons!
+                // Sleek v4-style minimal idle capsule (`♪  Music  ılı`).
                 if !has_session {
-                    return 100.0;
+                    return 92.0;
                 }
                 let is_hov = self.hovered == Some("media");
-                let dismiss_extra = if is_hov { 20.0 } else { 0.0 };
+                let dismiss_extra = if is_hov { 18.0 } else { 0.0 };
                 match style {
-                    MediaBarStyle::DynamicIcon => 28.0 + dismiss_extra,
-                    MediaBarStyle::Controls => 104.0 + dismiss_extra,
+                    MediaBarStyle::DynamicIcon => 30.0 + dismiss_extra,
+                    MediaBarStyle::Controls => 106.0 + dismiss_extra,
                     MediaBarStyle::Compact => {
                         if has_title {
                             let shown = crate::ui::layout::elide_text(
@@ -51,18 +77,18 @@ impl UnifiedBarState {
                                 TextStyle {
                                     family: DEFAULT_FONT_FAMILY,
                                     size_dip: FONT_CAPTION + 0.5,
-                                    semibold: false,
+                                    semibold: true,
                                     centered: false,
                                 },
                             );
                             let lead = if self.runtime.config().media_show_art {
-                                28.0
+                                30.0
                             } else {
                                 12.0
                             };
-                            (lead + tw + 80.0 + dismiss_extra).clamp(138.0, 258.0)
+                            (lead + tw + 90.0).clamp(152.0, 260.0)
                         } else {
-                            104.0 + dismiss_extra
+                            108.0 + dismiss_extra
                         }
                     }
                     MediaBarStyle::Full => {
@@ -76,18 +102,18 @@ impl UnifiedBarState {
                                 TextStyle {
                                     family: DEFAULT_FONT_FAMILY,
                                     size_dip: FONT_CAPTION + 0.5,
-                                    semibold: false,
+                                    semibold: true,
                                     centered: false,
                                 },
                             );
                             let lead = if self.runtime.config().media_show_art {
-                                28.0
+                                30.0
                             } else {
                                 12.0
                             };
-                            (lead + tw + 82.0 + dismiss_extra).clamp(168.0, 324.0)
+                            (lead + tw + 94.0).clamp(182.0, 328.0)
                         } else {
-                            124.0 + dismiss_extra
+                            126.0 + dismiss_extra
                         }
                     }
                 }
@@ -140,20 +166,13 @@ impl UnifiedBarState {
                         },
                     )
                 };
-                let sep = if d.is_empty() { 0.0 } else { 16.0 };
-                // 14px mini watchface dial + 6px gap + text + generous horizontal breathing room
-                (20.0 + tw + sep + dw + 30.0).max(114.0)
+                let sep = if d.is_empty() { 0.0 } else { 14.0 };
+                // 14px mini watchface dial + 6px gap + text + crisp symmetrical pill padding
+                (21.0 + tw + sep + dw + 22.0).max(108.0)
             }
             "weather" => {
                 if self.widget_weather_cache.is_some() {
                     64.0
-                } else {
-                    30.0
-                }
-            }
-            "notifications" => {
-                if self.notif_state.badge_label().is_some() {
-                    36.0
                 } else {
                     30.0
                 }
@@ -198,13 +217,11 @@ impl UnifiedBarState {
         let cfg_blur = self.runtime.config().blur_strength;
         let cfg_radius = self.runtime.config().corner_radius;
         let cfg_corner_style = self.runtime.config().corner_style;
-        let blur_active = !tok.high_contrast && self.transparency_on && cfg_blur > 0;
-        let glass = resolve_glass_for_tokens(
-            if blur_active {
-                GlassMaterial::Frosted
-            } else {
-                GlassMaterial::Solid
-            },
+        let cfg_glass_bg = self.runtime.config().glass_background;
+        let cfg_glass_tint = self.runtime.config().glass_tint;
+        let glass = crate::render::glass::resolve_glass_for_config(
+            cfg_glass_bg,
+            cfg_glass_tint,
             &tok,
             cfg_opacity,
             cfg_blur,
@@ -284,19 +301,9 @@ impl UnifiedBarState {
                 }
             }
         };
-        let blur_rgb = crate::render::glass::acrylic_tint_rgb(tok.bar_bg_rgb, tok.is_dark);
-        let eff_acrylic_alpha =
-            crate::render::glass::acrylic_tint_alpha(cfg_opacity, cfg_blur, tok.is_dark);
-        if blur_active {
-            crate::render::win32_blur::apply_window_acrylic(
-                self.bar_hwnd,
-                blur_rgb,
-                eff_acrylic_alpha,
-                cfg_blur,
-            );
-        } else {
-            crate::render::win32_blur::clear_window_blur(self.bar_hwnd);
-        }
+        let blur_rgb = (glass.tint.r, glass.tint.g, glass.tint.b);
+        // Vibrant Composition `HostBackdropBrush` + `DWMWA_USE_HOSTBACKDROPBRUSH` owns blur+saturation.
+        // Do NOT call `clear_window_blur` here — `ACCENT_DISABLED` kills `HostBackdropBrush` on Win11 26H2!
         match geom.style {
             BarStyle::Docked => {
                 crate::render::win32_blur::apply_window_corner_preference(self.bar_hwnd, 4.0);
@@ -305,6 +312,7 @@ impl UnifiedBarState {
             }
             BarStyle::Floating => {
                 crate::render::win32_blur::apply_window_corner_preference(self.bar_hwnd, 0.0);
+                crate::render::win32_blur::apply_window_region_rects(self.bar_hwnd, &[]);
                 let r = Rect::new(
                     geom.bar_bounds.x,
                     geom.bar_bounds.y + top_pad,
@@ -319,11 +327,11 @@ impl UnifiedBarState {
                     r.h * scale,
                     rad * scale,
                 )];
-                crate::render::win32_blur::apply_window_region_rects(self.bar_hwnd, &regs);
                 self.host.set_backdrop_regions(&regs)?;
             }
             BarStyle::Islands => {
                 crate::render::win32_blur::apply_window_corner_preference(self.bar_hwnd, 0.0);
+                crate::render::win32_blur::apply_window_region_rects(self.bar_hwnd, &[]);
                 let mut regions = Vec::with_capacity(3);
                 for isl in [geom.left_island, geom.center_island, geom.right_island]
                     .into_iter()
@@ -339,7 +347,6 @@ impl UnifiedBarState {
                         rad * scale,
                     ));
                 }
-                crate::render::win32_blur::apply_window_region_rects(self.bar_hwnd, &regions);
                 self.host.set_backdrop_regions(&regions)?;
             }
         }
@@ -363,7 +370,10 @@ impl UnifiedBarState {
             .map(|p| p.mic_active || p.cam_active)
             .unwrap_or(false);
         let user_avatar = self.user_avatar_bytes.clone();
-        let user_spin_t = self.user_spin_t;
+        let _user_spin_t = self.user_spin_t;
+        let user_timer_rem_ms = self
+            .widget_timer
+            .remaining_ms(crate::widgets::timer::monotonic_now_ms());
         let user_has_update = self.available_update.is_some();
         let bar_update_downloading = self.bar_update_downloading;
         let bar_update_progress = self.bar_update_progress;
@@ -386,14 +396,13 @@ impl UnifiedBarState {
         let media_style = self.runtime.config().media_bar_style;
         let media_show_art = self.runtime.config().media_show_art;
         let item_gap = 6.0 + self.runtime.config().item_spacing.clamp(0, 12) as f32;
-        // Single minimal scrim layer (WCA Acrylic provides blur + frost tint).
-        let bar_alpha = if blur_active {
-            let scrim = crate::render::glass::glass_scrim_alpha(cfg_opacity, cfg_blur, tok.is_dark);
-            (scrim * 255.0).round().clamp(10.0, 102.0) as u8
-        } else if tok.high_contrast {
+        // Single rich translucent scrim driven by Glass -> Background + Tint across Bar & Islands.
+        let bar_alpha = if tok.high_contrast {
             255
         } else {
-            240
+            let scrim =
+                crate::render::glass::glass_tint_alpha(cfg_glass_tint, glass.effective, tok.is_dark);
+            (scrim * 255.0).round().clamp(32.0, 255.0) as u8
         };
         let media_has_session = self.runtime.media.snapshot.has_session;
         let media_title_owned = self.runtime.media.snapshot.title.clone();
@@ -417,6 +426,12 @@ impl UnifiedBarState {
         let media_progress = self.runtime.media.snapshot.progress_ratio();
         let media_has_dur = self.runtime.media.snapshot.duration_sec > 0.0;
         let media_sub_hover = self.runtime.media.anim.bar_sub_hover;
+        let media_bar_hover_t = self.runtime.media.anim.bar_hover_t.clamp(0.0, 1.0);
+        let media_pill_waves = self.runtime.media.anim.pill_wave_bars;
+        let media_beat_pulse = self.runtime.media.anim.beat_pulse.clamp(0.0, 1.0);
+        let media_is_buffering =
+            self.runtime.media.snapshot.is_loading || self.runtime.media.is_buffering;
+        let media_buffer_spin = self.runtime.media.anim.buffer_spin_deg;
         let media_nudge_x = self.runtime.media.anim.bar_nudge_x;
         let media_play_scale = self.runtime.media.anim.play_press_scale;
         let media_wheel_pulse = self.runtime.media.anim.wheel_pulse;
@@ -429,19 +444,55 @@ impl UnifiedBarState {
             let fg = as_brush(&make_brush(dc, tok.fg)?)?;
             let muted = as_brush(&make_brush(dc, tok.fg_muted)?)?;
             let accent = as_brush(&make_brush(dc, tok.accent)?)?;
+            let bar_tint_top = glass.tint_top;
+            let bar_tint_bot = glass.tint_bot;
+            let rim_top = glass.rim_top;
+            let rim_bot = glass.rim_bot;
+            let use_wall = glass.use_wallpaper_backdrop;
+            let mut bar_win_rect = windows::Win32::Foundation::RECT::default();
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(
+                    self.bar_hwnd,
+                    &mut bar_win_rect,
+                );
+            }
+            let mon_bounds = self.monitor_bounds;
             let bar_bg = make_brush(dc, Rgba::new(blur_rgb.0, blur_rgb.1, blur_rgb.2, bar_alpha))?;
             let border = make_brush(
                 dc,
                 if tok.high_contrast {
                     tok.bar_border
-                } else if tok.is_dark {
-                    Rgba::new(255, 255, 255, 22)
                 } else {
-                    Rgba::new(0, 0, 0, 18)
+                    rim_top
                 },
             )?;
+            let draw_glass_surface = |dc: &ID2D1DeviceContext, r: Rect, rad: f32, rim_accent: bool| {
+                if use_wall {
+                    crate::render::wallpaper_backdrop::draw_wallpaper_slice(
+                        dc,
+                        &factory,
+                        r,
+                        rad,
+                        bar_win_rect,
+                        mon_bounds,
+                    );
+                }
+                Self::fill_vgrad_rr(dc, r, rad, bar_tint_top, bar_tint_bot);
+                if rim_accent {
+                    let b = make_brush(dc, Rgba::new(tok.accent.r, tok.accent.g, tok.accent.b, 130));
+                    if let Ok(b) = b {
+                        stroke_rr(dc, r, (rad - 0.5).max(0.0), &b, 1.0);
+                    }
+                } else if tok.high_contrast {
+                    stroke_rr(dc, r, (rad - 0.5).max(0.0), &border, 1.0);
+                } else {
+                    Self::stroke_vgrad_rr(dc, r, (rad - 0.5).max(0.0), rim_top, rim_bot, 1.0);
+                }
+            };
+            let _ = &bar_bg;
             let island_border_accent =
                 make_brush(dc, Rgba::new(tok.accent.r, tok.accent.g, tok.accent.b, 130))?;
+            let _ = &island_border_accent;
             let active_bg = make_brush(
                 dc,
                 Rgba::new(
@@ -469,42 +520,28 @@ impl UnifiedBarState {
                 BarStyle::Docked => {
                     let r = Rect::new(0.0, 0.0, geom.bar_bounds.w, geom.bar_bounds.h);
                     let dock_rad = 4.0;
-                    fill_rr(dc, r, dock_rad, &bar_bg);
-                    stroke_rr(dc, r, (dock_rad - 0.5).max(0.0), &border, 1.0);
+                    draw_glass_surface(dc, r, dock_rad, false);
                 }
                 BarStyle::Floating => {
                     let r = shift(geom.bar_bounds);
                     let rad = pill_radius_for(r.h);
-                    let border_rad = (rad - 0.5).max(0.0);
-                    fill_rr(dc, r, rad, &bar_bg);
-                    draw_specular_top_edge(dc, r.x, r.y + 0.75, r.w, rad, glass.specular_top);
-                    stroke_rr(dc, r, border_rad, &border, 1.0);
+                    draw_glass_surface(dc, r, rad, false);
                 }
                 BarStyle::Islands => {
                     if let Some(li) = geom.left_island {
                         let r = shift(li);
                         let rad = pill_radius_for(r.h);
-                        let border_rad = (rad - 0.5).max(0.0);
-                        fill_rr(dc, r, rad, &bar_bg);
-                        draw_specular_top_edge(dc, r.x, r.y + 0.75, r.w, rad, glass.specular_top);
-                        stroke_rr(dc, r, border_rad, &border, 1.0);
+                        draw_glass_surface(dc, r, rad, false);
                     }
                     if let Some(ci) = geom.center_island {
                         let r = shift(ci);
                         let rad = pill_radius_for(r.h);
-                        let border_rad = (rad - 0.5).max(0.0);
-                        fill_rr(dc, r, rad, &bar_bg);
-                        draw_specular_top_edge(dc, r.x, r.y + 0.75, r.w, rad, glass.specular_top);
-                        // Authentic V2 Islands center clock accent hairline ring.
-                        stroke_rr(dc, r, border_rad, &island_border_accent, 1.0);
+                        draw_glass_surface(dc, r, rad, true);
                     }
                     if let Some(ri) = geom.right_island {
                         let r = shift(ri);
                         let rad = pill_radius_for(r.h);
-                        let border_rad = (rad - 0.5).max(0.0);
-                        fill_rr(dc, r, rad, &bar_bg);
-                        draw_specular_top_edge(dc, r.x, r.y + 0.75, r.w, rad, glass.specular_top);
-                        stroke_rr(dc, r, border_rad, &border, 1.0);
+                        draw_glass_surface(dc, r, rad, false);
                     }
                 }
             }
@@ -523,161 +560,289 @@ impl UnifiedBarState {
                 let timer_pill_mode =
                     wid == "timer" && self.widget_timer.status != crate::widgets::timer::TimerStatus::Idle;
                 let weather_pill_mode = wid == "weather";
-                if (is_open || is_hov) && wid != "media" && !timer_pill_mode && !weather_pill_mode {
+                if wid != "media" && wid != "user" && !timer_pill_mode && !weather_pill_mode {
                     let hi = Rect::new(rect.x, pill_y, rect.w, pill_h);
+                    let rest_bg = make_brush(dc, tok.control_bg)?;
+                    let rest_bd = make_brush(dc, tok.border_subtle)?;
                     fill_rr(
                         dc,
                         hi,
                         pill_h * 0.5,
-                        if is_open { &active_bg } else { &hover_bg },
+                        if is_open {
+                            &active_bg
+                        } else if is_hov {
+                            &hover_bg
+                        } else {
+                            &rest_bg
+                        },
                     );
-                    if is_open {
-                        stroke_rr(dc, hi, pill_h * 0.5, &active_bd, 1.0);
-                    }
+                    stroke_rr(
+                        dc,
+                        hi,
+                        pill_h * 0.5,
+                        if is_open { &active_bd } else { &rest_bd },
+                        if is_open { 1.0 } else { 0.9 },
+                    );
                 }
                 let cy = rect.y + rect.h * 0.5;
                 match wid {
                     "user" => {
-                        let av_cx = rect.x + rect.w * 0.5;
-                        let av_r = (pill_h * 0.44).clamp(9.0, 11.0);
-                        let drew_photo = user_avatar.as_deref().is_some_and(|b| {
-                            crate::widgets::render::user_popup::draw_circular_avatar(
+                        let pill = Rect::new(rect.x, pill_y, rect.w, pill_h);
+                        let pbg = make_brush(
+                            dc,
+                            if is_open {
+                                Rgba::new(
+                                    tok.accent.r,
+                                    tok.accent.g,
+                                    tok.accent.b,
+                                    if tok.is_dark { 46 } else { 30 },
+                                )
+                            } else if is_hov {
+                                tok.control_hover
+                            } else {
+                                tok.control_bg
+                            },
+                        )?;
+                        let pbd = make_brush(
+                            dc,
+                            if is_open {
+                                Rgba::new(tok.accent.r, tok.accent.g, tok.accent.b, 152)
+                            } else {
+                                tok.border_subtle
+                            },
+                        )?;
+                        fill_rr(dc, pill, pill.h * 0.5, &pbg);
+                        stroke_rr(dc, pill, pill.h * 0.5, &pbd, 0.9);
+
+                        if let Some(ref peek) = self.shot_peek
+                            && !peek.waiting_for_fly
+                        {
+                            // ── 2.8 s Screenshot Peek inside `"user"` pill! ──
+                            let asc = peek.arrive_scale();
+                            let tw = 26.0 * asc;
+                            let th = 18.0 * asc;
+                            let tr = Rect::new(
+                                pill.x + 6.0 + (26.0 - tw) * 0.5,
+                                cy - th * 0.5,
+                                tw,
+                                th,
+                            );
+                            if let Some(bmp) = crate::media::art::get_or_decode_bitmap(
                                 dc,
-                                &factory,
-                                "win-user-avatar",
-                                b,
-                                av_cx,
-                                cy,
-                                av_r,
-                            )
-                        });
-                        if !drew_photo {
-                            let av_bg = make_brush(
+                                &peek.cache_key,
+                                &peek.image_bytes,
+                            ) {
+                                crate::media::art::draw_rounded_bitmap(dc, &bmp, tr, 5.0);
+                            } else {
+                                let pb = make_brush(dc, tok.accent)?;
+                                fill_rr(dc, tr, 5.0, &pb);
+                            }
+                            let rim = make_brush(dc, Rgba::new(255, 255, 255, 78))?;
+                            stroke_rr(dc, tr, 5.0, &rim, 0.8);
+                            text.draw_text(
+                                dc,
+                                "Screenshot",
+                                D2D_RECT_F {
+                                    left: pill.x + 39.0,
+                                    top: pill.y,
+                                    right: pill.right() - 8.0,
+                                    bottom: pill.bottom(),
+                                },
+                                &fg,
+                                TextStyle {
+                                    family: DEFAULT_FONT_FAMILY,
+                                    size_dip: FONT_CAPTION + 0.5,
+                                    semibold: true,
+                                    centered: false,
+                                },
+                            )?;
+                            // Shrinking bottom countdown hairline.
+                            let inset = pill.h * 0.5;
+                            let bw = (pill.w - inset * 2.0).max(0.0);
+                            if bw > 12.0 {
+                                let pb = make_brush(dc, tok.accent)?;
+                                fill_rr(
+                                    dc,
+                                    Rect::new(
+                                        pill.x + inset,
+                                        pill.bottom() - 2.6,
+                                        bw * peek.progress_ratio(),
+                                        1.8,
+                                    ),
+                                    0.9,
+                                    &pb,
+                                );
+                            }
+                        } else {
+                            // ── Avatar + Greeting (or live Focus ring + countdown!) ──
+                            let av_r = (pill_h * 0.39).clamp(8.5, 10.0);
+                            let av_cx = pill.x + 6.0 + av_r;
+                            let drew_photo = user_avatar.as_deref().is_some_and(|b| {
+                                crate::widgets::render::user_popup::draw_circular_avatar(
+                                    dc,
+                                    &factory,
+                                    "win-user-avatar",
+                                    b,
+                                    av_cx,
+                                    cy,
+                                    av_r,
+                                )
+                            });
+                            if !drew_photo {
+                                let av_bg = make_brush(
+                                    dc,
+                                    Rgba::new(tok.accent.r, tok.accent.g, tok.accent.b, 60),
+                                )?;
+                                unsafe {
+                                    dc.FillEllipse(
+                                        &D2D1_ELLIPSE {
+                                            point: Vector2 { X: av_cx, Y: cy },
+                                            radiusX: av_r,
+                                            radiusY: av_r,
+                                        },
+                                        &av_bg,
+                                    );
+                                }
+                                text.draw_text(
+                                    dc,
+                                    &user_initials,
+                                    D2D_RECT_F {
+                                        left: av_cx - av_r,
+                                        top: cy - av_r,
+                                        right: av_cx + av_r,
+                                        bottom: cy + av_r,
+                                    },
+                                    &fg,
+                                    TextStyle {
+                                        family: DEFAULT_FONT_FAMILY,
+                                        size_dip: 8.5,
+                                        semibold: true,
+                                        centered: true,
+                                    },
+                                )?;
+                            }
+                            let av_bd = make_brush(
                                 dc,
                                 if is_open {
-                                    Rgba::new(tok.accent.r, tok.accent.g, tok.accent.b, 60)
+                                    tok.accent
                                 } else {
-                                    tok.control_bg
+                                    tok.border_strong
                                 },
                             )?;
                             unsafe {
-                                dc.FillEllipse(
+                                dc.DrawEllipse(
                                     &D2D1_ELLIPSE {
                                         point: Vector2 { X: av_cx, Y: cy },
                                         radiusX: av_r,
                                         radiusY: av_r,
                                     },
-                                    &av_bg,
+                                    &av_bd,
+                                    1.0,
+                                    None,
                                 );
                             }
-                            text.draw_text(
-                                dc,
-                                &user_initials,
-                                D2D_RECT_F {
-                                    left: rect.x,
-                                    top: rect.y,
-                                    right: rect.right(),
-                                    bottom: rect.bottom(),
-                                },
-                                &fg,
-                                TextStyle {
-                                    family: DEFAULT_FONT_FAMILY,
-                                    size_dip: 9.5,
-                                    semibold: true,
-                                    centered: true,
-                                },
-                            )?;
-                        }
-                        let av_bd = make_brush(
-                            dc,
-                            if is_open {
-                                tok.accent
+
+                            let timer_active = self.widget_timer.status
+                                != crate::widgets::timer::TimerStatus::Idle;
+                            if timer_active {
+                                let rem_ms = user_timer_rem_ms;
+                                let total_ms = self.widget_timer.total_ms.max(1) as f32;
+                                let prog = (rem_ms as f32 / total_ms).clamp(0.0, 1.0);
+                                let _ = crate::widgets::render::timer_icons::draw_true_arc(
+                                    dc,
+                                    &factory,
+                                    av_cx,
+                                    cy,
+                                    av_r + 1.8,
+                                    -90.0,
+                                    360.0 * prog,
+                                    1.8,
+                                    tok.accent,
+                                );
+                                let rem_s = rem_ms.div_ceil(1000);
+                                let txt = if self.widget_timer.status
+                                    == crate::widgets::timer::TimerStatus::Expired
+                                {
+                                    "Done!".to_owned()
+                                } else {
+                                    format!("{:02}:{:02}", rem_s / 60, rem_s % 60)
+                                };
+                                text.draw_text(
+                                    dc,
+                                    &txt,
+                                    D2D_RECT_F {
+                                        left: av_cx + av_r + 7.0,
+                                        top: pill.y,
+                                        right: pill.right() - 9.0,
+                                        bottom: pill.bottom(),
+                                    },
+                                    &fg,
+                                    TextStyle {
+                                        family: DEFAULT_FONT_FAMILY,
+                                        size_dip: FONT_BODY,
+                                        semibold: true,
+                                        centered: false,
+                                    },
+                                )?;
                             } else {
-                                tok.border_strong
-                            },
-                        )?;
-                        unsafe {
-                            dc.DrawEllipse(
-                                &D2D1_ELLIPSE {
-                                    point: Vector2 { X: av_cx, Y: cy },
-                                    radiusX: av_r,
-                                    radiusY: av_r,
-                                },
-                                &av_bd,
-                                1.1,
-                                None,
-                            );
-                        }
-                        // Smooth 360° spinning accent halo when profile avatar is clicked.
-                        if user_spin_t < 1.0 {
-                            let eased = 1.0 - (1.0 - user_spin_t.clamp(0.0, 1.0)).powi(3);
-                            let angle = -std::f32::consts::FRAC_PI_2
-                                + eased * std::f32::consts::TAU;
-                            let hr = av_r + 2.4;
-                            let sweep = 1.9_f32;
-                            if let Ok(geo) = unsafe { factory.CreatePathGeometry() }
-                                && let Ok(sink) = unsafe { geo.Open() }
-                            {
-                                let start = Vector2 {
-                                    X: av_cx + hr * angle.cos(),
-                                    Y: cy + hr * angle.sin(),
-                                };
-                                let end = Vector2 {
-                                    X: av_cx + hr * (angle + sweep).cos(),
-                                    Y: cy + hr * (angle + sweep).sin(),
-                                };
-                                let spin_b = make_brush(dc, tok.accent)?;
-                                unsafe {
-                                    sink.BeginFigure(
-                                        start,
-                                        windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_BEGIN_HOLLOW,
-                                    );
-                                    sink.AddArc(
-                                        &windows::Win32::Graphics::Direct2D::D2D1_ARC_SEGMENT {
-                                            point: end,
-                                            size: windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_F {
-                                                width: hr,
-                                                height: hr,
-                                            },
-                                            rotationAngle: 0.0,
-                                            sweepDirection: windows::Win32::Graphics::Direct2D::D2D1_SWEEP_DIRECTION_CLOCKWISE,
-                                            arcSize: windows::Win32::Graphics::Direct2D::D2D1_ARC_SIZE_SMALL,
-                                        },
-                                    );
-                                    sink.EndFigure(
-                                        windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_END_OPEN,
-                                    );
-                                    let _ = sink.Close();
-                                    dc.DrawGeometry(&geo, &spin_b, 2.0, None);
-                                }
+                                let lt = unsafe { GetLocalTime() };
+                                let disp_name = crate::widgets::user::effective_display_name(
+                                    &self.runtime.config().user_display_name,
+                                    &self.runtime.user_name,
+                                );
+                                let greet =
+                                    crate::widgets::user::greeting_for_hour(lt.wHour, &disp_name);
+                                text.draw_text(
+                                    dc,
+                                    &greet,
+                                    D2D_RECT_F {
+                                        left: av_cx + av_r + 7.0,
+                                        top: pill.y,
+                                        right: pill.right() - 9.0,
+                                        bottom: pill.bottom(),
+                                    },
+                                    &fg,
+                                    TextStyle {
+                                        family: DEFAULT_FONT_FAMILY,
+                                        size_dip: FONT_BODY,
+                                        semibold: true,
+                                        centered: false,
+                                    },
+                                )?;
                             }
-                        }
-                        // Glowing update badge dot when a newer Infinity Bar release is available.
-                        if user_has_update {
-                            let bx = av_cx + av_r * 0.72;
-                            let by = cy + av_r * 0.72;
-                            let cut_b = make_brush(
-                                dc,
-                                Rgba::new(tok.bar_bg_rgb.0, tok.bar_bg_rgb.1, tok.bar_bg_rgb.2, 240),
-                            )?;
-                            let dot_b = make_brush(dc, Rgba::new(0x34, 0xD3, 0x99, 255))?;
-                            unsafe {
-                                dc.FillEllipse(
-                                    &D2D1_ELLIPSE {
-                                        point: Vector2 { X: bx, Y: by },
-                                        radiusX: 4.2,
-                                        radiusY: 4.2,
-                                    },
-                                    &cut_b,
-                                );
-                                dc.FillEllipse(
-                                    &D2D1_ELLIPSE {
-                                        point: Vector2 { X: bx, Y: by },
-                                        radiusX: 2.9,
-                                        radiusY: 2.9,
-                                    },
-                                    &dot_b,
-                                );
+
+                            // Glowing emerald update dot when a newer Infinity Bar release exists.
+                            if user_has_update {
+                                let bx = av_cx + av_r * 0.72;
+                                let by = cy + av_r * 0.72;
+                                let cut_b = make_brush(
+                                    dc,
+                                    Rgba::new(
+                                        tok.bar_bg_rgb.0,
+                                        tok.bar_bg_rgb.1,
+                                        tok.bar_bg_rgb.2,
+                                        240,
+                                    ),
+                                )?;
+                                let dot_b = make_brush(dc, Rgba::new(0x34, 0xD3, 0x99, 255))?;
+                                unsafe {
+                                    dc.FillEllipse(
+                                        &D2D1_ELLIPSE {
+                                            point: Vector2 { X: bx, Y: by },
+                                            radiusX: 4.0,
+                                            radiusY: 4.0,
+                                        },
+                                        &cut_b,
+                                    );
+                                    dc.FillEllipse(
+                                        &D2D1_ELLIPSE {
+                                            point: Vector2 { X: bx, Y: by },
+                                            radiusX: 2.8,
+                                            radiusY: 2.8,
+                                        },
+                                        &dot_b,
+                                    );
+                                }
                             }
                         }
                     }
@@ -701,69 +866,113 @@ impl UnifiedBarState {
                         )?;
                     }
                     "media" => {
-                        // All 4 V2 media bar modes + spinning vinyl/art + progress arc/strip + marquee + inline hover/press.
+                        // v4-style animated music tray pill:
+                        // - Tinted glass capsule + radial album art glow + bottom progress hairline
+                        // - Idle: compact `♪ Music ılı` capsule with hover lift & breathing waves
+                        // - Active: cover art/vinyl with beat halo + buffering ring + marquee title
+                        //           + live 5-bar tinted waveform smoothly crossfading into Prev/Play/Next/× on hover!
                         let pill = Rect::new(rect.x, pill_y, rect.w, pill_h);
-                        let pbg = make_brush(
-                            dc,
-                            if is_open {
+                        let ht = media_bar_hover_t;
+                        let tint = media_reactive_amb.unwrap_or(tok.accent);
+                        let on_tint = if (0.2126 * tint.r as f32
+                            + 0.7152 * tint.g as f32
+                            + 0.0722 * tint.b as f32)
+                            > 152.0
+                        {
+                            Rgba::new(16, 18, 24, 255)
+                        } else {
+                            Rgba::new(255, 255, 255, 255)
+                        };
+                        let base_bg = if is_open {
+                            Rgba::new(
+                                tint.r,
+                                tint.g,
+                                tint.b,
+                                if tok.is_dark { 46 } else { 30 },
+                            )
+                        } else if ht > 0.02 {
+                            let boost = (ht * if tok.is_dark { 18.0 } else { 24.0 }).round() as u8;
+                            if tok.is_dark {
                                 Rgba::new(
-                                    tok.accent.r,
-                                    tok.accent.g,
-                                    tok.accent.b,
-                                    if tok.is_dark { 40 } else { 26 },
+                                    tok.control_bg.r.saturating_add(boost),
+                                    tok.control_bg.g.saturating_add(boost),
+                                    tok.control_bg.b.saturating_add(boost),
+                                    tok.control_bg.a.saturating_add(boost),
                                 )
-                            } else if is_hov {
-                                tok.control_hover
                             } else {
-                                tok.control_bg
-                            },
-                        )?;
+                                Rgba::new(255, 255, 255, 130u8.saturating_add(boost * 2))
+                            }
+                        } else {
+                            tok.control_bg
+                        };
+                        let pbg = make_brush(dc, base_bg)?;
                         let pbd = make_brush(
                             dc,
                             if is_open {
-                                Rgba::new(tok.accent.r, tok.accent.g, tok.accent.b, 138)
+                                Rgba::new(tint.r, tint.g, tint.b, 155)
                             } else if media_wheel_pulse > 0.02 {
-                                let a = (70.0 + media_wheel_pulse * 120.0).round().clamp(0.0, 220.0) as u8;
-                                Rgba::new(tok.accent.r, tok.accent.g, tok.accent.b, a)
+                                let a = (76.0 + media_wheel_pulse * 130.0).round().clamp(0.0, 228.0) as u8;
+                                Rgba::new(tint.r, tint.g, tint.b, a)
+                            } else if ht > 0.05 && media_has_session {
+                                let a = (28.0 + ht * 86.0).round().clamp(0.0, 140.0) as u8;
+                                Rgba::new(tint.r, tint.g, tint.b, a)
                             } else {
                                 tok.border_subtle
                             },
                         )?;
                         fill_rr(dc, pill, pill.h * 0.5, &pbg);
-                        // Ambient Art Wash: soft radial artwork color bleed across the left 55% of the pill!
+                        // Ambient Art Wash: soft radial artwork glow bleeding gently across the pill!
                         if media_has_session {
-                            let amb = media_reactive_amb.unwrap_or(tok.accent);
+                            let peak = if tok.is_dark {
+                                0.22 + 0.10 * ht + 0.05 * media_beat_pulse
+                            } else {
+                                0.14 + 0.07 * ht + 0.03 * media_beat_pulse
+                            };
+                            draw_pill_radial_wash(dc, &factory, pill, tint, peak);
+                        } else if ht > 0.04 {
                             draw_pill_radial_wash(
                                 dc,
                                 &factory,
                                 pill,
-                                amb,
-                                if tok.is_dark { 0.24 } else { 0.16 },
+                                tok.accent,
+                                (if tok.is_dark { 0.20 } else { 0.12 }) * ht,
                             );
                         }
-                        // Inset hairline bottom progress track + fill cleanly inside pill curve.
+                        // Crisp v4 inset bottom progress hairline cleanly inside pill curve.
                         if media_has_session
                             && media_has_dur
                             && media_progress > 0.005
                             && !matches!(media_style, MediaBarStyle::DynamicIcon)
                         {
-                            let inset = pill.h * 0.55;
+                            let inset = pill.h * 0.52;
                             let bar_w = (pill.w - inset * 2.0).max(0.0);
                             if bar_w > 18.0 {
                                 let track_y = pill.bottom() - 2.6;
-                                let tb = make_brush(dc, Rgba::new(255, 255, 255, if tok.is_dark { 22 } else { 18 }))?;
-                                fill_rr(dc, Rect::new(pill.x + inset, track_y, bar_w, 1.5), 0.75, &tb);
-                                let p_col = media_reactive_amb.unwrap_or(tok.accent);
-                                let pb = make_brush(dc, Rgba::new(p_col.r, p_col.g, p_col.b, 195))?;
+                                let tb = make_brush(
+                                    dc,
+                                    Rgba::new(
+                                        255,
+                                        255,
+                                        255,
+                                        if tok.is_dark { 24 } else { 18 },
+                                    ),
+                                )?;
+                                fill_rr(
+                                    dc,
+                                    Rect::new(pill.x + inset, track_y, bar_w, 1.8),
+                                    0.9,
+                                    &tb,
+                                );
+                                let pb = make_brush(dc, Rgba::new(tint.r, tint.g, tint.b, 220))?;
                                 fill_rr(
                                     dc,
                                     Rect::new(
                                         pill.x + inset,
                                         track_y,
-                                        (bar_w * media_progress).max(2.0),
-                                        1.5,
+                                        (bar_w * media_progress).max(2.5),
+                                        1.8,
                                     ),
-                                    0.75,
+                                    0.9,
                                     &pb,
                                 );
                             }
@@ -771,19 +980,14 @@ impl UnifiedBarState {
                         stroke_rr(dc, pill, pill.h * 0.5, &pbd, 1.0);
                         let has_title = media_has_session && !media_title_owned.is_empty();
                         if !media_has_session {
-                            // Option #1: Mini Frosted Capsule + Idle Wave (`~100 DIP`).
+                            // Sleek v4 idle capsule: glowing tinted icon badge + "Music" + 3 breathing wave bars.
                             let breath = self.runtime.media.anim.idle_breath_phase;
-                            // Soft circular icon badge on the left.
-                            let badge_cx = pill.x + 13.0;
-                            let badge_r = if is_hov { 9.5 } else { 8.5 };
+                            let badge_cx = pill.x + 13.5;
+                            let badge_r = 8.5 + 1.2 * ht;
+                            let badge_alpha = (36.0 + 48.0 * ht).round().clamp(0.0, 120.0) as u8;
                             let badge_bg = make_brush(
                                 dc,
-                                Rgba::new(
-                                    tok.accent.r,
-                                    tok.accent.g,
-                                    tok.accent.b,
-                                    if is_hov { 68 } else { 38 },
-                                ),
+                                Rgba::new(tok.accent.r, tok.accent.g, tok.accent.b, badge_alpha),
                             )?;
                             unsafe {
                                 dc.FillEllipse(
@@ -798,8 +1002,8 @@ impl UnifiedBarState {
                                     &badge_bg,
                                 );
                             }
-                            let ic_sz = if is_hov { 11.5 } else { 10.5 };
-                            let ic_col = if is_hov {
+                            let ic_sz = 10.5 + 1.0 * ht;
+                            let ic_col = if ht > 0.35 {
                                 as_brush(&make_brush(dc, tok.fg)?)?
                             } else {
                                 as_brush(&make_brush(dc, tok.accent)?)?
@@ -814,53 +1018,75 @@ impl UnifiedBarState {
                                 &ic_col,
                             );
 
-                            // 3 calm slow-breathing equalizer wave bars (rise playfully on hover).
-                            let wave_x0 = pill.x + 26.5;
-                            let wave_col = if is_hov {
-                                Rgba::new(tok.accent.r, tok.accent.g, tok.accent.b, 240)
-                            } else if tok.is_dark {
-                                Rgba::new(255, 255, 255, 165)
-                            } else {
-                                Rgba::new(tok.fg.r, tok.fg.g, tok.fg.b, 155)
-                            };
-                            let wave_b = make_brush(dc, wave_col)?;
-                            let phases = [0.0_f32, 1.45, 2.75];
-                            let base_h = if is_hov {
-                                [5.5_f32, 8.5, 6.0]
-                            } else {
-                                [3.8_f32, 6.4, 4.2]
-                            };
-                            let amp = if is_hov { 3.2 } else { 2.0 };
-                            for i in 0..3 {
-                                let s = 0.5 + 0.5 * (breath + phases[i]).sin();
-                                let bh = (base_h[i] + amp * s).clamp(2.5, 12.0);
-                                let bx = wave_x0 + i as f32 * 3.4;
-                                let by = cy - bh * 0.5;
-                                fill_rr(dc, Rect::new(bx, by, 2.0, bh), 1.0, &wave_b);
-                            }
-
-                            // Crisp "Play" / "Music" label on the right.
-                            let lbl_col = if is_hov { &fg } else { &muted };
+                            let lbl_col = if ht > 0.35 { &fg } else { &muted };
                             text.draw_text(
                                 dc,
-                                "Play Music",
+                                "Music",
                                 D2D_RECT_F {
-                                    left: wave_x0 + 13.0,
+                                    left: pill.x + 26.5,
                                     top: pill.y,
-                                    right: pill.right() - 6.0,
+                                    right: pill.right() - 24.0,
                                     bottom: pill.bottom(),
                                 },
                                 lbl_col,
                                 TextStyle {
                                     family: DEFAULT_FONT_FAMILY,
-                                    size_dip: FONT_CAPTION,
-                                    semibold: is_hov,
+                                    size_dip: FONT_CAPTION + 0.5,
+                                    semibold: true,
                                     centered: false,
                                 },
                             )?;
+
+                            // 3 delicate breathing wave bars (playfully lift on hover).
+                            let wave_x0 = pill.right() - 19.5;
+                            let wave_alpha = if ht > 0.2 {
+                                (165.0 + 80.0 * ht).round().clamp(0.0, 255.0) as u8
+                            } else if tok.is_dark {
+                                145
+                            } else {
+                                135
+                            };
+                            let wave_b = make_brush(
+                                dc,
+                                Rgba::new(tok.accent.r, tok.accent.g, tok.accent.b, wave_alpha),
+                            )?;
+                            let phases = [0.0_f32, 1.45, 2.75];
+                            let base_h = [3.6_f32, 5.8, 4.0];
+                            let lift = 2.6 * ht;
+                            let amp = 2.0 + 1.4 * ht;
+                            for i in 0..3 {
+                                let s = 0.5 + 0.5 * (breath + phases[i]).sin();
+                                let bh = (base_h[i] + lift + amp * s).clamp(2.5, 13.0);
+                                let bx = wave_x0 + i as f32 * 3.8;
+                                let by = cy - bh * 0.5;
+                                fill_rr(dc, Rect::new(bx, by, 2.2, bh), 1.1, &wave_b);
+                            }
                             sub_hits.clear();
                         } else if matches!(media_style, MediaBarStyle::DynamicIcon) {
                             let cx = pill.x + pill.w * 0.5;
+                            // Soft rhythmic tinted glow halo behind DynamicIcon while playing.
+                            if is_playing {
+                                let halo_r = 9.5 + 2.5 * media_beat_pulse;
+                                let halo_b = make_brush(
+                                    dc,
+                                    Rgba::new(
+                                        tint.r,
+                                        tint.g,
+                                        tint.b,
+                                        (36.0 + 38.0 * media_beat_pulse).round() as u8,
+                                    ),
+                                )?;
+                                unsafe {
+                                    dc.FillEllipse(
+                                        &D2D1_ELLIPSE {
+                                            point: Vector2 { X: cx, Y: cy },
+                                            radiusX: halo_r,
+                                            radiusY: halo_r,
+                                        },
+                                        &halo_b,
+                                    );
+                                }
+                            }
                             if media_show_art
                                 && let Some(ref b) = media_thumb_bytes
                                 && let Some(bmp) = crate::media::art::get_or_decode_bitmap(
@@ -872,35 +1098,57 @@ impl UnifiedBarState {
                                 crate::media::art::draw_rounded_bitmap(
                                     dc,
                                     &bmp,
-                                    Rect::new(cx - 7.5, cy - 7.5, 15.0, 15.0),
-                                    7.5,
+                                    Rect::new(cx - 8.2, cy - 8.2, 16.4, 16.4),
+                                    8.2,
                                 );
                             } else {
                                 draw_mini_vinyl_disc(
                                     dc,
                                     cx,
                                     cy,
-                                    7.5,
+                                    8.0,
                                     media_disc_angle,
                                     is_playing,
                                     &tok,
                                 )?;
                             }
-                            // Circular progress ring right around DynamicIcon pill!
                             if media_has_dur && media_progress > 0.01 {
                                 let _ = draw_v2_ring(
                                     dc,
                                     &factory,
                                     cx,
                                     cy,
-                                    10.0,
+                                    10.8,
                                     (media_progress * 100.0).round() as u8,
-                                    Rgba::new(255, 255, 255, 24),
-                                    media_reactive_amb.unwrap_or(tok.accent),
+                                    Rgba::new(255, 255, 255, 26),
+                                    tint,
                                 );
                             }
                         } else {
-                            let art_x = pill.x + 13.0 + media_nudge_x * 0.4;
+                            let art_x = pill.x + 14.0 + media_nudge_x * 0.4;
+                            // Soft rhythmic tinted beat halo behind mini cover art while playing.
+                            if is_playing && media_show_art {
+                                let halo_r = 9.8 + 2.2 * media_beat_pulse;
+                                let halo_b = make_brush(
+                                    dc,
+                                    Rgba::new(
+                                        tint.r,
+                                        tint.g,
+                                        tint.b,
+                                        (28.0 + 38.0 * media_beat_pulse).round() as u8,
+                                    ),
+                                )?;
+                                unsafe {
+                                    dc.FillEllipse(
+                                        &D2D1_ELLIPSE {
+                                            point: Vector2 { X: art_x, Y: cy },
+                                            radiusX: halo_r,
+                                            radiusY: halo_r,
+                                        },
+                                        &halo_b,
+                                    );
+                                }
+                            }
                             if media_show_art && media_has_session {
                                 if let Some(ref b) = media_thumb_bytes
                                     && let Some(bmp) = crate::media::art::get_or_decode_bitmap(
@@ -909,17 +1157,16 @@ impl UnifiedBarState {
                                         b,
                                     )
                                 {
-                                    let cov_r = Rect::new(art_x - 8.2, cy - 8.2, 16.4, 16.4);
-                                    crate::media::art::draw_rounded_bitmap(dc, &bmp, cov_r, 5.0);
-                                    // Crisp inner glass sheen rim around real mini cover art.
-                                    let rim_b = make_brush(dc, Rgba::new(255, 255, 255, 76))?;
-                                    stroke_rr(dc, cov_r, 5.0, &rim_b, 0.75);
+                                    let cov_r = Rect::new(art_x - 9.0, cy - 9.0, 18.0, 18.0);
+                                    crate::media::art::draw_rounded_bitmap(dc, &bmp, cov_r, 5.5);
+                                    let rim_b = make_brush(dc, Rgba::new(255, 255, 255, 86))?;
+                                    stroke_rr(dc, cov_r, 5.5, &rim_b, 0.8);
                                 } else {
                                     draw_mini_vinyl_disc(
                                         dc,
                                         art_x,
                                         cy,
-                                        7.5,
+                                        8.2,
                                         media_disc_angle,
                                         is_playing,
                                         &tok,
@@ -936,18 +1183,48 @@ impl UnifiedBarState {
                                     &fg,
                                 );
                             }
-                            let dismiss_reserve = if is_hov { 20.0 } else { 0.0 };
+                            // Tiny orbital buffering arc around the mini art while loading/buffering.
+                            if media_is_buffering && media_show_art {
+                                let ang = media_buffer_spin.to_radians();
+                                let orb_r = 10.6;
+                                let orb_b = make_brush(dc, tint)?;
+                                let steps = 8usize;
+                                for s in 0..steps {
+                                    let a0 = ang + (s as f32 / steps as f32) * std::f32::consts::PI * 1.1;
+                                    let a1 = ang + ((s + 1) as f32 / steps as f32) * std::f32::consts::PI * 1.1;
+                                    unsafe {
+                                        dc.DrawLine(
+                                            Vector2 {
+                                                X: art_x + orb_r * a0.cos(),
+                                                Y: cy + orb_r * a0.sin(),
+                                            },
+                                            Vector2 {
+                                                X: art_x + orb_r * a1.cos(),
+                                                Y: cy + orb_r * a1.sin(),
+                                            },
+                                            &orb_b,
+                                            1.6,
+                                            None,
+                                        );
+                                    }
+                                }
+                            }
+
+                            // Title zone: wider when showing compact 5-bar waveform, smoothly clears room for hover controls!
+                            let show_ctrls_mode = matches!(media_style, MediaBarStyle::Controls);
+                            let ctrl_vis = if show_ctrls_mode { 1.0 } else { ht };
+                            let wave_vis = if show_ctrls_mode { 0.0 } else { (1.0 - ht).clamp(0.0, 1.0) };
+                            let right_reserve = 34.0 + (82.0 - 34.0) * ctrl_vis;
+
                             if matches!(media_style, MediaBarStyle::Compact | MediaBarStyle::Full)
                                 && has_title
                             {
-                                let ts_reserve = if is_hov && media_has_dur { 36.0 } else { 0.0 };
-                                let ctrl_reserve = 82.0 + dismiss_reserve + ts_reserve;
                                 let left_x = if media_show_art {
-                                    pill.x + 28.0
+                                    pill.x + 29.0
                                 } else {
                                     pill.x + 12.0
                                 };
-                                let right_x = pill.right() - ctrl_reserve;
+                                let right_x = pill.right() - right_reserve;
                                 let avail_w = (right_x - left_x).max(20.0);
                                 let style_t = TextStyle {
                                     family: DEFAULT_FONT_FAMILY,
@@ -956,7 +1233,6 @@ impl UnifiedBarState {
                                     centered: false,
                                 };
                                 let full_w = text.measure_width(&media_title_owned, style_t);
-                                // Silky right-edge dissolve gradient brush so titles melt into the glass!
                                 let fade_stops = [
                                     windows::Win32::Graphics::Direct2D::Common::D2D1_GRADIENT_STOP {
                                         position: 0.0,
@@ -1011,15 +1287,13 @@ impl UnifiedBarState {
                                     });
                                 let title_brush = title_brush_opt.as_ref().unwrap_or(&fg);
 
-                                // Silky sub-pixel marquee scrolling via fractional Matrix3x2 + Grayscale AA!
-                                // RAII clip guarantees PushAxisAlignedClip/SetTransform/TextAA stay balanced on early `?`.
                                 let clip_r = Rect::new(left_x, pill.y, (right_x - left_x).max(0.0), pill.h);
-                                let scroll_off = if media_scroll_title && full_w > avail_w + 4.0 && !is_hov {
+                                let scroll_off = if media_scroll_title && full_w > avail_w + 4.0 && ht < 0.25 {
                                     let overflow = full_w - avail_w + 10.0;
                                     crate::media::anim::MediaAnimState::marquee_offset(
                                         media_marquee_elapsed,
                                         overflow,
-                                        20.0,
+                                        22.0,
                                     )
                                 } else {
                                     0.0
@@ -1049,7 +1323,6 @@ impl UnifiedBarState {
                                                     M32: prev_xf.M32,
                                                 });
                                             }
-                                            // Keep right-edge dissolve mask anchored in screen-space!
                                             if let Some(ref fb) = fade_brush {
                                                 unsafe {
                                                     fb.SetStartPoint(Vector2 {
@@ -1087,226 +1360,205 @@ impl UnifiedBarState {
                                     dc.SetTextAntialiasMode(prev_aa);
                                 }
                                 draw_res?;
-                                // Hover timestamp whisper (subtle elapsed time next to controls).
-                                if is_hov && media_has_dur {
-                                    let pos_s = crate::media::format_duration(
-                                        self.runtime.media.snapshot.position_sec,
-                                    );
-                                    text.draw_text(
-                                        dc,
-                                        &pos_s,
-                                        D2D_RECT_F {
-                                            left: right_x + 2.0,
-                                            top: pill.y,
-                                            right: right_x + 36.0,
-                                            bottom: pill.bottom(),
-                                        },
-                                        &muted,
-                                        TextStyle {
-                                            family: DEFAULT_FONT_FAMILY,
-                                            size_dip: 9.0,
-                                            semibold: true,
-                                            centered: true,
-                                        },
-                                    )?;
-                                }
                             }
-                            let right_end = pill.right() - 10.0 - dismiss_reserve;
-                            let next_x = right_end - 12.0;
-                            let play_cx = next_x - 19.0;
-                            let prev_x = play_cx - 29.0;
-                            if media_sub_hover == Some(0) {
-                                let hb = make_brush(dc, tok.control_hover)?;
-                                unsafe {
-                                    dc.FillEllipse(
-                                        &D2D1_ELLIPSE {
-                                            point: Vector2 {
-                                                X: prev_x + 6.0,
-                                                Y: cy,
-                                            },
-                                            radiusX: 9.0,
-                                            radiusY: 9.0,
-                                        },
-                                        &hb,
-                                    );
-                                }
-                            }
-                            let skip_ink = as_brush(&make_brush(
-                                dc,
-                                if tok.is_dark {
-                                    Rgba::new(255, 255, 255, if media_sub_hover == Some(0) { 255 } else { 172 })
-                                } else {
-                                    tok.fg
-                                },
-                            )?)?;
-                            draw_catalog_icon(
-                                dc,
-                                &factory,
-                                "media_prev",
-                                prev_x,
-                                cy - 6.0,
-                                12.0,
-                                &skip_ink,
-                            );
-                            // Glassmorphic circular Play/Pause button (exact Ambient Art Wash match!).
-                            let play_fill = make_brush(
-                                dc,
-                                if tok.is_dark {
-                                    Rgba::new(
-                                        255,
-                                        255,
-                                        255,
-                                        if media_sub_hover == Some(1) { 58 } else { 32 },
-                                    )
-                                } else {
-                                    Rgba::new(
-                                        0,
-                                        0,
-                                        0,
-                                        if media_sub_hover == Some(1) { 42 } else { 22 },
-                                    )
-                                },
-                            )?;
-                            let play_rim = make_brush(
-                                dc,
-                                if tok.is_dark {
-                                    Rgba::new(
-                                        255,
-                                        255,
-                                        255,
-                                        if media_sub_hover == Some(1) { 128 } else { 72 },
-                                    )
-                                } else {
-                                    Rgba::new(0, 0, 0, 52)
-                                },
-                            )?;
-                            let play_ink = as_brush(&make_brush(dc, tok.fg)?)?;
-                            let pr = 9.5
-                                * media_play_scale
-                                * if media_sub_hover == Some(1) { 1.07 } else { 1.0 };
-                            unsafe {
-                                dc.FillEllipse(
-                                    &D2D1_ELLIPSE {
-                                        point: Vector2 { X: play_cx, Y: cy },
-                                        radiusX: pr,
-                                        radiusY: pr,
-                                    },
-                                    &play_fill,
-                                );
-                                dc.DrawEllipse(
-                                    &D2D1_ELLIPSE {
-                                        point: Vector2 { X: play_cx, Y: cy },
-                                        radiusX: pr - 0.4,
-                                        radiusY: pr - 0.4,
-                                    },
-                                    &play_rim,
-                                    0.9,
-                                    None,
-                                );
-                            }
-                            draw_catalog_icon(
-                                dc,
-                                &factory,
-                                if is_playing {
-                                    "transport_pause"
-                                } else {
-                                    "transport_play"
-                                },
-                                play_cx - 5.0,
-                                cy - 5.0,
-                                10.0,
-                                &play_ink,
-                            );
-                            if media_sub_hover == Some(2) {
-                                let hb = make_brush(dc, tok.control_hover)?;
-                                unsafe {
-                                    dc.FillEllipse(
-                                        &D2D1_ELLIPSE {
-                                            point: Vector2 {
-                                                X: next_x + 6.0,
-                                                Y: cy,
-                                            },
-                                            radiusX: 9.0,
-                                            radiusY: 9.0,
-                                        },
-                                        &hb,
-                                    );
-                                }
-                            }
-                            let next_ink = as_brush(&make_brush(
-                                dc,
-                                if tok.is_dark {
-                                    Rgba::new(255, 255, 255, if media_sub_hover == Some(2) { 255 } else { 172 })
-                                } else {
-                                    tok.fg
-                                },
-                            )?)?;
-                            draw_catalog_icon(
-                                dc,
-                                &factory,
-                                "media_next",
-                                next_x,
-                                cy - 6.0,
-                                12.0,
-                                &next_ink,
-                            );
-                            sub_hits.clear();
-                            sub_hits.push((
-                                MediaAction::PrevTrack,
-                                Rect::new(prev_x - 4.0, pill.y, 20.0, pill.h),
-                            ));
-                            sub_hits.push((
-                                MediaAction::TogglePlay,
-                                Rect::new(play_cx - 11.0, pill.y, 22.0, pill.h),
-                            ));
-                            sub_hits.push((
-                                MediaAction::NextTrack,
-                                Rect::new(next_x - 4.0, pill.y, 20.0, pill.h),
-                            ));
-                            if is_hov {
-                                let dx = pill.right() - 14.0;
-                                let dis_hov = media_sub_hover == Some(3);
-                                let dis_bg = make_brush(
+
+                            // ── Animated 5-bar v4 capsule waveform (fades/slides cleanly out on hover) ──
+                            if wave_vis > 0.03 {
+                                let slide_x = (1.0 - wave_vis) * 8.0;
+                                let wave_right = pill.right() - 10.0 + slide_x;
+                                let wave_x0 = wave_right - 19.0;
+                                let alpha = (wave_vis * if is_playing { 242.0 } else { 145.0 })
+                                    .round()
+                                    .clamp(0.0, 255.0) as u8;
+                                let wave_b = make_brush(
                                     dc,
-                                    if dis_hov {
-                                        Rgba::new(0xF8, 0x71, 0x71, 88)
-                                    } else if tok.is_dark {
-                                        Rgba::new(255, 255, 255, 24)
-                                    } else {
-                                        Rgba::new(0, 0, 0, 18)
-                                    },
+                                    Rgba::new(tint.r, tint.g, tint.b, alpha),
                                 )?;
-                                unsafe {
-                                    dc.FillEllipse(
-                                        &D2D1_ELLIPSE {
-                                            point: Vector2 { X: dx, Y: cy },
-                                            radiusX: 8.5,
-                                            radiusY: 8.5,
-                                        },
-                                        &dis_bg,
-                                    );
+                                for (i, &lv) in media_pill_waves.iter().enumerate() {
+                                    let bh = (13.0 * lv * (0.65 + 0.35 * wave_vis)).max(2.6);
+                                    let bx = wave_x0 + i as f32 * 4.0;
+                                    let by = cy - bh * 0.5;
+                                    fill_rr(dc, Rect::new(bx, by, 2.4, bh), 1.2, &wave_b);
                                 }
-                                let x_brush = as_brush(&make_brush(
+                            }
+
+                            // ── Transport controls (Prev · Tinted Play/Pause · Next · ×) crossfade in on hover ──
+                            sub_hits.clear();
+                            if ctrl_vis > 0.04 {
+                                let slide_x = (1.0 - ctrl_vis) * 8.0;
+                                let dismiss_room = if is_hov { 18.0 } else { 0.0 };
+                                let right_end = pill.right() - 8.0 - dismiss_room + slide_x;
+                                let next_x = right_end - 12.0;
+                                let play_cx = next_x - 19.0;
+                                let prev_x = play_cx - 27.0;
+                                let c_alpha = (ctrl_vis * 255.0).round().clamp(0.0, 255.0) as u8;
+
+                                if media_sub_hover == Some(0) && ctrl_vis > 0.4 {
+                                    let hb = make_brush(dc, tok.control_hover)?;
+                                    unsafe {
+                                        dc.FillEllipse(
+                                            &D2D1_ELLIPSE {
+                                                point: Vector2 {
+                                                    X: prev_x + 6.0,
+                                                    Y: cy,
+                                                },
+                                                radiusX: 8.5,
+                                                radiusY: 8.5,
+                                            },
+                                            &hb,
+                                        );
+                                    }
+                                }
+                                let skip_a = if media_sub_hover == Some(0) {
+                                    c_alpha
+                                } else {
+                                    (c_alpha as f32 * 0.78).round() as u8
+                                };
+                                let skip_ink = as_brush(&make_brush(
                                     dc,
-                                    if dis_hov {
-                                        Rgba::new(0xFF, 0xFF, 0xFF, 255)
-                                    } else {
-                                        tok.fg_muted
-                                    },
+                                    Rgba::new(tok.fg.r, tok.fg.g, tok.fg.b, skip_a),
                                 )?)?;
                                 draw_catalog_icon(
                                     dc,
                                     &factory,
-                                    "close_x",
-                                    dx - 4.0,
-                                    cy - 4.0,
-                                    8.0,
-                                    &x_brush,
+                                    "media_prev",
+                                    prev_x,
+                                    cy - 6.0,
+                                    12.0,
+                                    &skip_ink,
                                 );
-                                sub_hits.push((
-                                    MediaAction::DismissSession,
-                                    Rect::new(dx - 10.0, pill.y, 20.0, pill.h),
-                                ));
+
+                                // Tinted v4 circular Play/Pause button with press spring & hover lift!
+                                let pr = (9.5 * (0.86 + 0.14 * ctrl_vis))
+                                    * media_play_scale
+                                    * if media_sub_hover == Some(1) { 1.09 } else { 1.0 };
+                                let play_fill = make_brush(
+                                    dc,
+                                    Rgba::new(tint.r, tint.g, tint.b, c_alpha),
+                                )?;
+                                let play_ink = as_brush(&make_brush(
+                                    dc,
+                                    Rgba::new(on_tint.r, on_tint.g, on_tint.b, c_alpha),
+                                )?)?;
+                                unsafe {
+                                    dc.FillEllipse(
+                                        &D2D1_ELLIPSE {
+                                            point: Vector2 { X: play_cx, Y: cy },
+                                            radiusX: pr,
+                                            radiusY: pr,
+                                        },
+                                        &play_fill,
+                                    );
+                                }
+                                draw_catalog_icon(
+                                    dc,
+                                    &factory,
+                                    if is_playing {
+                                        "transport_pause"
+                                    } else {
+                                        "transport_play"
+                                    },
+                                    play_cx - 4.8,
+                                    cy - 4.8,
+                                    9.6,
+                                    &play_ink,
+                                );
+
+                                if media_sub_hover == Some(2) && ctrl_vis > 0.4 {
+                                    let hb = make_brush(dc, tok.control_hover)?;
+                                    unsafe {
+                                        dc.FillEllipse(
+                                            &D2D1_ELLIPSE {
+                                                point: Vector2 {
+                                                    X: next_x + 6.0,
+                                                    Y: cy,
+                                                },
+                                                radiusX: 8.5,
+                                                radiusY: 8.5,
+                                            },
+                                            &hb,
+                                        );
+                                    }
+                                }
+                                let next_a = if media_sub_hover == Some(2) {
+                                    c_alpha
+                                } else {
+                                    (c_alpha as f32 * 0.78).round() as u8
+                                };
+                                let next_ink = as_brush(&make_brush(
+                                    dc,
+                                    Rgba::new(tok.fg.r, tok.fg.g, tok.fg.b, next_a),
+                                )?)?;
+                                draw_catalog_icon(
+                                    dc,
+                                    &factory,
+                                    "media_next",
+                                    next_x,
+                                    cy - 6.0,
+                                    12.0,
+                                    &next_ink,
+                                );
+
+                                if ctrl_vis > 0.35 {
+                                    sub_hits.push((
+                                        MediaAction::PrevTrack,
+                                        Rect::new(prev_x - 4.0, pill.y, 19.0, pill.h),
+                                    ));
+                                    sub_hits.push((
+                                        MediaAction::TogglePlay,
+                                        Rect::new(play_cx - 11.0, pill.y, 22.0, pill.h),
+                                    ));
+                                    sub_hits.push((
+                                        MediaAction::NextTrack,
+                                        Rect::new(next_x - 4.0, pill.y, 19.0, pill.h),
+                                    ));
+                                }
+
+                                if is_hov && ctrl_vis > 0.2 {
+                                    let dx = pill.right() - 13.0 + slide_x;
+                                    let dis_hov = media_sub_hover == Some(3);
+                                    let dis_bg = make_brush(
+                                        dc,
+                                        if dis_hov {
+                                            Rgba::new(0xFF, 0x45, 0x3A, 150)
+                                        } else if tok.is_dark {
+                                            Rgba::new(255, 255, 255, (28.0 * ctrl_vis).round() as u8)
+                                        } else {
+                                            Rgba::new(0, 0, 0, (20.0 * ctrl_vis).round() as u8)
+                                        },
+                                    )?;
+                                    unsafe {
+                                        dc.FillEllipse(
+                                            &D2D1_ELLIPSE {
+                                                point: Vector2 { X: dx, Y: cy },
+                                                radiusX: 7.5,
+                                                radiusY: 7.5,
+                                            },
+                                            &dis_bg,
+                                        );
+                                    }
+                                    let x_brush = as_brush(&make_brush(
+                                        dc,
+                                        if dis_hov {
+                                            Rgba::new(0xFF, 0xFF, 0xFF, c_alpha)
+                                        } else {
+                                            Rgba::new(tok.fg_muted.r, tok.fg_muted.g, tok.fg_muted.b, c_alpha)
+                                        },
+                                    )?)?;
+                                    draw_catalog_icon(
+                                        dc,
+                                        &factory,
+                                        "close_x",
+                                        dx - 3.6,
+                                        cy - 3.6,
+                                        7.2,
+                                        &x_brush,
+                                    );
+                                    sub_hits.push((
+                                        MediaAction::DismissSession,
+                                        Rect::new(dx - 9.0, pill.y, 18.0, pill.h),
+                                    ));
+                                }
                             }
                         }
                     }
@@ -1685,18 +1937,16 @@ impl UnifiedBarState {
                         let roll_alpha = 0.55 + 0.45 * roll_e;
                         let lt = unsafe { GetLocalTime() };
 
-                        // Soft hover glass sheen inside the pill
-                        let glow_k = hov_k.max(open_k * 0.85);
-                        if glow_k > 0.01 {
-                            let ga = (glow_k * if tok.is_dark { 22.0 } else { 18.0 }).round() as u8;
-                            let glow_b = make_brush(dc, Rgba::new(tok.fg.r, tok.fg.g, tok.fg.b, ga))?;
-                            let rim_a = (glow_k * 56.0).round() as u8;
+                        // Soft animated hover/open accent rim aligned to the shared pill capsule
+                        let glow_k = hov_k.max(open_k * 0.9);
+                        if glow_k > 0.04 {
+                            let pill = Rect::new(rect.x, pill_y, rect.w, pill_h);
+                            let rim_a = (glow_k * 88.0).round() as u8;
                             let rim_b = make_brush(
                                 dc,
                                 Rgba::new(tok.accent.r, tok.accent.g, tok.accent.b, rim_a),
                             )?;
-                            fill_rr(dc, rect, rect.h * 0.5, &glow_b);
-                            stroke_rr(dc, rect, rect.h * 0.5, &rim_b, 0.8);
+                            stroke_rr(dc, pill, pill.h * 0.5, &rim_b, 0.9);
                         }
 
                         let tw = text.measure_width(
@@ -1721,31 +1971,73 @@ impl UnifiedBarState {
                                 },
                             )
                         };
-                        let dial_r = 6.2 + hov_k * 0.45;
-                        let dial_slot = 20.0;
-                        let sep = if date_txt.is_empty() { 0.0 } else { 16.0 };
+                        let dial_r = 6.6 + hov_k * 0.5;
+                        let dial_slot = 21.0;
+                        let sep = if date_txt.is_empty() { 0.0 } else { 14.0 };
                         let total = dial_slot + tw + sep + dw;
                         let mut x = rect.x + (rect.w - total) * 0.5;
 
-                        // Live mini analog watchface icon on the left
-                        let dcx = x + 7.0;
+                        // Live mini analog watchface icon with subtle outer accent glow when open
+                        let dcx = x + 7.5;
                         let dcy = cy;
+                        if open_k > 0.05 || hov_k > 0.1 {
+                            let halo_a = ((open_k * 0.24 + hov_k * 0.12) * 255.0).round() as u8;
+                            let halo_b = make_brush(
+                                dc,
+                                Rgba::new(tok.accent.r, tok.accent.g, tok.accent.b, halo_a),
+                            )?;
+                            unsafe {
+                                dc.FillEllipse(
+                                    &D2D1_ELLIPSE {
+                                        point: Vector2 { X: dcx, Y: dcy },
+                                        radiusX: dial_r + 2.4,
+                                        radiusY: dial_r + 2.4,
+                                    },
+                                    &halo_b,
+                                );
+                            }
+                        }
                         let dial_bg = make_brush(
                             dc,
                             if tok.is_dark {
-                                Rgba::new(255, 255, 255, (16.0_f32 + hov_k * 18.0).round() as u8)
+                                Rgba::new(
+                                    255,
+                                    255,
+                                    255,
+                                    (20.0_f32 + hov_k * 18.0 + open_k * 16.0).round() as u8,
+                                )
                             } else {
-                                Rgba::new(15, 23, 42, (14.0_f32 + hov_k * 14.0).round() as u8)
+                                Rgba::new(
+                                    15,
+                                    23,
+                                    42,
+                                    (14.0_f32 + hov_k * 12.0 + open_k * 12.0).round() as u8,
+                                )
                             },
                         )?;
                         let dial_rim = make_brush(
                             dc,
                             if open_k > 0.25 {
-                                Rgba::new(tok.accent.r, tok.accent.g, tok.accent.b, 200)
+                                Rgba::new(tok.accent.r, tok.accent.g, tok.accent.b, 225)
+                            } else if tok.is_dark {
+                                Rgba::new(255, 255, 255, (92.0 + hov_k * 60.0).round() as u8)
                             } else {
-                                Rgba::new(tok.fg_muted.r, tok.fg_muted.g, tok.fg_muted.b, 165)
+                                Rgba::new(15, 23, 42, (95.0 + hov_k * 55.0).round() as u8)
                             },
                         )?;
+                        let round_cap: Option<windows::Win32::Graphics::Direct2D::ID2D1StrokeStyle> =
+                            unsafe {
+                                windows::Win32::Graphics::Direct2D::ID2D1Factory::CreateStrokeStyle(
+                                    &self.gpu.d2d_factory,
+                                    &windows::Win32::Graphics::Direct2D::D2D1_STROKE_STYLE_PROPERTIES {
+                                        startCap: windows::Win32::Graphics::Direct2D::D2D1_CAP_STYLE_ROUND,
+                                        endCap: windows::Win32::Graphics::Direct2D::D2D1_CAP_STYLE_ROUND,
+                                        ..Default::default()
+                                    },
+                                    None,
+                                )
+                                .ok()
+                            };
                         unsafe {
                             dc.FillEllipse(
                                 &D2D1_ELLIPSE {
@@ -1762,7 +2054,7 @@ impl UnifiedBarState {
                                     radiusY: dial_r,
                                 },
                                 &dial_rim,
-                                1.0,
+                                1.05,
                                 None,
                             );
                             let h_ang = (((lt.wHour % 12) as f32 + lt.wMinute as f32 / 60.0)
@@ -1773,12 +2065,12 @@ impl UnifiedBarState {
                             dc.DrawLine(
                                 Vector2 { X: dcx, Y: dcy },
                                 Vector2 {
-                                    X: dcx + hc * (dial_r * 0.48),
-                                    Y: dcy + hs * (dial_r * 0.48),
+                                    X: dcx + hc * (dial_r * 0.46),
+                                    Y: dcy + hs * (dial_r * 0.46),
                                 },
                                 &fg,
                                 1.35,
-                                None,
+                                round_cap.as_ref(),
                             );
                             let m_ang = (lt.wMinute as f32 / 60.0) * std::f32::consts::TAU
                                 - std::f32::consts::FRAC_PI_2;
@@ -1786,18 +2078,18 @@ impl UnifiedBarState {
                             dc.DrawLine(
                                 Vector2 { X: dcx, Y: dcy },
                                 Vector2 {
-                                    X: dcx + mc * (dial_r * 0.72),
-                                    Y: dcy + ms * (dial_r * 0.72),
+                                    X: dcx + mc * (dial_r * 0.70),
+                                    Y: dcy + ms * (dial_r * 0.70),
                                 },
                                 &accent,
-                                1.05,
-                                None,
+                                1.1,
+                                round_cap.as_ref(),
                             );
                             dc.FillEllipse(
                                 &D2D1_ELLIPSE {
                                     point: Vector2 { X: dcx, Y: dcy },
-                                    radiusX: 1.0,
-                                    radiusY: 1.0,
+                                    radiusX: 1.1,
+                                    radiusY: 1.1,
                                 },
                                 &accent,
                             );
@@ -1832,8 +2124,8 @@ impl UnifiedBarState {
                         )?;
                         x += tw;
                         if !date_txt.is_empty() {
-                            let sep_r = 2.0 + self.clock_ui.anim.breathe() * 0.5;
-                            let sep_a = (155.0 + self.clock_ui.anim.breathe() * 90.0).round() as u8;
+                            let sep_r = 1.85 + self.clock_ui.anim.breathe() * 0.4;
+                            let sep_a = (150.0 + self.clock_ui.anim.breathe() * 88.0).round() as u8;
                             let sep_b = make_brush(
                                 dc,
                                 Rgba::new(tok.accent.r, tok.accent.g, tok.accent.b, sep_a),
@@ -1841,7 +2133,7 @@ impl UnifiedBarState {
                             unsafe {
                                 dc.FillEllipse(
                                     &D2D1_ELLIPSE {
-                                        point: Vector2 { X: x + 8.0, Y: cy },
+                                        point: Vector2 { X: x + 7.0, Y: cy },
                                         radiusX: sep_r,
                                         radiusY: sep_r,
                                     },
@@ -1901,31 +2193,6 @@ impl UnifiedBarState {
                             )?;
                             fill_rr(dc, Rect::new(ux, uy, uw, 2.0), 1.0, &u_b);
                         }
-                    }
-                    "notifications" => {
-                        let hov_k = self.bar_anim.hover_for("notifications");
-                        let ic_cx = rect.x + rect.w * 0.5;
-                        if hov_k > 0.01 {
-                            let ha = (hov_k * if tok.is_dark { 28.0_f32 } else { 22.0_f32 })
-                                .round() as u8;
-                            let hb = make_brush(dc, Rgba::new(tok.fg.r, tok.fg.g, tok.fg.b, ha))?;
-                            fill_rr(dc, Rect::new(ic_cx - 14.0, cy - 11.0, 28.0, 22.0), 6.5, &hb);
-                        }
-                        let badge = self.notif_state.badge_label();
-                        let icon_sz = (self.bar_height * 0.55).clamp(15.5, 18.0);
-                        crate::widgets::render::notif_icons::draw_bell_bar_icon(
-                            dc,
-                            &factory,
-                            text,
-                            ic_cx,
-                            cy,
-                            icon_sz,
-                            tok.fg,
-                            self.notif_state.dnd_enabled,
-                            self.notif_anim.bell_swing_deg(),
-                            badge.as_deref(),
-                            self.notif_anim.badge_pop_scale(),
-                        )?;
                     }
                     "tools" => {
                         use crate::widgets::render::bar_icons::{
@@ -2565,24 +2832,51 @@ impl UnifiedBarState {
                 Ok(())
             };
 
+            // Helper: compute v4-style live neighbor shift around the drop insertion point,
+            // leaving a clean gap for the dragged widget while keeping hit rects unshifted.
+            let mut deferred_drag: Option<(&'static str, Rect)> = None;
+            let shift_for_drag = |base: Rect, wid: &'static str| -> f32 {
+                let Some((dw, da, _, drop_x)) = drag_overlay else {
+                    return 0.0;
+                };
+                if wid == dw {
+                    return 0.0;
+                }
+                let gap = (da.w * 0.52).clamp(14.0, 40.0);
+                let cx = base.x + base.w * 0.5;
+                if cx < drop_x { -gap * 0.35 } else { gap * 0.65 }
+            };
+
             if let Some(li) = geom.left_island {
                 let li = shift(li);
                 let mut x = li.x + 10.0;
                 for (idx, wid) in groups.left.iter().enumerate() {
                     let w = width_of(wid);
+                    let base = Rect::new(x, li.y, w, li.h);
                     if x + w <= li.right() - 2.0 {
-                        draw_item(
-                            dc,
-                            text,
-                            wid,
-                            Rect::new(x, li.y, w, li.h),
-                            &mut hits,
-                            &mut media_sub_hits,
-                        )?;
+                        if drag_overlay.is_some_and(|d| d.0 == *wid) {
+                            deferred_drag = Some((*wid, base));
+                            hits.push(BarHit { wid, rect: base });
+                        } else {
+                            let dx = shift_for_drag(base, wid);
+                            draw_item(
+                                dc,
+                                text,
+                                wid,
+                                Rect::new(base.x + dx, base.y, base.w, base.h),
+                                &mut hits,
+                                &mut media_sub_hits,
+                            )?;
+                            if let Some(last) = hits.last_mut()
+                                && last.wid == *wid
+                            {
+                                last.rect = base;
+                            }
+                        }
                     }
                     x += w;
                     if idx + 1 < groups.left.len() {
-                        if *wid == "active_app" {
+                        if *wid == "active_app" && drag_overlay.is_none() {
                             let dcy = li.y + li.h * 0.5;
                             unsafe {
                                 dc.DrawLine(
@@ -2611,15 +2905,27 @@ impl UnifiedBarState {
                 let mut x = ci.x + 10.0;
                 for (idx, wid) in groups.center_items.iter().enumerate() {
                     let w = width_of(wid);
+                    let base = Rect::new(x, ci.y, w, ci.h);
                     if x + w <= ci.right() - 2.0 {
-                        draw_item(
-                            dc,
-                            text,
-                            wid,
-                            Rect::new(x, ci.y, w, ci.h),
-                            &mut hits,
-                            &mut media_sub_hits,
-                        )?;
+                        if drag_overlay.is_some_and(|d| d.0 == *wid) {
+                            deferred_drag = Some((*wid, base));
+                            hits.push(BarHit { wid, rect: base });
+                        } else {
+                            let dx = shift_for_drag(base, wid);
+                            draw_item(
+                                dc,
+                                text,
+                                wid,
+                                Rect::new(base.x + dx, base.y, base.w, base.h),
+                                &mut hits,
+                                &mut media_sub_hits,
+                            )?;
+                            if let Some(last) = hits.last_mut()
+                                && last.wid == *wid
+                            {
+                                last.rect = base;
+                            }
+                        }
                     }
                     x += w;
                     if idx + 1 < groups.center_items.len() {
@@ -2632,19 +2938,31 @@ impl UnifiedBarState {
                 let mut x = ri.x + 10.0;
                 for (idx, wid) in groups.right.iter().enumerate() {
                     let w = width_of(wid);
+                    let base = Rect::new(x, ri.y, w, ri.h);
                     if x + w <= ri.right() - 2.0 {
-                        draw_item(
-                            dc,
-                            text,
-                            wid,
-                            Rect::new(x, ri.y, w, ri.h),
-                            &mut hits,
-                            &mut media_sub_hits,
-                        )?;
+                        if drag_overlay.is_some_and(|d| d.0 == *wid) {
+                            deferred_drag = Some((*wid, base));
+                            hits.push(BarHit { wid, rect: base });
+                        } else {
+                            let dx = shift_for_drag(base, wid);
+                            draw_item(
+                                dc,
+                                text,
+                                wid,
+                                Rect::new(base.x + dx, base.y, base.w, base.h),
+                                &mut hits,
+                                &mut media_sub_hits,
+                            )?;
+                            if let Some(last) = hits.last_mut()
+                                && last.wid == *wid
+                            {
+                                last.rect = base;
+                            }
+                        }
                     }
                     x += w;
                     if idx + 1 < groups.right.len() {
-                        if *wid == "sys_stats" {
+                        if *wid == "sys_stats" && drag_overlay.is_none() {
                             let dcy = ri.y + ri.h * 0.5;
                             unsafe {
                                 dc.DrawLine(
@@ -2732,32 +3050,90 @@ impl UnifiedBarState {
                     });
                 }
             }
-            if let Some((_drag_wid, drag_anchor, drag_cur_x, drop_x)) = drag_overlay {
+            if let Some((drag_wid, drag_anchor, drag_cur_x, drop_x)) = drag_overlay {
+                // Soft recessed origin slot (keeps visual continuity without a harsh box).
                 let origin_r = Rect::new(
                     drag_anchor.x,
-                    top_pad + 3.0,
+                    top_pad + 4.0,
                     drag_anchor.w,
-                    drag_bar_h - 6.0,
+                    drag_bar_h - 8.0,
                 );
-                let ghost_bg = make_brush(
+                let slot_bg = make_brush(
                     dc,
-                    Rgba::new(tok.accent.r, tok.accent.g, tok.accent.b, 56),
+                    if tok.is_dark {
+                        Rgba::new(255, 255, 255, 16)
+                    } else {
+                        Rgba::new(0, 0, 0, 12)
+                    },
                 )?;
-                let ghost_rim = make_brush(dc, tok.accent)?;
-                fill_rr(dc, origin_r, 8.0, &ghost_bg);
-                stroke_rr(dc, origin_r, 8.0, &ghost_rim, 1.2);
-                // Floating translucent pill following cursor X
-                let gw = drag_anchor.w.clamp(24.0, 72.0);
-                let gx = (drag_cur_x - gw * 0.5).clamp(4.0, (drag_bar_w - gw - 4.0).max(4.0));
-                let ghost_r = Rect::new(gx, top_pad + 4.0, gw, drag_bar_h - 8.0);
-                let fbg = make_brush(
+                let slot_rim = make_brush(
                     dc,
                     Rgba::new(tok.accent.r, tok.accent.g, tok.accent.b, 92),
                 )?;
-                fill_rr(dc, ghost_r, 9.0, &fbg);
-                // Crisp vertical drop indicator line at target insertion point
-                let drop_r = Rect::new(drop_x - 1.5, top_pad + 4.0, 3.0, drag_bar_h - 8.0);
-                fill_rr(dc, drop_r, 1.5, &ghost_rim);
+                fill_rr(dc, origin_r, 9.0, &slot_bg);
+                stroke_rr(dc, origin_r, 9.0, &slot_rim, 1.0);
+
+                // Crisp glowing drop indicator pill at the exact target insertion slot.
+                let drop_glow = make_brush(
+                    dc,
+                    Rgba::new(tok.accent.r, tok.accent.g, tok.accent.b, 72),
+                )?;
+                let drop_core = make_brush(dc, tok.accent)?;
+                fill_rr(
+                    dc,
+                    Rect::new(drop_x - 4.0, top_pad + 4.0, 8.0, drag_bar_h - 8.0),
+                    4.0,
+                    &drop_glow,
+                );
+                fill_rr(
+                    dc,
+                    Rect::new(drop_x - 1.5, top_pad + 4.0, 3.0, drag_bar_h - 8.0),
+                    1.5,
+                    &drop_core,
+                );
+
+                // Lifted floating glass pill containing the actual dragged widget following cursor X.
+                let (dw, base_h) = (drag_anchor.w, drag_anchor.h);
+                let gx = (drag_cur_x - dw * 0.5).clamp(4.0, (drag_bar_w - dw - 4.0).max(4.0));
+                let gy = (drag_anchor.y - 1.5).max(0.0);
+                let pill_r = Rect::new(gx, gy + 2.0, dw, (base_h - 4.0).max(18.0));
+                let pill_bg = make_brush(
+                    dc,
+                    if tok.is_dark {
+                        Rgba::new(26, 29, 40, 224)
+                    } else {
+                        Rgba::new(248, 249, 252, 232)
+                    },
+                )?;
+                let pill_rim = make_brush(
+                    dc,
+                    Rgba::new(tok.accent.r, tok.accent.g, tok.accent.b, 196),
+                )?;
+                fill_rr(dc, pill_r, pill_r.h * 0.45, &pill_bg);
+                stroke_rr(dc, pill_r, pill_r.h * 0.45, &pill_rim, 1.3);
+                if let Some((w_id, orig)) = deferred_drag {
+                    let mut tmp_hits = Vec::new();
+                    let mut tmp_sub = Vec::new();
+                    let _ = draw_item(
+                        dc,
+                        text,
+                        w_id,
+                        Rect::new(gx, gy, orig.w, orig.h),
+                        &mut tmp_hits,
+                        &mut tmp_sub,
+                    );
+                } else {
+                    let mut tmp_hits = Vec::new();
+                    let mut tmp_sub = Vec::new();
+                    let _ = draw_item(
+                        dc,
+                        text,
+                        drag_wid,
+                        Rect::new(gx, gy, dw, base_h),
+                        &mut tmp_hits,
+                        &mut tmp_sub,
+                    );
+                }
             }
             Ok(())
         });
@@ -2773,9 +3149,157 @@ impl UnifiedBarState {
     pub(super) fn popup_corner_radius(style: crate::config::schema::CornerStyle) -> f32 {
         match style {
             crate::config::schema::CornerStyle::Sharp => 0.0,
-            crate::config::schema::CornerStyle::Soft => 4.0,
-            crate::config::schema::CornerStyle::Rounded => 8.0,
+            crate::config::schema::CornerStyle::Soft => 12.0,
+            crate::config::schema::CornerStyle::Rounded => 22.0,
         }
+    }
+
+    pub(super) fn fill_vgrad_rr(
+        dc: &ID2D1DeviceContext,
+        rect: Rect,
+        radius: f32,
+        top: Rgba,
+        bot: Rgba,
+    ) {
+        use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D1_GRADIENT_STOP};
+        use windows::Win32::Graphics::Direct2D::{
+            D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+            D2D1_ROUNDED_RECT, ID2D1RenderTarget,
+        };
+        let to_c = |c: Rgba| D2D1_COLOR_F {
+            r: c.r as f32 / 255.0,
+            g: c.g as f32 / 255.0,
+            b: c.b as f32 / 255.0,
+            a: c.a as f32 / 255.0,
+        };
+        let stops = [
+            D2D1_GRADIENT_STOP { position: 0.0, color: to_c(top) },
+            D2D1_GRADIENT_STOP { position: 1.0, color: to_c(bot) },
+        ];
+        let Ok(coll) = (unsafe {
+            ID2D1RenderTarget::CreateGradientStopCollection(
+                dc,
+                &stops,
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            )
+        }) else {
+            return;
+        };
+        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+            startPoint: Vector2 { X: rect.x, Y: rect.y },
+            endPoint: Vector2 { X: rect.x, Y: rect.bottom() },
+        };
+        let Ok(brush) = (unsafe { dc.CreateLinearGradientBrush(&props, None, &coll) }) else {
+            return;
+        };
+        unsafe {
+            dc.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: rect.x,
+                        top: rect.y,
+                        right: rect.right(),
+                        bottom: rect.bottom(),
+                    },
+                    radiusX: radius,
+                    radiusY: radius,
+                },
+                &brush,
+            );
+        }
+    }
+
+    pub(super) fn stroke_vgrad_rr(
+        dc: &ID2D1DeviceContext,
+        rect: Rect,
+        radius: f32,
+        top: Rgba,
+        bot: Rgba,
+        stroke_w: f32,
+    ) {
+        use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D1_GRADIENT_STOP};
+        use windows::Win32::Graphics::Direct2D::{
+            D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+            D2D1_ROUNDED_RECT, ID2D1RenderTarget,
+        };
+        let to_c = |c: Rgba| D2D1_COLOR_F {
+            r: c.r as f32 / 255.0,
+            g: c.g as f32 / 255.0,
+            b: c.b as f32 / 255.0,
+            a: c.a as f32 / 255.0,
+        };
+        let stops = [
+            D2D1_GRADIENT_STOP { position: 0.0, color: to_c(top) },
+            D2D1_GRADIENT_STOP { position: 1.0, color: to_c(bot) },
+        ];
+        let Ok(coll) = (unsafe {
+            ID2D1RenderTarget::CreateGradientStopCollection(
+                dc,
+                &stops,
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            )
+        }) else {
+            return;
+        };
+        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+            startPoint: Vector2 { X: rect.x, Y: rect.y },
+            endPoint: Vector2 { X: rect.x, Y: rect.bottom() },
+        };
+        let Ok(brush) = (unsafe { dc.CreateLinearGradientBrush(&props, None, &coll) }) else {
+            return;
+        };
+        unsafe {
+            dc.DrawRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: rect.x,
+                        top: rect.y,
+                        right: rect.right(),
+                        bottom: rect.bottom(),
+                    },
+                    radiusX: radius,
+                    radiusY: radius,
+                },
+                &brush,
+                stroke_w,
+                None,
+            );
+        }
+    }
+
+    /// When `Glass -> Background == Wallpaper`, draws the real cached blurred desktop wallpaper
+    /// slice + v4 HSL vertical gradient tint behind the popup (`zero live per-frame blur cost`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw_popup_wallpaper_layer(
+        dc: &ID2D1DeviceContext,
+        factory: &ID2D1Factory1,
+        popup_hwnd: Option<HWND>,
+        mon_bounds: windows::Win32::Foundation::RECT,
+        lw: f32,
+        lh: f32,
+        radius_dip: f32,
+        glass: &crate::render::glass::ResolvedGlass,
+    ) {
+        if !glass.use_wallpaper_backdrop {
+            return;
+        }
+        let Some(ph) = popup_hwnd else { return };
+        let mut wr = windows::Win32::Foundation::RECT::default();
+        if unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(ph, &mut wr) }.is_err() {
+            return;
+        }
+        let r = Rect::new(0.0, 0.0, lw, lh);
+        crate::render::wallpaper_backdrop::draw_wallpaper_slice(
+            dc,
+            factory,
+            r,
+            radius_dip,
+            wr,
+            mon_bounds,
+        );
+        Self::fill_vgrad_rr(dc, r, radius_dip, glass.tint_top, glass.tint_bot);
     }
 
     pub(super) fn draw_popup_rim(
@@ -2785,27 +3309,29 @@ impl UnifiedBarState {
         radius_dip: f32,
         tok: &SemanticTokens,
     ) -> Result<()> {
-        let rim_col = if tok.high_contrast {
-            tok.bar_border
-        } else if tok.is_dark {
-            Rgba::new(255, 255, 255, 38)
-        } else {
-            Rgba::new(0, 0, 0, 26)
-        };
-        let rim = make_brush(dc, rim_col)?;
-        // Match DWM rounded clip edge cleanly with inset border radius (stroke_rr insets 0.5 DIP).
         let border_rad = if radius_dip > 0.5 {
             (radius_dip - 0.5).max(0.0)
         } else {
             0.0
         };
-        stroke_rr(dc, Rect::new(0.0, 0.0, lw, lh), border_rad, &rim, 1.0);
+        if tok.high_contrast {
+            let rim = make_brush(dc, tok.bar_border)?;
+            stroke_rr(dc, Rect::new(0.0, 0.0, lw, lh), border_rad, &rim, 1.0);
+        } else {
+            // Exact v4 top-lit vertical gradient glass rim (`16% -> 4.8%` dark, `70% -> 21%` light).
+            let (rt, rb) = if tok.is_dark {
+                (Rgba::new(255, 255, 255, 41), Rgba::new(255, 255, 255, 12))
+            } else {
+                (Rgba::new(255, 255, 255, 179), Rgba::new(255, 255, 255, 54))
+            };
+            Self::stroke_vgrad_rr(dc, Rect::new(0.5, 0.5, lw - 1.0, lh - 1.0), border_rad, rt, rb, 1.0);
+        }
         let spec_col = if tok.high_contrast {
             tok.specular_top
         } else if tok.is_dark {
-            Rgba::new(255, 255, 255, 72)
+            Rgba::new(255, 255, 255, 92)
         } else {
-            Rgba::new(255, 255, 255, 230)
+            Rgba::new(255, 255, 255, 240)
         };
         draw_specular_top_edge(dc, 0.0, 0.75, lw, radius_dip, spec_col);
         Ok(())

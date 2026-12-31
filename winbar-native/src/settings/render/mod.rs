@@ -11,8 +11,8 @@ use windows::Win32::Graphics::Direct2D::{
 use windows_numerics::Vector2;
 
 use crate::config::schema::{
-    BarStyle, ConfigThemeMode, LAYOUT_PRESETS, MediaBarStyle, MediaWheelAction, MotionPref,
-    SpotlightHotkey, WeatherUnit,
+    BarStyle, ConfigThemeMode, GlassBackground, LAYOUT_PRESETS, MediaBarStyle, MediaWheelAction,
+    MotionPref, SpotlightHotkey, WeatherUnit,
 };
 use crate::error::Result;
 use crate::render::glass::Rgba;
@@ -45,6 +45,9 @@ pub enum SliderId {
     BarOpacity,
     BlurStrength,
     CornerRadius,
+    GlassTint,
+    TaskbarPillRadius,
+    TaskbarPillPadding,
 }
 
 impl SliderId {
@@ -55,6 +58,9 @@ impl SliderId {
             Self::BarOpacity => (15, 100),
             Self::BlurStrength => (0, 100),
             Self::CornerRadius => (0, 16),
+            Self::GlassTint => (0, 100),
+            Self::TaskbarPillRadius => (0, 24),
+            Self::TaskbarPillPadding => (0, 48),
         }
     }
 }
@@ -81,6 +87,7 @@ pub enum SettingsAction {
     SetThemeMode(ConfigThemeMode),
     SetAccentColor(&'static str),
     SetBarStyle(BarStyle),
+    SetGlassBackground(GlassBackground),
     SetDisplayMonitor(String),
     CycleDisplayMonitor,
     TogglePopupBlur,
@@ -114,11 +121,26 @@ pub enum SettingsAction {
     ToggleReserveSpace,
     ToggleAutoHideFullscreen,
     ToggleLaunchAtLogin,
-    ToggleWinBarBanners,
+    FocusProfileName,
+    ClearProfileName,
     OpenConfigFolder,
     OpenCrashLog,
     ExportConfig,
     ImportConfig,
+    // Taskbar
+    ToggleTaskbarHideTray,
+    ToggleTaskbarHideClock,
+    SetTaskbarSearchMode(u8),
+    ToggleTaskbarHideTaskView,
+    ToggleTaskbarHideWidgets,
+    SetTaskbarAlignment(u8),
+    SetTaskbarSize(u8),
+    SetTaskbarCombine(u8),
+    ToggleTaskbarPillMode,
+    ToggleTaskbarAutofitPill,
+    ToggleTaskbarAutoHide,
+    ToggleTaskbarRestoreOnExit,
+    ResetTaskbarNow,
     // Updates
     CheckUpdates,
     InstallUpdate,
@@ -285,7 +307,28 @@ pub fn draw_settings_window(
     focused_action: Option<&SettingsAction>,
     tok: &SemanticTokens,
 ) -> Result<SettingsFrameOutput> {
-    let c = palette(tok);
+    let mut c = palette(tok);
+    if !tok.high_contrast && state.config.glass_background != GlassBackground::Solid {
+        // v4 liquid glass transparency: let live `HostBackdropBrush` / blurred `Wallpaper` shine through!
+        c.content_bg = Rgba::new(0, 0, 0, 0);
+        if c.is_dark {
+            c.sidebar_bg = Rgba::new(0, 0, 0, 28);
+            c.card_bg = Rgba::new(255, 255, 255, 16);
+            c.card_border = Rgba::new(255, 255, 255, 24);
+            c.divider = Rgba::new(255, 255, 255, 22);
+            c.nav_sel = Rgba::new(255, 255, 255, 26);
+            c.nav_hover = Rgba::new(255, 255, 255, 14);
+            c.brand_bg = Rgba::new(255, 255, 255, 16);
+        } else {
+            c.sidebar_bg = Rgba::new(255, 255, 255, 62);
+            c.card_bg = Rgba::new(255, 255, 255, 118);
+            c.card_border = Rgba::new(0, 0, 0, 18);
+            c.divider = Rgba::new(0, 0, 0, 18);
+            c.nav_sel = Rgba::new(255, 255, 255, 152);
+            c.nav_hover = Rgba::new(255, 255, 255, 88);
+            c.brand_bg = Rgba::new(255, 255, 255, 96);
+        }
+    }
     let mut hits = Vec::new();
     let mut drop_targets = Vec::new();
     let sidebar_w = SETTINGS_SIDEBAR_WIDTH;
@@ -400,8 +443,9 @@ pub fn draw_settings_window(
         }
         for pg in visible_items {
             let rr = Rect::new(10.0, ny, sidebar_w - 20.0, 38.0);
-            let sel = state.active_page == pg;
-            let hov = hovered_action == Some(&SettingsAction::SelectPage(pg));
+            let disabled = pg == SettingsPage::Taskbar;
+            let sel = !disabled && state.active_page == pg;
+            let hov = !disabled && hovered_action == Some(&SettingsAction::SelectPage(pg));
             if sel {
                 let sb = make_brush(dc, c.nav_sel)?;
                 fill_rr(dc, rr, 9.0, &sb);
@@ -413,7 +457,9 @@ pub fn draw_settings_window(
             }
             // Borderless vibrant vector outline icon (matches PixelPerch reference 1:1).
             let tint = pg.icon_tint();
-            let ic_col = if sel || hov {
+            let ic_col = if disabled {
+                Rgba::new(tint.r, tint.g, tint.b, 95)
+            } else if sel || hov {
                 tint
             } else {
                 Rgba::new(tint.r, tint.g, tint.b, 215)
@@ -434,10 +480,16 @@ pub fn draw_settings_window(
                 D2D_RECT_F {
                     left: rr.x + 42.0,
                     top: rr.y,
-                    right: rr.right() - 8.0,
+                    right: if disabled { rr.right() - 52.0 } else { rr.right() - 8.0 },
                     bottom: rr.bottom(),
                 },
-                if sel || hov { &fg_b } else { &muted_b },
+                if disabled {
+                    &dim_b
+                } else if sel || hov {
+                    &fg_b
+                } else {
+                    &muted_b
+                },
                 TextStyle {
                     family: DEFAULT_FONT_FAMILY,
                     size_dip: FONT_BODY + 0.75,
@@ -445,10 +497,33 @@ pub fn draw_settings_window(
                     centered: false,
                 },
             )?;
-            hits.push(SettingsHit {
-                rect: rr,
-                action: SettingsAction::SelectPage(pg),
-            });
+            if disabled {
+                let badge = Rect::new(rr.right() - 48.0, rr.y + 10.0, 40.0, 18.0);
+                let bb = make_brush(dc, Rgba::new(255, 255, 255, 18))?;
+                fill_rr(dc, badge, 9.0, &bb);
+                text.draw_text(
+                    dc,
+                    "Soon",
+                    D2D_RECT_F {
+                        left: badge.x,
+                        top: badge.y,
+                        right: badge.right(),
+                        bottom: badge.bottom(),
+                    },
+                    &dim_b,
+                    TextStyle {
+                        family: DEFAULT_FONT_FAMILY,
+                        size_dip: FONT_CAPTION - 0.5,
+                        semibold: true,
+                        centered: true,
+                    },
+                )?;
+            } else {
+                hits.push(SettingsHit {
+                    rect: rr,
+                    action: SettingsAction::SelectPage(pg),
+                });
+            }
             ny += 42.0;
         }
     }
@@ -650,6 +725,20 @@ pub fn draw_settings_window(
                 &mut content_hits,
             )?;
         }
+        SettingsPage::Taskbar => {
+            y = draw_taskbar_page(
+                dc,
+                text,
+                cx,
+                y,
+                cw,
+                state,
+                hovered_action,
+                &c,
+                tok,
+                &mut content_hits,
+            )?;
+        }
         SettingsPage::MenuBar => {
             y = draw_menubar_page(
                 dc,
@@ -666,7 +755,8 @@ pub fn draw_settings_window(
                 &mut drop_targets,
             )?;
         }
-        SettingsPage::Music => {
+        SettingsPage::Widgets => {
+            y = draw_section_label(dc, text, cx, y, cw, "MUSIC", &c)?;
             y = draw_music_page(
                 dc,
                 factory,
@@ -680,8 +770,8 @@ pub fn draw_settings_window(
                 tok,
                 &mut content_hits,
             )?;
-        }
-        SettingsPage::Calendar => {
+            y += 12.0;
+            y = draw_section_label(dc, text, cx, y, cw, "CLOCK & STATUS", &c)?;
             y = draw_calendar_page(
                 dc,
                 text,
@@ -694,8 +784,7 @@ pub fn draw_settings_window(
                 tok,
                 &mut content_hits,
             )?;
-        }
-        SettingsPage::Search => {
+            y += 12.0;
             y = draw_search_page(
                 dc,
                 text,
@@ -865,6 +954,7 @@ mod menubar_page;
 mod music_page;
 mod search_page;
 mod system_pages;
+mod taskbar_page;
 
 use appearance_page::draw_appearance_page;
 use calendar_page::draw_calendar_page;
@@ -878,3 +968,4 @@ use menubar_page::draw_menubar_page;
 use music_page::draw_music_page;
 use search_page::draw_search_page;
 use system_pages::draw_updates_about_page;
+use taskbar_page::draw_taskbar_page;

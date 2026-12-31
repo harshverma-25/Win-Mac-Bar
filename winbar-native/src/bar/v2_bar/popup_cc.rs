@@ -7,15 +7,13 @@ impl UnifiedBarState {
         };
         let tok = self.runtime.tokens();
         let cfg = self.runtime.config();
-        let blur_rgb = crate::render::glass::acrylic_tint_rgb(tok.popup_bg_rgb, tok.is_dark);
-        let blur_on =
-            !tok.high_contrast && self.transparency_on && cfg.popup_blur && cfg.blur_strength > 0;
-        let glass = resolve_glass_for_tokens(
-            if blur_on {
-                GlassMaterial::Frosted
+        let glass = crate::render::glass::resolve_glass_for_config(
+            if cfg.popup_blur {
+                cfg.glass_background
             } else {
-                GlassMaterial::Solid
+                crate::config::schema::GlassBackground::Solid
             },
+            cfg.glass_tint,
             &tok,
             cfg.bar_opacity as f32,
             cfg.blur_strength,
@@ -23,23 +21,7 @@ impl UnifiedBarState {
             true,
             self.transparency_on,
         );
-        if let Some(ph) = self.popup_hwnd {
-            if blur_on {
-                let eff_a = crate::render::glass::acrylic_tint_alpha(
-                    cfg.bar_opacity as f32,
-                    cfg.blur_strength,
-                    tok.is_dark,
-                );
-                crate::render::win32_blur::apply_window_acrylic(
-                    ph,
-                    blur_rgb,
-                    eff_a,
-                    cfg.blur_strength,
-                );
-            } else {
-                crate::render::win32_blur::clear_window_blur(ph);
-            }
-        }
+        // Do NOT call `clear_window_blur` — `ACCENT_DISABLED` disables `HostBackdropBrush` on Win11!
         host.apply_glass(&glass)?;
         let factory = self.gpu.d2d_factory.clone();
         let dpi = self.dpi;
@@ -49,8 +31,11 @@ impl UnifiedBarState {
         let state = &self.cc_state;
         let text = &mut self.text;
         let pop_radius_dip = Self::popup_corner_radius(self.runtime.config().corner_style);
+        let popup_hwnd = self.popup_hwnd;
+        let mon_bounds = self.monitor_bounds;
         let mut new_hits = Vec::new();
         host.draw_content(dpi, |dc, _, _| {
+            Self::draw_popup_wallpaper_layer(dc, &factory, popup_hwnd, mon_bounds, lw, lh, pop_radius_dip, &glass);
             new_hits = draw_control_center(dc, &factory, text, lw, lh, state, hovered, &tok)?;
             Self::draw_popup_rim(dc, lw, lh, pop_radius_dip, &tok)?;
             Ok(())
@@ -148,7 +133,12 @@ impl UnifiedBarState {
             .spawn(move || {
                 let _apt = ApartmentGuard::init_sta("cc-mixer").ok();
                 let sessions = list_audio_sessions();
-                let _ = tx.try_send(CcAsyncEvent::AudioSessions { token, sessions });
+                let outputs = crate::services::audio::list_audio_outputs();
+                let _ = tx.try_send(CcAsyncEvent::AudioSessions {
+                    token,
+                    sessions,
+                    outputs,
+                });
                 unsafe {
                     let _ = PostMessageW(
                         Some(HWND(hwnd_raw as *mut _)),
@@ -388,9 +378,16 @@ impl UnifiedBarState {
                     let _ = self.render_bar();
                     dirty = true;
                 }
-                CcAsyncEvent::AudioSessions { token, sessions } => {
+                CcAsyncEvent::AudioSessions {
+                    token,
+                    sessions,
+                    outputs,
+                } => {
                     if !self.cc_state.mixer_req.is_fresh(token) {
                         continue;
+                    }
+                    if let ServiceOutcome::Success(list) = outputs {
+                        self.cc_state.audio_outputs = list;
                     }
                     match sessions {
                         ServiceOutcome::Success(list) => {
@@ -431,6 +428,21 @@ impl UnifiedBarState {
             return Ok(());
         };
         let tok = self.runtime.tokens();
+        let cfg = self.runtime.config();
+        let glass = crate::render::glass::resolve_glass_for_config(
+            if cfg.popup_blur {
+                cfg.glass_background
+            } else {
+                crate::config::schema::GlassBackground::Solid
+            },
+            cfg.glass_tint,
+            &tok,
+            cfg.bar_opacity as f32,
+            cfg.blur_strength,
+            GlassSurface::Popup,
+            true,
+            self.transparency_on,
+        );
         let factory = self.gpu.d2d_factory.clone();
         let dpi = self.dpi;
         let lw = self.popup_w_dip;
@@ -439,8 +451,11 @@ impl UnifiedBarState {
         let state = &self.cc_state;
         let text = &mut self.text;
         let pop_radius_dip = Self::popup_corner_radius(self.runtime.config().corner_style);
+        let popup_hwnd = self.popup_hwnd;
+        let mon_bounds = self.monitor_bounds;
         let mut new_hits = Vec::new();
         host.draw_content(dpi, |dc, _, _| {
+            Self::draw_popup_wallpaper_layer(dc, &factory, popup_hwnd, mon_bounds, lw, lh, pop_radius_dip, &glass);
             new_hits = draw_control_center(dc, &factory, text, lw, lh, state, hovered, &tok)?;
             Self::draw_popup_rim(dc, lw, lh, pop_radius_dip, &tok)?;
             Ok(())
@@ -897,6 +912,45 @@ impl UnifiedBarState {
             }
             CcAction::OpenSettings => {
                 self.open_settings_window(SettingsPage::MenuBar);
+            }
+            CcAction::LockSession => {
+                self.close_popup();
+                let _ = crate::services::system_actions::execute_power_action(
+                    crate::services::system_actions::PowerAction::Lock,
+                );
+            }
+            CcAction::SelectAudioOutput(idx) => {
+                if let Some(dev) = self.cc_state.audio_outputs.get(idx).cloned() {
+                    for d in &mut self.cc_state.audio_outputs {
+                        d.active = d.id == dev.id;
+                    }
+                    let token = self.cc_state.mixer_req.begin();
+                    let tx = self.cc_tx.clone();
+                    let hwnd_raw = self.bar_hwnd.0 as isize;
+                    let target_id = dev.id;
+                    let _ = self.bg_pool.spawn(move || {
+                        let _apt = ApartmentGuard::init_sta("cc-out-switch").ok();
+                        let _ = crate::services::audio::set_default_audio_output(&target_id);
+                        let snap = crate::services::audio::query_master_audio();
+                        let outputs = crate::services::audio::list_audio_outputs();
+                        let sessions = list_audio_sessions();
+                        let _ = tx.try_send(CcAsyncEvent::MasterAudio { snap });
+                        let _ = tx.try_send(CcAsyncEvent::AudioSessions {
+                            token,
+                            sessions,
+                            outputs,
+                        });
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(HWND(hwnd_raw as *mut _)),
+                                WM_APP_CC_UPDATE,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    });
+                    let _ = self.render_cc_popup();
+                }
             }
             CcAction::ToggleMute => {
                 self.audio_worker.toggle_master_mute();
