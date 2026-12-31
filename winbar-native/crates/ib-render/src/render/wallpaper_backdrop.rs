@@ -200,7 +200,8 @@ pub fn draw_wallpaper_slice(
     let ww = (win_screen_rect.right - win_screen_rect.left).max(1) as f32;
     let wh = (win_screen_rect.bottom - win_screen_rect.top).max(1) as f32;
 
-    let sx0 = ((win_screen_rect.left - mon_bounds.left) as f32 / mw).clamp(0.0, 1.0) * wall.w as f32;
+    let sx0 =
+        ((win_screen_rect.left - mon_bounds.left) as f32 / mw).clamp(0.0, 1.0) * wall.w as f32;
     let sy0 = ((win_screen_rect.top - mon_bounds.top) as f32 / mh).clamp(0.0, 1.0) * wall.h as f32;
     let sx1 = ((win_screen_rect.left - mon_bounds.left) as f32 + ww) / mw * wall.w as f32;
     let sy1 = ((win_screen_rect.top - mon_bounds.top) as f32 + wh) / mh * wall.h as f32;
@@ -257,11 +258,13 @@ pub fn draw_wallpaper_slice(
     }
 
     let Ok(geo) = (unsafe {
-        factory.CreateRoundedRectangleGeometry(&windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT {
-            rect: dst_rect,
-            radiusX: r,
-            radiusY: r,
-        })
+        factory.CreateRoundedRectangleGeometry(
+            &windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT {
+                rect: dst_rect,
+                radiusX: r,
+                radiusY: r,
+            },
+        )
     }) else {
         return false;
     };

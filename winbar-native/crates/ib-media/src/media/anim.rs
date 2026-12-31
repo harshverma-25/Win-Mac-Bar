@@ -393,7 +393,8 @@ impl MediaAnimState {
             ];
             let k = 1.0 - (-14.0 * dt).exp();
             for i in 0..5 {
-                self.pill_wave_bars[i] += (targets[i].clamp(0.20, 1.0) - self.pill_wave_bars[i]) * k;
+                self.pill_wave_bars[i] +=
+                    (targets[i].clamp(0.20, 1.0) - self.pill_wave_bars[i]) * k;
             }
             self.beat_pulse = 0.5 + 0.5 * (p * 1.35).sin();
             bar_dirty = true;
@@ -448,8 +449,16 @@ impl MediaAnimState {
             self.tab_indicator_vel = 0.0;
             self.tab_content_t = 1.0;
         } else if tab_diff.abs() > 0.002 || self.tab_indicator_vel.abs() > 0.01 {
-            let stiffness = if mode == MotionMode::Crisp { 320.0 } else { 240.0 };
-            let damping = if mode == MotionMode::Crisp { 31.0 } else { 25.0 };
+            let stiffness = if mode == MotionMode::Crisp {
+                320.0
+            } else {
+                240.0
+            };
+            let damping = if mode == MotionMode::Crisp {
+                31.0
+            } else {
+                25.0
+            };
             let step_dt = raw_dt.min(0.033);
             let accel = stiffness * tab_diff - damping * self.tab_indicator_vel;
             self.tab_indicator_vel += accel * step_dt;
@@ -474,8 +483,7 @@ impl MediaAnimState {
 
         // 4c. Gentle breathing ambient glow on active Play/Pause button.
         if is_playing && popup_open && mode != MotionMode::Reduced {
-            self.play_glow_phase =
-                (self.play_glow_phase + raw_dt * 2.4) % std::f32::consts::TAU;
+            self.play_glow_phase = (self.play_glow_phase + raw_dt * 2.4) % std::f32::consts::TAU;
             popup_dirty = true;
         }
 
@@ -788,18 +796,58 @@ mod tests {
     fn bar_hover_and_wave_bars_settle_to_idle() {
         let mut a = MediaAnimState::default();
         a.set_bar_hovered(true, MotionMode::Expressive);
-        assert!(a.needs_tick(MotionMode::Expressive, false, false, false, false, false, false));
+        assert!(a.needs_tick(
+            MotionMode::Expressive,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false
+        ));
         for _ in 0..40 {
-            a.step_dt(0.016, MotionMode::Expressive, true, false, false, false, false, false, false, false, false);
+            a.step_dt(
+                0.016,
+                MotionMode::Expressive,
+                true,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+            );
         }
         assert!(a.bar_hover_t > 0.98);
         assert!(a.pill_wave_bars.iter().any(|&v| v > 0.25));
         a.set_bar_hovered(false, MotionMode::Expressive);
         for _ in 0..80 {
-            a.step_dt(0.016, MotionMode::Expressive, false, false, false, false, false, false, false, false, false);
+            a.step_dt(
+                0.016,
+                MotionMode::Expressive,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+            );
         }
         assert_eq!(a.bar_hover_t, 0.0);
-        assert!(!a.needs_tick(MotionMode::Expressive, false, false, false, false, false, false));
+        assert!(!a.needs_tick(
+            MotionMode::Expressive,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false
+        ));
     }
 
     #[test]

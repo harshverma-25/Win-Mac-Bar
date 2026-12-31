@@ -400,8 +400,11 @@ impl UnifiedBarState {
         let bar_alpha = if tok.high_contrast {
             255
         } else {
-            let scrim =
-                crate::render::glass::glass_tint_alpha(cfg_glass_tint, glass.effective, tok.is_dark);
+            let scrim = crate::render::glass::glass_tint_alpha(
+                cfg_glass_tint,
+                glass.effective,
+                tok.is_dark,
+            );
             (scrim * 255.0).round().clamp(32.0, 255.0) as u8
         };
         let media_has_session = self.runtime.media.snapshot.has_session;
@@ -3173,8 +3176,14 @@ impl UnifiedBarState {
             a: c.a as f32 / 255.0,
         };
         let stops = [
-            D2D1_GRADIENT_STOP { position: 0.0, color: to_c(top) },
-            D2D1_GRADIENT_STOP { position: 1.0, color: to_c(bot) },
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: to_c(top),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: to_c(bot),
+            },
         ];
         let Ok(coll) = (unsafe {
             ID2D1RenderTarget::CreateGradientStopCollection(
@@ -3187,8 +3196,14 @@ impl UnifiedBarState {
             return;
         };
         let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-            startPoint: Vector2 { X: rect.x, Y: rect.y },
-            endPoint: Vector2 { X: rect.x, Y: rect.bottom() },
+            startPoint: Vector2 {
+                X: rect.x,
+                Y: rect.y,
+            },
+            endPoint: Vector2 {
+                X: rect.x,
+                Y: rect.bottom(),
+            },
         };
         let Ok(brush) = (unsafe { dc.CreateLinearGradientBrush(&props, None, &coll) }) else {
             return;
@@ -3230,8 +3245,14 @@ impl UnifiedBarState {
             a: c.a as f32 / 255.0,
         };
         let stops = [
-            D2D1_GRADIENT_STOP { position: 0.0, color: to_c(top) },
-            D2D1_GRADIENT_STOP { position: 1.0, color: to_c(bot) },
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: to_c(top),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: to_c(bot),
+            },
         ];
         let Ok(coll) = (unsafe {
             ID2D1RenderTarget::CreateGradientStopCollection(
@@ -3244,8 +3265,14 @@ impl UnifiedBarState {
             return;
         };
         let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-            startPoint: Vector2 { X: rect.x, Y: rect.y },
-            endPoint: Vector2 { X: rect.x, Y: rect.bottom() },
+            startPoint: Vector2 {
+                X: rect.x,
+                Y: rect.y,
+            },
+            endPoint: Vector2 {
+                X: rect.x,
+                Y: rect.bottom(),
+            },
         };
         let Ok(brush) = (unsafe { dc.CreateLinearGradientBrush(&props, None, &coll) }) else {
             return;
@@ -3292,12 +3319,7 @@ impl UnifiedBarState {
         }
         let r = Rect::new(0.0, 0.0, lw, lh);
         crate::render::wallpaper_backdrop::draw_wallpaper_slice(
-            dc,
-            factory,
-            r,
-            radius_dip,
-            wr,
-            mon_bounds,
+            dc, factory, r, radius_dip, wr, mon_bounds,
         );
         Self::fill_vgrad_rr(dc, r, radius_dip, glass.tint_top, glass.tint_bot);
     }
@@ -3324,7 +3346,14 @@ impl UnifiedBarState {
             } else {
                 (Rgba::new(255, 255, 255, 179), Rgba::new(255, 255, 255, 54))
             };
-            Self::stroke_vgrad_rr(dc, Rect::new(0.5, 0.5, lw - 1.0, lh - 1.0), border_rad, rt, rb, 1.0);
+            Self::stroke_vgrad_rr(
+                dc,
+                Rect::new(0.5, 0.5, lw - 1.0, lh - 1.0),
+                border_rad,
+                rt,
+                rb,
+                1.0,
+            );
         }
         let spec_col = if tok.high_contrast {
             tok.specular_top

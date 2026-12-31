@@ -1,6 +1,6 @@
 [package]
 name = "ib-updater"
-version = "3.0.7"
+version = "3.0.8"
 edition = "2024"
 license = "MIT"
 description = "Infinity Bar self-updater: GitHub release fetch, SHA-256 & signature verification, safe PE apply"

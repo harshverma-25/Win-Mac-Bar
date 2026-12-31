@@ -65,7 +65,12 @@ pub(super) fn draw_mixer_page(
             if dev.active {
                 let bg = make_brush(
                     dc,
-                    Rgba::new(tok.accent.r, tok.accent.g, tok.accent.b, if tok.is_dark { 58 } else { 42 }),
+                    Rgba::new(
+                        tok.accent.r,
+                        tok.accent.g,
+                        tok.accent.b,
+                        if tok.is_dark { 58 } else { 42 },
+                    ),
                 )?;
                 let bd = make_brush(dc, Rgba::new(tok.accent.r, tok.accent.g, tok.accent.b, 92))?;
                 fill_rr(dc, rr, 11.0, &bg);

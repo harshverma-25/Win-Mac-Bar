@@ -5,4 +5,3 @@ pub(crate) use ib_core::{config, error};
 pub mod render;
 pub mod theme;
 pub mod ui;
-

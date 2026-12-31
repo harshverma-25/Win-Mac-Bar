@@ -141,7 +141,8 @@ impl HomePanelState {
     }
 
     pub fn is_copied(&self, id: u64) -> bool {
-        self.copied_flash.is_some_and(|(cid, rem)| cid == id && rem > 0.0)
+        self.copied_flash
+            .is_some_and(|(cid, rem)| cid == id && rem > 0.0)
     }
 
     pub fn caret_visible(&self) -> bool {
@@ -160,8 +161,8 @@ impl HomePanelState {
     }
 
     pub fn needs_tick(&self) -> bool {
-        let preview_anim = self.preview_clip_id.is_some()
-            && (self.preview_closing || self.preview_t < 0.999);
+        let preview_anim =
+            self.preview_clip_id.is_some() && (self.preview_closing || self.preview_t < 0.999);
         (self.tab_target - self.tab_pos).abs() > 0.002
             || self.tab_vel.abs() > 0.01
             || self.tab_content_t < 0.999
@@ -198,8 +199,16 @@ impl HomePanelState {
         } else {
             let diff = self.tab_target - self.tab_pos;
             if diff.abs() > 0.002 || self.tab_vel.abs() > 0.01 {
-                let stiffness = if mode == MotionMode::Crisp { 320.0 } else { 240.0 };
-                let damping = if mode == MotionMode::Crisp { 31.0 } else { 25.0 };
+                let stiffness = if mode == MotionMode::Crisp {
+                    320.0
+                } else {
+                    240.0
+                };
+                let damping = if mode == MotionMode::Crisp {
+                    31.0
+                } else {
+                    25.0
+                };
                 let dt = raw_dt.min(0.033);
                 let accel = stiffness * diff - damping * self.tab_vel;
                 self.tab_vel += accel * dt;

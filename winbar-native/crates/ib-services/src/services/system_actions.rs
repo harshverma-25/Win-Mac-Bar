@@ -231,7 +231,10 @@ fn nl_take(d: &mut &[u8], field: &[u8]) -> bool {
 fn night_light_read(state: &[u8]) -> Option<(u64, bool)> {
     let mut d = state.strip_prefix(NL_HEAD)?;
     let written = nl_varint(&mut d)?;
-    let (&size, body) = d.strip_prefix(NL_MIDDLE)?.strip_suffix(&[0; 3])?.split_first()?;
+    let (&size, body) = d
+        .strip_prefix(NL_MIDDLE)?
+        .strip_suffix(&[0; 3])?
+        .split_first()?;
     let mut d = body
         .strip_prefix(NL_BODY)
         .filter(|_| size < 128 && size as usize == body.len())?;

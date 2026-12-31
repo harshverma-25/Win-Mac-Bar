@@ -349,8 +349,25 @@ pub fn cleanup_handover_backup() {
     }
 }
 
+/// Writes an explicit health acknowledgment if this process was launched by `--update-handover`.
+/// Called immediately after the main bar window is shown (`ShowWindow`).
+pub fn acknowledge_update_health() {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(idx) = args.iter().position(|a| a == "--update-health-file")
+        && let Some(path) = args.get(idx + 1)
+    {
+        acknowledge_update_health_at(Path::new(path));
+    }
+}
+
+/// Writes the health acknowledgment marker to `path`.
+pub fn acknowledge_update_health_at(path: &Path) {
+    let _ = fs::write(path, format!("ok {}\n", std::process::id()));
+}
+
 /// Handles the pure-Rust `--update-handover <pid> <installed|portable> <target_path>` mode.
-/// Runs with zero console/PowerShell windows and rolls back `.bak` if a portable update crashes on boot.
+/// Runs with zero console/PowerShell windows and requires an explicit health acknowledgment
+/// from the updated portable binary (otherwise terminates it and rolls back `.bak`).
 pub fn handle_update_handover(args: &[String]) -> Option<i32> {
     let idx = args.iter().position(|a| a == "--update-handover")?;
     let pid: u32 = args.get(idx + 1).and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -378,19 +395,26 @@ pub fn handle_update_handover(args: &[String]) -> Option<i32> {
         }
         "portable" => {
             let me = std::env::current_exe().unwrap_or_default();
+            let health_file =
+                std::env::temp_dir().join(format!("infinitybar-health-{}.ack", std::process::id()));
+            let _ = fs::remove_file(&health_file);
             let started = std::process::Command::new(&target)
+                .args(["--update-health-file", &health_file.to_string_lossy()])
                 .creation_flags(DETACHED_SILENT_FLAGS)
                 .spawn();
             let ok = match started {
                 Ok(mut child) => {
-                    // Watch the first 6 seconds: if it crashes immediately, roll back to `.bak`.
-                    let deadline =
-                        std::time::Instant::now() + std::time::Duration::from_secs(6);
-                    let mut healthy = true;
+                    // Wait up to 8 seconds for explicit UI health acknowledgment.
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+                    let mut healthy = false;
                     while std::time::Instant::now() < deadline {
+                        if health_file.is_file() {
+                            healthy = true;
+                            break;
+                        }
                         match child.try_wait() {
                             Ok(Some(status)) => {
-                                healthy = status.success();
+                                healthy = status.success() && health_file.is_file();
                                 break;
                             }
                             Ok(None) => {
@@ -399,10 +423,15 @@ pub fn handle_update_handover(args: &[String]) -> Option<i32> {
                             Err(_) => break,
                         }
                     }
+                    if !healthy {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
                     healthy
                 }
                 Err(_) => false,
             };
+            let _ = fs::remove_file(&health_file);
             if !ok && me != target && me.exists() {
                 let _ = move_file_replacing(&me, &target);
                 let _ = std::process::Command::new(&target)
@@ -472,5 +501,20 @@ pub fn apply_verified_update(verified_exe: &Path) -> Result<bool, String> {
             }
             Ok(true)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writes_explicit_update_health_ack() {
+        let ack = std::env::temp_dir().join(format!("ib-health-test-{}.ack", std::process::id()));
+        let _ = fs::remove_file(&ack);
+        acknowledge_update_health_at(&ack);
+        let body = fs::read_to_string(&ack).expect("health ack written");
+        assert!(body.starts_with("ok "));
+        let _ = fs::remove_file(&ack);
     }
 }

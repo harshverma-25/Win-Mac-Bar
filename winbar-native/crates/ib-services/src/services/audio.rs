@@ -123,7 +123,8 @@ pub fn list_audio_outputs() -> ServiceOutcome<Vec<AudioOutputDevice>> {
         let Ok(dev) = (unsafe { collection.Item(i) }) else {
             continue;
         };
-        let Some(id) = (unsafe { dev.GetId().ok() }).and_then(|p| CoTaskMemPwstr(p).to_lossy_string())
+        let Some(id) =
+            (unsafe { dev.GetId().ok() }).and_then(|p| CoTaskMemPwstr(p).to_lossy_string())
         else {
             continue;
         };

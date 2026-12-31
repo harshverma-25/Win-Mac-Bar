@@ -270,7 +270,13 @@ pub(super) fn draw_local_tab(
     }
 
     let btn = Rect::new(pad, lh - 46.0, content_w, 34.0);
-    draw_bento_card(dc, btn, 12.0, hovered == Some(MediaAction::RescanLocal), tok)?;
+    draw_bento_card(
+        dc,
+        btn,
+        12.0,
+        hovered == Some(MediaAction::RescanLocal),
+        tok,
+    )?;
     text.draw_text(
         dc,
         &format!("Refresh library ({} indexed)", state.local_tracks.len()),

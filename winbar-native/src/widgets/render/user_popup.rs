@@ -25,9 +25,9 @@ use crate::widgets::timer::{TimerPhase, TimerStatus, monotonic_now_ms};
 use crate::widgets::user::{HomePanelState, HomeTab};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D1_GRADIENT_STOP};
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_CAP_STYLE_ROUND, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2,
-    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT,
-    D2D1_STROKE_STYLE_PROPERTIES, ID2D1Bitmap, ID2D1RenderTarget,
+    D2D1_CAP_STYLE_ROUND, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_LINE_JOIN_ROUND,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
+    ID2D1Bitmap, ID2D1RenderTarget,
 };
 use windows_numerics::Matrix3x2;
 
@@ -295,7 +295,9 @@ fn draw_rounded_bitmap_fit(
     Some(drawn)
 }
 
-fn round_stroke(factory: &ID2D1Factory1) -> Option<windows::Win32::Graphics::Direct2D::ID2D1StrokeStyle> {
+fn round_stroke(
+    factory: &ID2D1Factory1,
+) -> Option<windows::Win32::Graphics::Direct2D::ID2D1StrokeStyle> {
     let props = D2D1_STROKE_STYLE_PROPERTIES {
         startCap: D2D1_CAP_STYLE_ROUND,
         endCap: D2D1_CAP_STYLE_ROUND,
@@ -309,7 +311,14 @@ fn round_stroke(factory: &ID2D1Factory1) -> Option<windows::Win32::Graphics::Dir
 }
 
 /// Crisp custom vector eye icon (for clipboard Live Preview).
-fn draw_eye_icon(dc: &ID2D1DeviceContext, factory: &ID2D1Factory1, cx: f32, cy: f32, r: f32, col: Rgba) {
+fn draw_eye_icon(
+    dc: &ID2D1DeviceContext,
+    factory: &ID2D1Factory1,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    col: Rgba,
+) {
     let Ok(b) = make_brush(dc, col) else { return };
     let stroke = round_stroke(factory);
     unsafe {
@@ -320,14 +329,24 @@ fn draw_eye_icon(dc: &ID2D1DeviceContext, factory: &ID2D1Factory1, cx: f32, cy: 
                 Vector2 { X: cx - r, Y: cy },
                 windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_BEGIN_HOLLOW,
             );
-            sink.AddQuadraticBezier(&windows::Win32::Graphics::Direct2D::D2D1_QUADRATIC_BEZIER_SEGMENT {
-                point1: Vector2 { X: cx, Y: cy - r * 0.92 },
-                point2: Vector2 { X: cx + r, Y: cy },
-            });
-            sink.AddQuadraticBezier(&windows::Win32::Graphics::Direct2D::D2D1_QUADRATIC_BEZIER_SEGMENT {
-                point1: Vector2 { X: cx, Y: cy + r * 0.92 },
-                point2: Vector2 { X: cx - r, Y: cy },
-            });
+            sink.AddQuadraticBezier(
+                &windows::Win32::Graphics::Direct2D::D2D1_QUADRATIC_BEZIER_SEGMENT {
+                    point1: Vector2 {
+                        X: cx,
+                        Y: cy - r * 0.92,
+                    },
+                    point2: Vector2 { X: cx + r, Y: cy },
+                },
+            );
+            sink.AddQuadraticBezier(
+                &windows::Win32::Graphics::Direct2D::D2D1_QUADRATIC_BEZIER_SEGMENT {
+                    point1: Vector2 {
+                        X: cx,
+                        Y: cy + r * 0.92,
+                    },
+                    point2: Vector2 { X: cx - r, Y: cy },
+                },
+            );
             sink.EndFigure(windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_END_OPEN);
             if sink.Close().is_ok() {
                 dc.DrawGeometry(&path, &b, 1.35, stroke.as_ref());
@@ -345,35 +364,66 @@ fn draw_eye_icon(dc: &ID2D1DeviceContext, factory: &ID2D1Factory1, cx: f32, cy: 
 }
 
 /// Crisp custom vector download arrow (for update pill).
-fn draw_download_icon(dc: &ID2D1DeviceContext, factory: &ID2D1Factory1, cx: f32, cy: f32, s: f32, col: Rgba) {
+fn draw_download_icon(
+    dc: &ID2D1DeviceContext,
+    factory: &ID2D1Factory1,
+    cx: f32,
+    cy: f32,
+    s: f32,
+    col: Rgba,
+) {
     let Ok(b) = make_brush(dc, col) else { return };
     let stroke = round_stroke(factory);
     let h = s * 0.5;
     unsafe {
         dc.DrawLine(
-            Vector2 { X: cx, Y: cy - h * 0.9 },
-            Vector2 { X: cx, Y: cy + h * 0.35 },
+            Vector2 {
+                X: cx,
+                Y: cy - h * 0.9,
+            },
+            Vector2 {
+                X: cx,
+                Y: cy + h * 0.35,
+            },
             &b,
             1.45,
             stroke.as_ref(),
         );
         dc.DrawLine(
-            Vector2 { X: cx - h * 0.55, Y: cy - h * 0.1 },
-            Vector2 { X: cx, Y: cy + h * 0.42 },
+            Vector2 {
+                X: cx - h * 0.55,
+                Y: cy - h * 0.1,
+            },
+            Vector2 {
+                X: cx,
+                Y: cy + h * 0.42,
+            },
             &b,
             1.45,
             stroke.as_ref(),
         );
         dc.DrawLine(
-            Vector2 { X: cx + h * 0.55, Y: cy - h * 0.1 },
-            Vector2 { X: cx, Y: cy + h * 0.42 },
+            Vector2 {
+                X: cx + h * 0.55,
+                Y: cy - h * 0.1,
+            },
+            Vector2 {
+                X: cx,
+                Y: cy + h * 0.42,
+            },
             &b,
             1.45,
             stroke.as_ref(),
         );
         dc.DrawLine(
-            Vector2 { X: cx - h * 0.72, Y: cy + h * 0.85 },
-            Vector2 { X: cx + h * 0.72, Y: cy + h * 0.85 },
+            Vector2 {
+                X: cx - h * 0.72,
+                Y: cy + h * 0.85,
+            },
+            Vector2 {
+                X: cx + h * 0.72,
+                Y: cy + h * 0.85,
+            },
             &b,
             1.45,
             stroke.as_ref(),
@@ -404,7 +454,14 @@ fn draw_grip_dots(dc: &ID2D1DeviceContext, x: f32, cy: f32, col: Rgba) {
 }
 
 /// Crisp vector `+` icon for the To-do composer button.
-fn draw_plus_icon(dc: &ID2D1DeviceContext, factory: &ID2D1Factory1, cx: f32, cy: f32, r: f32, col: Rgba) {
+fn draw_plus_icon(
+    dc: &ID2D1DeviceContext,
+    factory: &ID2D1Factory1,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    col: Rgba,
+) {
     let Ok(b) = make_brush(dc, col) else { return };
     let stroke = round_stroke(factory);
     unsafe {
@@ -599,7 +656,10 @@ pub(super) fn draw_home_panel(
             },
         )?;
     }
-    let av_rim = make_brush(dc, Rgba::new(255, 255, 255, if tok.is_dark { 48 } else { 90 }))?;
+    let av_rim = make_brush(
+        dc,
+        Rgba::new(255, 255, 255, if tok.is_dark { 48 } else { 90 }),
+    )?;
     unsafe {
         dc.DrawEllipse(
             &D2D1_ELLIPSE {
@@ -776,7 +836,18 @@ pub(super) fn draw_home_panel(
 
     // ── 2. Original Two-Zone Focus & Timer Bento Card ──
     let tc = Rect::new(PAD, y, cw, TIMER_H);
-    draw_focus_timer_card(dc, factory, text, tc, bundle, timer_rem_ms, home, hov, tok, hits)?;
+    draw_focus_timer_card(
+        dc,
+        factory,
+        text,
+        tc,
+        bundle,
+        timer_rem_ms,
+        home,
+        hov,
+        tok,
+        hits,
+    )?;
     y += TIMER_H + 10.0;
 
     // ── 3. Damped-spring 2-tab segmented bar: Clipboard | To do ──
@@ -869,7 +940,11 @@ pub(super) fn draw_home_panel(
                 right: tr.right(),
                 bottom: tr.bottom(),
             },
-            if selected || hov == Some(act) { &fg } else { &muted },
+            if selected || hov == Some(act) {
+                &fg
+            } else {
+                &muted
+            },
             TextStyle {
                 family: DEFAULT_FONT_FAMILY,
                 size_dip: FONT_BODY,
@@ -908,7 +983,9 @@ pub(super) fn draw_home_panel(
         };
         crate::render::d2d_helpers::with_axis_clip(dc, clip_r, |dc| {
             crate::render::d2d_helpers::with_transform(dc, xform, |dc| {
-                draw_clip_preview_overlay(dc, factory, text, list_area, entry, home, hov, tok, p_t, hits)
+                draw_clip_preview_overlay(
+                    dc, factory, text, list_area, entry, home, hov, tok, p_t, hits,
+                )
             })
         })?;
         return Ok(());
@@ -994,7 +1071,10 @@ fn draw_focus_timer_card(
                 &halo_b,
             );
         }
-        let track_b = make_brush(dc, Rgba::new(255, 255, 255, if tok.is_dark { 30 } else { 36 }))?;
+        let track_b = make_brush(
+            dc,
+            Rgba::new(255, 255, 255, if tok.is_dark { 30 } else { 36 }),
+        )?;
         unsafe {
             dc.DrawEllipse(
                 &D2D1_ELLIPSE {
@@ -1177,7 +1257,10 @@ fn draw_focus_timer_card(
         };
         let g_end = mix_rgba(tok.accent, Rgba::new(112, 74, 240, 255), 0.52);
         fill_linear_rr(dc, hero_r, 13.0, g_start, g_end);
-        let hero_rim = make_brush(dc, Rgba::new(255, 255, 255, if hero_hov { 105 } else { 58 }))?;
+        let hero_rim = make_brush(
+            dc,
+            Rgba::new(255, 255, 255, if hero_hov { 105 } else { 58 }),
+        )?;
         stroke_rr(dc, hero_r, 13.0, &hero_rim, 0.9);
 
         let badge = Rect::new(hero_r.x + 10.0, hero_r.y + 10.0, 34.0, 34.0);
@@ -1185,7 +1268,15 @@ fn draw_focus_timer_card(
         fill_rr(dc, badge, 11.0, &bb);
         let white_b = as_brush(&make_brush(dc, Rgba::new(255, 255, 255, 255))?)?;
         let soft_w = as_brush(&make_brush(dc, Rgba::new(255, 255, 255, 205))?)?;
-        draw_catalog_icon(dc, factory, "dnd", badge.x + 9.0, badge.y + 9.0, 16.0, &white_b);
+        draw_catalog_icon(
+            dc,
+            factory,
+            "dnd",
+            badge.x + 9.0,
+            badge.y + 9.0,
+            16.0,
+            &white_b,
+        );
 
         text.draw_text(
             dc,
@@ -1229,7 +1320,15 @@ fn draw_focus_timer_card(
         // Right zone: `QUICK TIMER` caption + 3 sleek equal preset pills.
         let right_x = hero_r.right() + 12.0;
         let right_w = tc.right() - 10.0 - right_x;
-        draw_catalog_icon(dc, factory, "timer", right_x + 1.0, tc.y + 11.5, 11.5, &muted);
+        draw_catalog_icon(
+            dc,
+            factory,
+            "timer",
+            right_x + 1.0,
+            tc.y + 11.5,
+            11.5,
+            &muted,
+        );
         text.draw_text(
             dc,
             "QUICK TIMER",
@@ -1305,7 +1404,15 @@ fn draw_stash_tab(
         let badge = Rect::new(cx - 24.0, cy - 24.0, 48.0, 48.0);
         let bb = make_brush(dc, with_alpha(tok.accent, 0.16))?;
         fill_rr(dc, badge, 15.0, &bb);
-        draw_catalog_icon(dc, factory, "clipboard", cx - 11.0, cy - 11.0, 22.0, &accent_b);
+        draw_catalog_icon(
+            dc,
+            factory,
+            "clipboard",
+            cx - 11.0,
+            cy - 11.0,
+            22.0,
+            &accent_b,
+        );
         text.draw_text(
             dc,
             "Your stash is clear",
@@ -1377,7 +1484,10 @@ fn draw_stash_tab(
                     Rgba::new(255, 255, 255, if row_hov { 188 } else { 132 })
                 },
             );
-            let bd = make_brush(dc, with_alpha(tok.accent, if row_hov { 0.44 } else { 0.25 }))?;
+            let bd = make_brush(
+                dc,
+                with_alpha(tok.accent, if row_hov { 0.44 } else { 0.25 }),
+            )?;
             stroke_rr(dc, rr, 13.0, &bd, 0.9);
         } else {
             draw_glass_card(dc, rr, 13.0, row_hov, tok)?;
@@ -1556,7 +1666,11 @@ fn draw_stash_tab(
                 eye_r.x + 13.0,
                 eye_r.y + 13.0,
                 6.2,
-                if hov == Some(prev_act) { tok.accent } else { tok.fg },
+                if hov == Some(prev_act) {
+                    tok.accent
+                } else {
+                    tok.fg
+                },
             );
             hits.push(WidgetHit {
                 rect: eye_r,
@@ -1606,7 +1720,15 @@ fn draw_stash_tab(
             } else {
                 muted.clone()
             };
-            draw_catalog_icon(dc, factory, "close_x", del_r.x + 8.0, del_r.y + 8.0, 10.0, &del_ink);
+            draw_catalog_icon(
+                dc,
+                factory,
+                "close_x",
+                del_r.x + 8.0,
+                del_r.y + 8.0,
+                10.0,
+                &del_ink,
+            );
             hits.push(WidgetHit {
                 rect: del_r,
                 action: del_act,
@@ -1848,7 +1970,15 @@ fn draw_clip_preview_overlay(
         },
     )?;
     fill_rr(dc, del_r, 8.0, &del_bg);
-    draw_catalog_icon(dc, factory, "trash", del_r.x + 6.5, del_r.y + 6.5, 13.0, &muted);
+    draw_catalog_icon(
+        dc,
+        factory,
+        "trash",
+        del_r.x + 6.5,
+        del_r.y + 6.5,
+        13.0,
+        &muted,
+    );
     hits.push(WidgetHit {
         rect: del_r,
         action: del_act,
@@ -1884,7 +2014,10 @@ fn draw_clip_preview_overlay(
         },
     )?;
     fill_rr(dc, stage, 12.0, &stage_bg);
-    let stage_bd = make_brush(dc, Rgba::new(255, 255, 255, if tok.is_dark { 18 } else { 42 }))?;
+    let stage_bd = make_brush(
+        dc,
+        Rgba::new(255, 255, 255, if tok.is_dark { 18 } else { 42 }),
+    )?;
     stroke_rr(dc, stage, 12.0, &stage_bd, 0.8);
 
     match entry.kind {
@@ -1892,8 +2025,11 @@ fn draw_clip_preview_overlay(
             if let Some(ref b) = entry.image_bytes {
                 let key = format!("home-clip-{}", entry.id);
                 if let Some(bmp) = crate::media::art::get_or_decode_bitmap(dc, &key, b) {
-                    let inner = Rect::new(stage.x + 6.0, stage.y + 6.0, stage.w - 12.0, stage.h - 12.0);
-                    if let Some(drawn) = draw_rounded_bitmap_fit(dc, factory, &bmp, inner, 8.0, alpha) {
+                    let inner =
+                        Rect::new(stage.x + 6.0, stage.y + 6.0, stage.w - 12.0, stage.h - 12.0);
+                    if let Some(drawn) =
+                        draw_rounded_bitmap_fit(dc, factory, &bmp, inner, 8.0, alpha)
+                    {
                         let rim = make_brush(dc, Rgba::new(255, 255, 255, (42.0 * alpha) as u8))?;
                         stroke_rr(dc, drawn, 8.0, &rim, 0.9);
                     }
@@ -1902,7 +2038,12 @@ fn draw_clip_preview_overlay(
         }
         ClipboardKind::Color => {
             let col = parse_hex_color(&entry.content).unwrap_or(tok.accent);
-            let inner = Rect::new(stage.x + 12.0, stage.y + 12.0, stage.w - 24.0, stage.h - 24.0);
+            let inner = Rect::new(
+                stage.x + 12.0,
+                stage.y + 12.0,
+                stage.w - 24.0,
+                stage.h - 24.0,
+            );
             fill_rr(dc, inner, 12.0, &make_brush(dc, with_alpha(col, alpha))?);
             let ink = as_brush(&make_brush(dc, on_accent_ink(col))?)?;
             text.draw_text(
@@ -2026,7 +2167,12 @@ fn draw_clip_preview_overlay(
     } else {
         tok.accent
     };
-    fill_rr(dc, copy_r, 10.0, &make_brush(dc, with_alpha(copy_col, alpha))?);
+    fill_rr(
+        dc,
+        copy_r,
+        10.0,
+        &make_brush(dc, with_alpha(copy_col, alpha))?,
+    );
     let copy_ink = as_brush(&make_brush(dc, on_accent_ink(copy_col))?)?;
     text.draw_text(
         dc,
@@ -2222,7 +2368,12 @@ fn draw_todo_tab(
         let cx = empty.x + empty.w * 0.5;
         let cy = empty.y + empty.h * 0.5 - 16.0;
         let badge = Rect::new(cx - 22.0, cy - 22.0, 44.0, 44.0);
-        fill_rr(dc, badge, 14.0, &make_brush(dc, with_alpha(tok.accent, 0.16))?);
+        fill_rr(
+            dc,
+            badge,
+            14.0,
+            &make_brush(dc, with_alpha(tok.accent, 0.16))?,
+        );
         draw_catalog_icon(dc, factory, "check", cx - 10.0, cy - 10.0, 20.0, &accent_b);
         text.draw_text(
             dc,
@@ -2292,7 +2443,11 @@ fn draw_todo_tab(
                 let ink = as_brush(&make_brush(dc, on_accent_ink(tok.accent))?)?;
                 draw_catalog_icon(dc, factory, "check", cb_r.x + 4.5, cb_r.y + 4.5, 11.0, &ink);
             } else {
-                let ring_col = if row_hov { tok.accent } else { with_alpha(tok.fg_muted, 0.72) };
+                let ring_col = if row_hov {
+                    tok.accent
+                } else {
+                    with_alpha(tok.fg_muted, 0.72)
+                };
                 stroke_rr(dc, cb_r, 10.0, &make_brush(dc, ring_col)?, 1.5);
             }
 
@@ -2332,8 +2487,14 @@ fn draw_todo_tab(
                     let sb = make_brush(dc, with_alpha(tok.fg_muted, 0.72))?;
                     unsafe {
                         dc.DrawLine(
-                            Vector2 { X: text_left, Y: sy },
-                            Vector2 { X: text_left + tw, Y: sy },
+                            Vector2 {
+                                X: text_left,
+                                Y: sy,
+                            },
+                            Vector2 {
+                                X: text_left + tw,
+                                Y: sy,
+                            },
                             &sb,
                             1.25,
                             None,
@@ -2351,14 +2512,27 @@ fn draw_todo_tab(
             if row_hov {
                 let del_r = Rect::new(rr.right() - 32.0, rr.y + (rr.h - 24.0) * 0.5, 24.0, 24.0);
                 if hov == Some(del_act) {
-                    fill_rr(dc, del_r, 8.0, &make_brush(dc, Rgba::new(0xFF, 0x45, 0x3A, 68))?);
+                    fill_rr(
+                        dc,
+                        del_r,
+                        8.0,
+                        &make_brush(dc, Rgba::new(0xFF, 0x45, 0x3A, 68))?,
+                    );
                 }
                 let del_ink = if hov == Some(del_act) {
                     as_brush(&make_brush(dc, Rgba::new(0xFF, 0x69, 0x61, 255))?)?
                 } else {
                     muted.clone()
                 };
-                draw_catalog_icon(dc, factory, "close_x", del_r.x + 7.0, del_r.y + 7.0, 10.0, &del_ink);
+                draw_catalog_icon(
+                    dc,
+                    factory,
+                    "close_x",
+                    del_r.x + 7.0,
+                    del_r.y + 7.0,
+                    10.0,
+                    &del_ink,
+                );
                 hits.push(WidgetHit {
                     rect: del_r,
                     action: del_act,
@@ -2372,7 +2546,12 @@ fn draw_todo_tab(
     let field_r = Rect::new(area.x, area.bottom() - input_h, area.w, input_h);
     let flash = home.todo_add_flash.clamp(0.0, 1.0);
     if home.todo_focused {
-        let glow_r = Rect::new(field_r.x - 1.5, field_r.y - 1.5, field_r.w + 3.0, field_r.h + 3.0);
+        let glow_r = Rect::new(
+            field_r.x - 1.5,
+            field_r.y - 1.5,
+            field_r.w + 3.0,
+            field_r.h + 3.0,
+        );
         stroke_rr(
             dc,
             glow_r,
@@ -2412,7 +2591,12 @@ fn draw_todo_tab(
         if home.todo_focused { 1.3 } else { 0.85 },
     );
 
-    let add_r = Rect::new(field_r.right() - 68.0, field_r.y + 6.0, 62.0, field_r.h - 12.0);
+    let add_r = Rect::new(
+        field_r.right() - 68.0,
+        field_r.y + 6.0,
+        62.0,
+        field_r.h - 12.0,
+    );
     let has_text = !home.todo_draft.trim().is_empty();
     let input_style = TextStyle {
         family: DEFAULT_FONT_FAMILY,
@@ -2495,7 +2679,14 @@ fn draw_todo_tab(
     } else {
         tok.fg_muted
     };
-    draw_plus_icon(dc, factory, add_r.x + 14.0, add_r.y + add_r.h * 0.5, 4.5, add_ink_col);
+    draw_plus_icon(
+        dc,
+        factory,
+        add_r.x + 14.0,
+        add_r.y + add_r.h * 0.5,
+        4.5,
+        add_ink_col,
+    );
     text.draw_text(
         dc,
         "Add",

@@ -135,10 +135,38 @@ pub fn migrate_object(obj: &Map<String, Value>) -> (WinBarConfig, MigrationRepor
         cfg.taskbar_pill_padding,
         &mut report,
     );
-    cfg.taskbar_search_mode = clamp_i32(obj, "taskbar_search_mode", 0, 3, cfg.taskbar_search_mode as i32, &mut report) as u8;
-    cfg.taskbar_alignment = clamp_i32(obj, "taskbar_alignment", 0, 1, cfg.taskbar_alignment as i32, &mut report) as u8;
-    cfg.taskbar_size = clamp_i32(obj, "taskbar_size", 0, 1, cfg.taskbar_size as i32, &mut report) as u8;
-    cfg.taskbar_combine = clamp_i32(obj, "taskbar_combine", 0, 2, cfg.taskbar_combine as i32, &mut report) as u8;
+    cfg.taskbar_search_mode = clamp_i32(
+        obj,
+        "taskbar_search_mode",
+        0,
+        3,
+        cfg.taskbar_search_mode as i32,
+        &mut report,
+    ) as u8;
+    cfg.taskbar_alignment = clamp_i32(
+        obj,
+        "taskbar_alignment",
+        0,
+        1,
+        cfg.taskbar_alignment as i32,
+        &mut report,
+    ) as u8;
+    cfg.taskbar_size = clamp_i32(
+        obj,
+        "taskbar_size",
+        0,
+        1,
+        cfg.taskbar_size as i32,
+        &mut report,
+    ) as u8;
+    cfg.taskbar_combine = clamp_i32(
+        obj,
+        "taskbar_combine",
+        0,
+        2,
+        cfg.taskbar_combine as i32,
+        &mut report,
+    ) as u8;
     cfg.bar_opacity = clamp_f64(obj, "bar_opacity", 0.15, 1.0, cfg.bar_opacity, &mut report);
     cfg.font_size = clamp_f64(obj, "font_size", 11.0, 15.0, cfg.font_size, &mut report);
 

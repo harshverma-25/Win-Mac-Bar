@@ -121,7 +121,15 @@ pub(super) fn draw_up_next_tab(
         draw_bento_card(dc, empty_card, 16.0, false, tok)?;
         let cx = empty_card.x + empty_card.w * 0.5;
         let cy = empty_card.y + empty_card.h * 0.5 - 16.0;
-        draw_catalog_icon(dc, factory, "music_note", cx - 12.0, cy - 12.0, 24.0, &muted);
+        draw_catalog_icon(
+            dc,
+            factory,
+            "music_note",
+            cx - 12.0,
+            cy - 12.0,
+            24.0,
+            &muted,
+        );
         text.draw_text(
             dc,
             "Queue is empty",

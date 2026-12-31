@@ -34,10 +34,21 @@ function Export-RawXYBase64([System.Security.Cryptography.ECDsa]$ecdsa) {
     return [Convert]::ToBase64String($xy)
 }
 
+function New-P256ECDsa {
+    $ec = $null
+    try {
+        $ec = [System.Security.Cryptography.ECDsa]::Create([System.Security.Cryptography.ECCurve+NamedCurves]::nistP256)
+    } catch {}
+    if (-not $ec) {
+        $ec = New-Object System.Security.Cryptography.ECDsaCng(256)
+    }
+    return $ec
+}
+
 if ($GenerateKey) {
     $dir = Split-Path -Parent $KeyPath
     if (!(Test-Path $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
-    $ec = [System.Security.Cryptography.ECDsa]::Create([System.Security.Cryptography.ECCurve]::NamedCurves::nistP256)
+    $ec = New-P256ECDsa
     $privParams = $ec.ExportParameters($true)
     $keyBlob = [PSCustomObject]@{
         D = [Convert]::ToBase64String($privParams.D)
@@ -61,8 +72,13 @@ if ($GenerateKey) {
 if (-not $ExePath -or -not $Version -or -not $Url) {
     throw "Specify -ExePath, -Version, and -Url (or run -GenerateKey first)."
 }
-if (!(Test-Path $KeyPath)) {
-    throw "Private key not found at $KeyPath. Run .\scripts\sign-update.ps1 -GenerateKey first."
+if ($env:UPDATE_SIGNING_KEY) {
+    $jsonKey = $env:UPDATE_SIGNING_KEY | ConvertFrom-Json
+} else {
+    if (!(Test-Path $KeyPath)) {
+        throw "Private key not found at $KeyPath (and UPDATE_SIGNING_KEY env var not set). Run .\scripts\sign-update.ps1 -GenerateKey first."
+    }
+    $jsonKey = Get-Content -Path $KeyPath -Raw | ConvertFrom-Json
 }
 if (!(Test-Path $ExePath)) {
     throw "Binary not found at $ExePath."
@@ -74,13 +90,21 @@ $sha256 = (Get-FileHash -Path $ExePath -Algorithm SHA256).Hash.ToLowerInvariant(
 $signedText = "winbar-v3`n$cleanVer`n$size`n$sha256`n$($Url.Trim())"
 $msgBytes = [System.Text.Encoding]::UTF8.GetBytes($signedText)
 
-$jsonKey = Get-Content -Path $KeyPath -Raw | ConvertFrom-Json
 $params = New-Object System.Security.Cryptography.ECParameters
-$params.Curve = [System.Security.Cryptography.ECCurve]::NamedCurves::nistP256
+$params.Curve = [System.Security.Cryptography.ECCurve+NamedCurves]::nistP256
 $params.D = [Convert]::FromBase64String($jsonKey.D)
-$params.Q.X = [Convert]::FromBase64String($jsonKey.X)
-$params.Q.Y = [Convert]::FromBase64String($jsonKey.Y)
-$ec = [System.Security.Cryptography.ECDsa]::Create($params)
+$qPoint = New-Object System.Security.Cryptography.ECPoint
+$qPoint.X = [Convert]::FromBase64String($jsonKey.X)
+$qPoint.Y = [Convert]::FromBase64String($jsonKey.Y)
+$params.Q = $qPoint
+$ec = $null
+try {
+    $ec = [System.Security.Cryptography.ECDsa]::Create($params)
+} catch {}
+if (-not $ec) {
+    $ec = New-Object System.Security.Cryptography.ECDsaCng
+    $ec.ImportParameters($params)
+}
 $sigBytes = $ec.SignData($msgBytes, [System.Security.Cryptography.HashAlgorithmName]::SHA256)
 $sigB64 = [Convert]::ToBase64String($sigBytes)
 

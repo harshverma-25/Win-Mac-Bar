@@ -5,4 +5,3 @@ pub(crate) use ib_core::{config, error};
 pub mod platform;
 pub mod taskbar;
 pub mod window;
-

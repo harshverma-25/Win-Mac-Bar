@@ -8,16 +8,16 @@ use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, GWLP_USERDATA, PostMessageW, SW_SHOWNOACTIVATE, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
-    HWND_TOPMOST, RegisterClassExW, SWP_NOACTIVATE,
+    CreateWindowExW, DestroyWindow, GWLP_USERDATA, HWND_TOPMOST, PostMessageW, RegisterClassExW,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetWindowLongPtrW, SetWindowPos, ShowWindow, WNDCLASSEXW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{HSTRING, PCWSTR};
 
 use crate::render::compositor::CompositionHost;
-use crate::render::glass::Rgba;
 use crate::render::device::GpuDevice;
+use crate::render::glass::Rgba;
 use crate::ui::Rect;
 use crate::ui::controls::{make_brush, stroke_rr};
 
@@ -111,25 +111,20 @@ pub fn spawn_shot_fly(
             SWP_NOACTIVATE,
         );
     }
-    let host = match CompositionHost::new_with_options(hwnd, gpu, w_px as u32, h_px as u32, 0.0, false)
-    {
-        Ok(h) => h,
-        Err(_) => {
-            unsafe {
-                let _ = DestroyWindow(hwnd);
+    let host =
+        match CompositionHost::new_with_options(hwnd, gpu, w_px as u32, h_px as u32, 0.0, false) {
+            Ok(h) => h,
+            Err(_) => {
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+                return None;
             }
-            return None;
-        }
-    };
+        };
     let scale = dpi.max(96) as f32 / 96.0;
     let sw = 180.0 * scale;
     let sh = 112.0 * scale;
-    let start_px = (
-        (w_px as f32 - sw) * 0.5,
-        (h_px as f32 - sh) * 0.44,
-        sw,
-        sh,
-    );
+    let start_px = ((w_px as f32 - sw) * 0.5, (h_px as f32 - sh) * 0.44, sw, sh);
     let end_px = (
         dest_screen_px.0 - mon_l as f32,
         dest_screen_px.1 - mon_t as f32,
@@ -209,4 +204,3 @@ pub fn notify_landed(bar_hwnd: HWND, msg: u32) {
         let _ = PostMessageW(Some(bar_hwnd), msg, WPARAM(0), LPARAM(0));
     }
 }
-

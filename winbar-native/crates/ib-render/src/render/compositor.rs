@@ -296,7 +296,9 @@ impl CompositionHost {
         self.root.SetSize(sz).map_err(comp_err("root.SetSize"))?;
         let _ = self.clip_geom.StopAnimation(windows::core::h!("Offset"));
         let _ = self.clip_geom.StopAnimation(windows::core::h!("Size"));
-        let _ = self.clip_geom.StopAnimation(windows::core::h!("CornerRadius"));
+        let _ = self
+            .clip_geom
+            .StopAnimation(windows::core::h!("CornerRadius"));
         let _ = self.clip_geom.SetOffset(Vector2 { X: 0.0, Y: 0.0 });
         self.clip_geom
             .SetSize(sz)
@@ -499,7 +501,9 @@ impl CompositionHost {
                     let _ = stops.Append(&top);
                     let _ = stops.Append(&bot);
                 }
-                self.tint.SetBrush(&grad).map_err(comp_err("tint.SetBrush"))?;
+                self.tint
+                    .SetBrush(&grad)
+                    .map_err(comp_err("tint.SetBrush"))?;
             } else {
                 let tint_brush = self
                     .compositor
@@ -577,7 +581,13 @@ impl CompositionHost {
         };
 
         let s = dpi_scale.clamp(0.75, 3.0);
-        start_fade(&self.compositor, &self.root, 0.0, 1.0, (145.0 / k).round() as u32);
+        start_fade(
+            &self.compositor,
+            &self.root,
+            0.0,
+            1.0,
+            (145.0 / k).round() as u32,
+        );
         start_spring_vec3(
             &self.compositor,
             &self.root,
@@ -633,17 +643,35 @@ impl CompositionHost {
         let _ = self.content.StopAnimation(windows::core::h!("Opacity"));
         let _ = self.clip_geom.StopAnimation(windows::core::h!("Offset"));
         let _ = self.clip_geom.StopAnimation(windows::core::h!("Size"));
-        let _ = self.clip_geom.StopAnimation(windows::core::h!("CornerRadius"));
+        let _ = self
+            .clip_geom
+            .StopAnimation(windows::core::h!("CornerRadius"));
 
         let Some(k) = spring_speed(mode) else {
             let _ = self.root.SetOpacity(1.0);
             let _ = self.content.SetOpacity(1.0);
-            let _ = self.root.SetOffset(Vector3 { X: 0.0, Y: 0.0, Z: 0.0 });
-            let _ = self.root.SetScale(Vector3 { X: 1.0, Y: 1.0, Z: 1.0 });
+            let _ = self.root.SetOffset(Vector3 {
+                X: 0.0,
+                Y: 0.0,
+                Z: 0.0,
+            });
+            let _ = self.root.SetScale(Vector3 {
+                X: 1.0,
+                Y: 1.0,
+                Z: 1.0,
+            });
             let _ = self.clip_geom.SetOffset(Vector2 { X: 0.0, Y: 0.0 });
-            let _ = self.clip_geom.SetSize(Vector2 { X: self.width_px, Y: self.height_px });
-            let clamped = target_r_px.max(0.0).min(self.width_px.min(self.height_px) * 0.5);
-            let _ = self.clip_geom.SetCornerRadius(Vector2 { X: clamped, Y: clamped });
+            let _ = self.clip_geom.SetSize(Vector2 {
+                X: self.width_px,
+                Y: self.height_px,
+            });
+            let clamped = target_r_px
+                .max(0.0)
+                .min(self.width_px.min(self.height_px) * 0.5);
+            let _ = self.clip_geom.SetCornerRadius(Vector2 {
+                X: clamped,
+                Y: clamped,
+            });
             return Ok(());
         };
 
@@ -655,7 +683,9 @@ impl CompositionHost {
         let start_h = anchor_h_px.clamp(20.0, self.height_px);
         let start_x = anchor_x_px.clamp(0.0, (self.width_px - start_w).max(0.0));
         let start_r = pill_r_px.clamp(0.0, start_w.min(start_h) * 0.5);
-        let end_r = target_r_px.max(0.0).min(self.width_px.min(self.height_px) * 0.5);
+        let end_r = target_r_px
+            .max(0.0)
+            .min(self.width_px.min(self.height_px) * 0.5);
 
         let _ = props.InsertScalar(windows::core::h!("x"), start_x);
         let _ = props.InsertScalar(windows::core::h!("y"), 0.0);
@@ -664,13 +694,22 @@ impl CompositionHost {
         let _ = props.InsertScalar(windows::core::h!("r"), start_r);
 
         let bind_expr = |prop: &windows::core::HSTRING, expr: &windows::core::HSTRING| {
-            if let Ok(anim) = self.compositor.CreateExpressionAnimationWithExpression(expr) {
+            if let Ok(anim) = self
+                .compositor
+                .CreateExpressionAnimationWithExpression(expr)
+            {
                 let _ = anim.SetReferenceParameter(windows::core::h!("g"), &props);
                 let _ = self.clip_geom.StartAnimation(prop, &anim);
             }
         };
-        bind_expr(windows::core::h!("Offset"), windows::core::h!("Vector2(g.x, g.y)"));
-        bind_expr(windows::core::h!("Size"), windows::core::h!("Vector2(g.w, g.h)"));
+        bind_expr(
+            windows::core::h!("Offset"),
+            windows::core::h!("Vector2(g.x, g.y)"),
+        );
+        bind_expr(
+            windows::core::h!("Size"),
+            windows::core::h!("Vector2(g.w, g.h)"),
+        );
         bind_expr(
             windows::core::h!("CornerRadius"),
             windows::core::h!("Vector2(Min(g.r, Min(g.w, g.h) / 2), Min(g.r, Min(g.w, g.h) / 2))"),
@@ -679,15 +718,55 @@ impl CompositionHost {
         let omega = 14.0 * k;
         let zeta = 0.76;
         start_spring_prop(&self.compositor, &props, "x", omega, zeta, start_x, 0.0);
-        start_spring_prop(&self.compositor, &props, "w", omega, zeta, start_w, self.width_px);
-        start_spring_prop(&self.compositor, &props, "h", omega, zeta, start_h, self.height_px);
-        start_spring_prop(&self.compositor, &props, "r", 15.5 * k, 0.80, start_r, end_r);
+        start_spring_prop(
+            &self.compositor,
+            &props,
+            "w",
+            omega,
+            zeta,
+            start_w,
+            self.width_px,
+        );
+        start_spring_prop(
+            &self.compositor,
+            &props,
+            "h",
+            omega,
+            zeta,
+            start_h,
+            self.height_px,
+        );
+        start_spring_prop(
+            &self.compositor,
+            &props,
+            "r",
+            15.5 * k,
+            0.80,
+            start_r,
+            end_r,
+        );
 
         // Tuck starting edge right into the bar pill so the glass unfolds straight out of it.
         let s = dpi_scale.clamp(0.75, 3.0);
-        let _ = self.root.SetScale(Vector3 { X: 1.0, Y: 1.0, Z: 1.0 });
-        start_fade(&self.compositor, &self.root, 0.55, 1.0, (95.0 / k).round() as u32);
-        start_fade_sprite(&self.compositor, &self.content, 0.0, 1.0, (175.0 / k).round() as u32);
+        let _ = self.root.SetScale(Vector3 {
+            X: 1.0,
+            Y: 1.0,
+            Z: 1.0,
+        });
+        start_fade(
+            &self.compositor,
+            &self.root,
+            0.55,
+            1.0,
+            (95.0 / k).round() as u32,
+        );
+        start_fade_sprite(
+            &self.compositor,
+            &self.content,
+            0.0,
+            1.0,
+            (175.0 / k).round() as u32,
+        );
         start_spring_vec3(
             &self.compositor,
             &self.root,
@@ -731,7 +810,9 @@ impl CompositionHost {
         let end_h = anchor_h_px.clamp(20.0, self.height_px);
         let end_x = anchor_x_px.clamp(0.0, (self.width_px - end_w).max(0.0));
         let end_r = pill_r_px.clamp(0.0, end_w.min(end_h) * 0.5);
-        let start_r = current_r_px.max(0.0).min(self.width_px.min(self.height_px) * 0.5);
+        let start_r = current_r_px
+            .max(0.0)
+            .min(self.width_px.min(self.height_px) * 0.5);
 
         let _ = props.InsertScalar(windows::core::h!("x"), 0.0);
         let _ = props.InsertScalar(windows::core::h!("y"), 0.0);
@@ -740,13 +821,22 @@ impl CompositionHost {
         let _ = props.InsertScalar(windows::core::h!("r"), start_r);
 
         let bind_expr = |prop: &windows::core::HSTRING, expr: &windows::core::HSTRING| {
-            if let Ok(anim) = self.compositor.CreateExpressionAnimationWithExpression(expr) {
+            if let Ok(anim) = self
+                .compositor
+                .CreateExpressionAnimationWithExpression(expr)
+            {
                 let _ = anim.SetReferenceParameter(windows::core::h!("g"), &props);
                 let _ = self.clip_geom.StartAnimation(prop, &anim);
             }
         };
-        bind_expr(windows::core::h!("Offset"), windows::core::h!("Vector2(g.x, g.y)"));
-        bind_expr(windows::core::h!("Size"), windows::core::h!("Vector2(g.w, g.h)"));
+        bind_expr(
+            windows::core::h!("Offset"),
+            windows::core::h!("Vector2(g.x, g.y)"),
+        );
+        bind_expr(
+            windows::core::h!("Size"),
+            windows::core::h!("Vector2(g.w, g.h)"),
+        );
         bind_expr(
             windows::core::h!("CornerRadius"),
             windows::core::h!("Vector2(Min(g.r, Min(g.w, g.h) / 2), Min(g.r, Min(g.w, g.h) / 2))"),
@@ -754,20 +844,52 @@ impl CompositionHost {
 
         let omega = 22.0 * k;
         start_spring_prop(&self.compositor, &props, "x", omega, 0.90, 0.0, end_x);
-        start_spring_prop(&self.compositor, &props, "w", omega, 0.90, self.width_px, end_w);
-        start_spring_prop(&self.compositor, &props, "h", omega, 0.90, self.height_px, end_h);
+        start_spring_prop(
+            &self.compositor,
+            &props,
+            "w",
+            omega,
+            0.90,
+            self.width_px,
+            end_w,
+        );
+        start_spring_prop(
+            &self.compositor,
+            &props,
+            "h",
+            omega,
+            0.90,
+            self.height_px,
+            end_h,
+        );
         start_spring_prop(&self.compositor, &props, "r", omega, 0.90, start_r, end_r);
 
         let s = dpi_scale.clamp(0.75, 3.0);
-        start_fade_sprite(&self.compositor, &self.content, 1.0, 0.0, (90.0 / k).round() as u32);
-        start_fade(&self.compositor, &self.root, 1.0, 0.0, (140.0 / k).round() as u32);
+        start_fade_sprite(
+            &self.compositor,
+            &self.content,
+            1.0,
+            0.0,
+            (90.0 / k).round() as u32,
+        );
+        start_fade(
+            &self.compositor,
+            &self.root,
+            1.0,
+            0.0,
+            (140.0 / k).round() as u32,
+        );
         start_spring_vec3(
             &self.compositor,
             &self.root,
             "Offset",
             omega,
             0.90,
-            Vector3 { X: 0.0, Y: 0.0, Z: 0.0 },
+            Vector3 {
+                X: 0.0,
+                Y: 0.0,
+                Z: 0.0,
+            },
             Vector3 {
                 X: 0.0,
                 Y: -(end_h * 0.55).max(12.0 * s),
@@ -801,7 +923,13 @@ impl CompositionHost {
             return Ok(());
         };
         let s = dpi_scale.clamp(0.75, 3.0);
-        start_fade(&self.compositor, &self.root, 0.0, 1.0, (140.0 / k).round() as u32);
+        start_fade(
+            &self.compositor,
+            &self.root,
+            0.0,
+            1.0,
+            (140.0 / k).round() as u32,
+        );
         start_spring_vec3(
             &self.compositor,
             &self.root,
@@ -862,7 +990,13 @@ impl CompositionHost {
             return Ok(());
         };
         let s = dpi_scale.clamp(0.75, 3.0);
-        start_fade(&self.compositor, &self.root, 0.0, 1.0, (120.0 / k).round() as u32);
+        start_fade(
+            &self.compositor,
+            &self.root,
+            0.0,
+            1.0,
+            (120.0 / k).round() as u32,
+        );
         start_spring_vec3(
             &self.compositor,
             &self.root,
@@ -913,7 +1047,13 @@ impl CompositionHost {
             Z: 0.0,
         });
         let s = dpi_scale.clamp(0.75, 3.0);
-        start_fade(&self.compositor, &self.root, 1.0, 0.0, (95.0 / k).round() as u32);
+        start_fade(
+            &self.compositor,
+            &self.root,
+            1.0,
+            0.0,
+            (95.0 / k).round() as u32,
+        );
         start_spring_vec3(
             &self.compositor,
             &self.root,
@@ -963,7 +1103,13 @@ impl CompositionHost {
             Y: 0.0,
             Z: 0.0,
         });
-        start_fade(&self.compositor, &self.root, 1.0, 0.0, (100.0 / k).round() as u32);
+        start_fade(
+            &self.compositor,
+            &self.root,
+            1.0,
+            0.0,
+            (100.0 / k).round() as u32,
+        );
         start_spring_vec3(
             &self.compositor,
             &self.root,
@@ -1106,13 +1252,7 @@ fn build_saturated_backdrop(compositor: &Compositor, is_dark: bool) -> Option<Co
 
 fn stop_visual_anims(target: &ContainerVisual) {
     for p in [
-        "Opacity",
-        "Offset",
-        "Offset.X",
-        "Offset.Y",
-        "Scale",
-        "Scale.X",
-        "Scale.Y",
+        "Opacity", "Offset", "Offset.X", "Offset.Y", "Scale", "Scale.X", "Scale.Y",
     ] {
         let _ = target.StopAnimation(&windows::core::HSTRING::from(p));
     }
@@ -1133,10 +1273,9 @@ fn start_fade(compositor: &Compositor, target: &ContainerVisual, from: f32, to: 
         return;
     };
     let _ = anim.InsertKeyFrame(0.0, from);
-    if let Ok(ease) = compositor.CreateCubicBezierEasingFunction(
-        Vector2 { X: 0.22, Y: 1.0 },
-        Vector2 { X: 0.36, Y: 1.0 },
-    ) {
+    if let Ok(ease) = compositor
+        .CreateCubicBezierEasingFunction(Vector2 { X: 0.22, Y: 1.0 }, Vector2 { X: 0.36, Y: 1.0 })
+    {
         let _ = anim.InsertKeyFrameWithEasingFunction(1.0, to, &ease);
     } else {
         let _ = anim.InsertKeyFrame(1.0, to);
@@ -1162,10 +1301,9 @@ fn start_fade_sprite(
         return;
     };
     let _ = anim.InsertKeyFrame(0.0, from);
-    if let Ok(ease) = compositor.CreateCubicBezierEasingFunction(
-        Vector2 { X: 0.16, Y: 1.0 },
-        Vector2 { X: 0.3, Y: 1.0 },
-    ) {
+    if let Ok(ease) = compositor
+        .CreateCubicBezierEasingFunction(Vector2 { X: 0.16, Y: 1.0 }, Vector2 { X: 0.3, Y: 1.0 })
+    {
         let _ = anim.InsertKeyFrameWithEasingFunction(1.0, to, &ease);
     } else {
         let _ = anim.InsertKeyFrame(1.0, to);

@@ -311,7 +311,16 @@ impl UnifiedBarState {
         let mon_bounds = self.monitor_bounds;
         let mut new_hits = Vec::new();
         host.draw_content(dpi, |dc, _, _| {
-            Self::draw_popup_wallpaper_layer(dc, &factory, popup_hwnd, mon_bounds, lw, lh, pop_radius_dip, &glass);
+            Self::draw_popup_wallpaper_layer(
+                dc,
+                &factory,
+                popup_hwnd,
+                mon_bounds,
+                lw,
+                lh,
+                pop_radius_dip,
+                &glass,
+            );
             new_hits = draw_spotlight(dc, &factory, text, lw, lh, state, &tok)?;
             Self::draw_popup_rim(dc, lw, lh, pop_radius_dip, &tok)?;
             Ok(())

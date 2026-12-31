@@ -495,8 +495,8 @@ mod popup_media;
 mod popup_spotlight;
 mod popup_widgets;
 mod popup_wndproc;
-mod startup;
 mod shot_fly;
+mod startup;
 mod window_proc;
 
 pub use window_proc::run_winbar;

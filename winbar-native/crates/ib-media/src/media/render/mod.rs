@@ -186,12 +186,7 @@ pub(super) fn draw_v4_wash(
     let stops = [
         D2D1_GRADIENT_STOP {
             position: 0.0,
-            color: D2D1_COLOR_F {
-                r,
-                g,
-                b,
-                a: from_a,
-            },
+            color: D2D1_COLOR_F { r, g, b, a: from_a },
         },
         D2D1_GRADIENT_STOP {
             position: 1.0,
@@ -616,7 +611,12 @@ pub fn draw_media_popup(
                 Rgba::new(0, 0, 0, 14)
             },
         )?;
-        fill_rr(dc, Rect::new(pad + 6.0, bar_y, content_w - 12.0, 2.5), 1.25, &track_b);
+        fill_rr(
+            dc,
+            Rect::new(pad + 6.0, bar_y, content_w - 12.0, 2.5),
+            1.25,
+            &track_b,
+        );
         let seg_w = content_w * 0.38;
         let phase = state.anim.shimmer_phase.rem_euclid(1.0);
         let sx = pad + (content_w - seg_w) * phase;
@@ -751,9 +751,19 @@ pub fn draw_media_popup(
         format!("Up Next ({})", state.queue.items().len())
     };
     let tab_defs = [
-        (0, MediaTab::Player, "Player".to_owned(), MediaAction::TabPlayer),
+        (
+            0,
+            MediaTab::Player,
+            "Player".to_owned(),
+            MediaAction::TabPlayer,
+        ),
         (1, MediaTab::UpNext, q_label, MediaAction::TabUpNext),
-        (2, MediaTab::Local, "Local".to_owned(), MediaAction::TabLocal),
+        (
+            2,
+            MediaTab::Local,
+            "Local".to_owned(),
+            MediaAction::TabLocal,
+        ),
     ];
     for (idx, tab, label, act) in tab_defs {
         let tr = Rect::new(
@@ -793,7 +803,12 @@ pub fn draw_media_popup(
 
     // Tab body with v4-style clipped directional horizontal slide transition.
     let content_top = tabs_r.bottom() + 12.0;
-    let clip_r = Rect::new(0.0, content_top - 4.0, lw, (lh - content_top + 4.0).max(1.0));
+    let clip_r = Rect::new(
+        0.0,
+        content_top - 4.0,
+        lw,
+        (lh - content_top + 4.0).max(1.0),
+    );
     let slide_x = state.anim.tab_slide_offset_x();
     let xform = Matrix3x2 {
         M11: 1.0,

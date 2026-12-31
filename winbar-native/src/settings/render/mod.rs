@@ -480,7 +480,11 @@ pub fn draw_settings_window(
                 D2D_RECT_F {
                     left: rr.x + 42.0,
                     top: rr.y,
-                    right: if disabled { rr.right() - 52.0 } else { rr.right() - 8.0 },
+                    right: if disabled {
+                        rr.right() - 52.0
+                    } else {
+                        rr.right() - 8.0
+                    },
                     bottom: rr.bottom(),
                 },
                 if disabled {

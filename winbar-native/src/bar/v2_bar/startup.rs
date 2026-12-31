@@ -625,6 +625,21 @@ pub fn run_winbar(data_dir: std::path::PathBuf, opts: WinBarOptions) -> Result<i
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(st) as isize);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        // Signal explicit UI health to `--update-handover` so the updater keeps this version.
+        crate::updater::apply::acknowledge_update_health();
+        // Kick off yt-dlp background initialization only after the bar window is visible.
+        if !opts.safe_mode
+            && opts.smoke_close_ms.is_none()
+            && crate::media::ytdlp::find_ytdlp_exe().is_none()
+        {
+            let _ = std::thread::Builder::new()
+                .name("ytdlp-prefetch".into())
+                .spawn(|| {
+                    if let Err(err) = crate::media::ytdlp::ensure_ytdlp_exe() {
+                        tracing::warn!(error = %err, "Background yt-dlp prefetch failed");
+                    }
+                });
+        }
         let _ = SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),

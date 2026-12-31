@@ -4,4 +4,3 @@ pub(crate) use ib_core::config;
 pub(crate) use ib_media::media;
 
 pub mod updater;
-

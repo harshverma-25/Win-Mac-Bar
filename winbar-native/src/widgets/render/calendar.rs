@@ -364,7 +364,10 @@ pub(super) fn draw_calendar(
         dc,
         hero_r,
         18.0,
-        &make_brush(dc, with_alpha(tok.accent, if tok.is_dark { 0.34 } else { 0.24 }))?,
+        &make_brush(
+            dc,
+            with_alpha(tok.accent, if tok.is_dark { 0.34 } else { 0.24 }),
+        )?,
         0.95,
     );
 
@@ -424,8 +427,19 @@ pub(super) fn draw_calendar(
 
     if let Some(ap) = ampm_opt {
         let ap_r = Rect::new(sec_x + sec_w + 6.0, hero_r.y + 27.0, 30.0, 17.5);
-        fill_rr(dc, ap_r, 6.0, &make_brush(dc, with_alpha(tok.accent, 0.22))?);
-        stroke_rr(dc, ap_r, 6.0, &make_brush(dc, with_alpha(tok.accent, 0.48))?, 0.8);
+        fill_rr(
+            dc,
+            ap_r,
+            6.0,
+            &make_brush(dc, with_alpha(tok.accent, 0.22))?,
+        );
+        stroke_rr(
+            dc,
+            ap_r,
+            6.0,
+            &make_brush(dc, with_alpha(tok.accent, 0.48))?,
+            0.8,
+        );
         text.draw_text(
             dc,
             ap,
@@ -540,13 +554,7 @@ pub(super) fn draw_calendar(
     fill_rr(dc, bar_r, 2.0, &track_b);
     let fill_w = (bar_r.w * day_pct).max(4.0);
     let fill_r = Rect::new(bar_r.x, bar_r.y, fill_w, bar_r.h);
-    fill_linear_rr(
-        dc,
-        fill_r,
-        2.0,
-        with_alpha(tok.accent, 0.72),
-        tok.accent,
-    );
+    fill_linear_rr(dc, fill_r, 2.0, with_alpha(tok.accent, 0.72), tok.accent);
     // Subtle luminous end-cap dot on the day progress bar.
     unsafe {
         dc.FillEllipse(
@@ -619,7 +627,10 @@ pub(super) fn draw_calendar(
     });
 
     if !is_viewing_today_month {
-        let ab = make_brush(dc, with_alpha(tok.accent, if today_hov { 0.30 } else { 0.18 }))?;
+        let ab = make_brush(
+            dc,
+            with_alpha(tok.accent, if today_hov { 0.30 } else { 0.18 }),
+        )?;
         let abd = make_brush(dc, with_alpha(tok.accent, 0.55))?;
         fill_rr(dc, today_pill, 8.5, &ab);
         stroke_rr(dc, today_pill, 8.5, &abd, 0.9);
@@ -740,9 +751,18 @@ pub(super) fn draw_calendar(
     let grid = build_calendar_grid_mon0(view_year, view_month, today);
     let halo_r = 15.8 + breathe * 1.9;
     let halo_a = (32.0 + breathe * 26.0).round() as u8;
-    let halo_b = make_brush(dc, Rgba::new(tok.accent.r, tok.accent.g, tok.accent.b, halo_a))?;
-    let ring_b = make_brush(dc, with_alpha(tok.accent, if tok.is_dark { 0.62 } else { 0.52 }))?;
-    let sel_fill_b = make_brush(dc, with_alpha(tok.accent, if tok.is_dark { 0.20 } else { 0.14 }))?;
+    let halo_b = make_brush(
+        dc,
+        Rgba::new(tok.accent.r, tok.accent.g, tok.accent.b, halo_a),
+    )?;
+    let ring_b = make_brush(
+        dc,
+        with_alpha(tok.accent, if tok.is_dark { 0.62 } else { 0.52 }),
+    )?;
+    let sel_fill_b = make_brush(
+        dc,
+        with_alpha(tok.accent, if tok.is_dark { 0.20 } else { 0.14 }),
+    )?;
     let cell_fg_b = as_brush(&make_brush(
         dc,
         Rgba::new(
@@ -904,7 +924,12 @@ pub(super) fn draw_calendar(
     let copied_a = ui.anim.copied_badge_alpha();
     let copy_hov = ui.hovered_action == Some(WidgetAction::CopyTodayIso);
     let copy_w = if copied_a > 0.05 { 80.0 } else { 64.0 };
-    let copy_r = Rect::new(insight_r.right() - copy_w - 8.0, insight_r.y + 9.0, copy_w, 28.0);
+    let copy_r = Rect::new(
+        insight_r.right() - copy_w - 8.0,
+        insight_r.y + 9.0,
+        copy_w,
+        28.0,
+    );
 
     text.draw_text(
         dc,

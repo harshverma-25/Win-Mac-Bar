@@ -89,7 +89,7 @@ pub fn parse_github_release_json(body: &str, current_version: &str) -> UpdateChe
                     .and_then(Value::as_str)
                     .unwrap_or(url)
                     .to_ascii_lowercase();
-                let is_portable_asset = name_l.contains("portable");
+                let is_portable_asset = name_l == "infinitybar.exe" || name_l.contains("portable");
                 let is_setup_asset = name_l.contains("setup");
                 let matches_mode = if prefer_portable {
                     is_portable_asset
@@ -286,6 +286,10 @@ fn wide_z(s: &str) -> Vec<u16> {
 /// whenever an embedded public key is configured in `res/update-key.txt`. When no signing key
 /// is baked in and `update.json` is absent (e.g. HTTP 404), safely falls back to the GitHub
 /// Releases API over HTTPS with asset `sha256` & PE verification.
+pub fn fetch_https_text_public(url: &str) -> Result<String, String> {
+    fetch_bounded_text(url)
+}
+
 pub fn check_latest_release_https(current_version: &str) -> UpdateCheckOutcome {
     let manifest_url = feed_url();
     let custom_feed = std::env::var("WINBAR_UPDATE_FEED")
@@ -293,7 +297,11 @@ pub fn check_latest_release_https(current_version: &str) -> UpdateCheckOutcome {
         .is_some_and(|s| !s.trim().is_empty());
     let is_loopback = manifest_url.starts_with("http://127.0.0.1");
     let has_key = embedded_public_key_b64().is_some();
-    let require_sig = !is_loopback && has_key;
+    let allow_unsigned_dev = cfg!(debug_assertions)
+        && std::env::var("WINBAR_ALLOW_UNSIGNED_UPDATES")
+            .ok()
+            .is_some_and(|v| v == "1");
+    let require_sig = !is_loopback && !allow_unsigned_dev && has_key;
 
     match fetch_bounded_text(&manifest_url) {
         Ok(body) => parse_signed_manifest_json(&body, current_version, require_sig),
@@ -528,6 +536,63 @@ mod tests {
             parse_github_release_json(same, "3.0.0"),
             UpdateCheckOutcome::UpToDate { .. }
         ));
+    }
+
+    #[test]
+    fn prefers_infinitybar_exe_and_supports_legacy_portable_name() {
+        let json = r#"{
+            "tag_name": "v3.0.8",
+            "assets": [
+                {
+                    "name": "InfinityBar-Setup-v3.0.8.exe",
+                    "browser_download_url": "https://github.com/harshverma-25/infinity-bar/releases/download/v3.0.8/InfinityBar-Setup-v3.0.8.exe",
+                    "size": 5000000
+                },
+                {
+                    "name": "InfinityBar.exe",
+                    "browser_download_url": "https://github.com/harshverma-25/infinity-bar/releases/download/v3.0.8/InfinityBar.exe",
+                    "size": 4200000
+                }
+            ]
+        }"#;
+        match parse_github_release_json(json, "3.0.7") {
+            UpdateCheckOutcome::Available {
+                asset_url,
+                asset_size,
+                ..
+            } => {
+                assert!(asset_url.as_deref().unwrap().ends_with("/InfinityBar.exe"));
+                assert_eq!(asset_size, 4200000);
+            }
+            other => panic!("Expected Available, got {other:?}"),
+        }
+
+        let legacy = r#"{
+            "tag_name": "v3.0.7",
+            "assets": [
+                {
+                    "name": "InfinityBar-Portable.exe",
+                    "browser_download_url": "https://github.com/harshverma-25/infinity-bar/releases/download/v3.0.7/InfinityBar-Portable.exe",
+                    "size": 5500000
+                }
+            ]
+        }"#;
+        match parse_github_release_json(legacy, "3.0.6") {
+            UpdateCheckOutcome::Available {
+                asset_url,
+                asset_size,
+                ..
+            } => {
+                assert!(
+                    asset_url
+                        .as_deref()
+                        .unwrap()
+                        .ends_with("/InfinityBar-Portable.exe")
+                );
+                assert_eq!(asset_size, 5500000);
+            }
+            other => panic!("Expected Available, got {other:?}"),
+        }
     }
 
     #[test]

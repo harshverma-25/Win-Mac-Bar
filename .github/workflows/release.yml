@@ -26,27 +26,72 @@ jobs:
         with:
           workspaces: winbar-native
 
+      - name: Validate version consistency against Git tag
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          if ($tag -notmatch '^v(\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?)$') {
+            throw "Release tag '$tag' must match vX.Y.Z"
+          }
+          $tagVer = $Matches[1]
+          $coreVer = ($tagVer -split '-')[0]
+
+          $manifests = @(
+            "winbar-native/Cargo.toml",
+            "winbar-native/crates/ib-core/Cargo.toml",
+            "winbar-native/crates/ib-media/Cargo.toml",
+            "winbar-native/crates/ib-platform/Cargo.toml",
+            "winbar-native/crates/ib-render/Cargo.toml",
+            "winbar-native/crates/ib-services/Cargo.toml",
+            "winbar-native/crates/ib-updater/Cargo.toml"
+          )
+          foreach ($m in $manifests) {
+            $txt = Get-Content $m -Raw
+            if ($txt -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+              throw "Missing version in $m"
+            }
+            if ($Matches[1] -ne $tagVer) {
+              throw "Version mismatch in $m : found '$($Matches[1])', expected '$tagVer' (from tag $tag)"
+            }
+          }
+
+          $iss = Get-Content "winbar-native/installer/WinBarV3.iss" -Raw
+          if ($iss -notmatch '#define MyAppVersion "([^"]+)"' -or $Matches[1] -ne $tagVer) {
+            throw "Version mismatch in WinBarV3.iss (expected $tagVer)"
+          }
+          if ($iss -notmatch '\{\{8D6E4A2B-7A1E-4C4B-9F22-6D1C2B3A4E5F\}\}') {
+            throw "AppId was altered in WinBarV3.iss!"
+          }
+
+          $rc = Get-Content "winbar-native/installer/winbar-native.rc" -Raw
+          if ($rc -notmatch 'VALUE "ProductVersion", "([^"\\]+)\\0"' -or $Matches[1] -ne $coreVer) {
+            throw "ProductVersion mismatch in winbar-native.rc (expected $coreVer)"
+          }
+          Write-Output "Version consistency OK: $tagVer"
+
+      - name: Check formatting
+        working-directory: winbar-native
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        working-directory: winbar-native
+        run: cargo clippy --locked --workspace --all-targets
+
       - name: Run tests
         working-directory: winbar-native
-        run: cargo test --locked
+        run: cargo test --locked --workspace
 
       - name: Build release binary
         working-directory: winbar-native
         run: cargo build --locked --release
 
-      - name: Prepare portable binary & SHA-256 checksum
+      - name: Prepare standalone InfinityBar.exe
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item "winbar-native/target/release/winbar-native.exe" "dist/InfinityBar-Portable.exe" -Force
+          Copy-Item "winbar-native/target/release/winbar-native.exe" "dist/InfinityBar.exe" -Force
 
-      - name: Bundle standalone yt-dlp.exe for installer
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path "winbar-native/target/release/tools" | Out-Null
-          Invoke-WebRequest -Uri "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe" -OutFile "winbar-native/target/release/tools/yt-dlp.exe" -UseBasicParsing
-
-      - name: Install Inno Setup & build installer
+      - name: Install Inno Setup & build optional installer
         shell: pwsh
         run: |
           choco install innosetup -y --no-progress
@@ -55,30 +100,84 @@ jobs:
           & $iscc "winbar-native\installer\WinBarV3.iss"
           Copy-Item "winbar-native\target\installer\InfinityBar-Setup-*.exe" "dist\" -Force
 
-      - name: Generate update.json and SHA-256 checksums
+      - name: Validate artifacts & report exact sizes
         shell: pwsh
+        run: |
+          $exe = Get-Item "dist/InfinityBar.exe"
+          $setup = Get-ChildItem "dist/InfinityBar-Setup-*.exe" | Select-Object -First 1
+          if (-not $setup) { throw "Missing Inno Setup installer in dist/" }
+
+          foreach ($f in @($exe, $setup)) {
+            if ($f.Length -lt 65536) { throw "$($f.Name) is unexpectedly small ($($f.Length) bytes)" }
+            $bytes = [System.IO.File]::ReadAllBytes($f.FullName)
+            if ($bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) {
+              throw "$($f.Name) is not a valid Windows PE executable (missing MZ header)"
+            }
+          }
+
+          $exeMB = [math]::Round($exe.Length / 1MB, 2)
+          $setupMB = [math]::Round($setup.Length / 1MB, 2)
+          if ($exe.Length -gt 12MB) {
+            throw "InfinityBar.exe is $exeMB MB — expected ~4-5 MB (verify yt-dlp is not embedded)"
+          }
+          if ($setup.Length -gt 15MB) {
+            throw "Installer is $setupMB MB — expected ~4-6 MB (verify yt-dlp is not bundled)"
+          }
+
+          $summary = @(
+            "### Release Artifact Sizes",
+            "| Artifact | Size (bytes) | Size (MB) |",
+            "| --- | ---: | ---: |",
+            "| ``$($exe.Name)`` | $($exe.Length) | $exeMB MB |",
+            "| ``$($setup.Name)`` | $($setup.Length) | $setupMB MB |"
+          ) -join "`n"
+          Write-Output $summary
+          $summary | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+
+      - name: Generate update.json (signed when UPDATE_SIGNING_KEY secret is set) and SHA256SUMS.txt
+        shell: pwsh
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
         run: |
           $tag = "${{ github.ref_name }}"
           $ver = $tag.TrimStart('v', 'V')
-          $portPath = "dist/InfinityBar-Portable.exe"
+          $appPath = "dist/InfinityBar.exe"
           $setupItem = Get-ChildItem "dist/InfinityBar-Setup-*.exe" | Select-Object -First 1
-          $portSize = (Get-Item $portPath).Length
-          $portSha = (Get-FileHash -Path $portPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $appSize = (Get-Item $appPath).Length
+          $appSha = (Get-FileHash -Path $appPath -Algorithm SHA256).Hash.ToLowerInvariant()
           $setupSize = $setupItem.Length
           $setupSha = (Get-FileHash -Path $setupItem.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
           $baseUrl = "https://github.com/${{ github.repository }}/releases/download/$tag"
-          $manifest = [ordered]@{
-            version         = $ver
-            url             = "$baseUrl/$($setupItem.Name)"
-            portable_url    = "$baseUrl/InfinityBar-Portable.exe"
-            size            = $setupSize
-            sha256          = $setupSha
-            portable_size   = $portSize
-            portable_sha256 = $portSha
-            notes           = "Infinity Bar $tag"
-            signature       = ""
+          $setupUrl = "$baseUrl/$($setupItem.Name)"
+          $appUrl = "$baseUrl/InfinityBar.exe"
+
+          if ($env:UPDATE_SIGNING_KEY) {
+            Write-Output "Signing update.json with ECDSA P-256 secret..."
+            .\scripts\sign-update.ps1 `
+              -ExePath $setupItem.FullName `
+              -Version $ver `
+              -Url $setupUrl `
+              -PortablePath $appPath `
+              -PortableUrl $appUrl `
+              -Notes "Infinity Bar $tag" `
+              -OutJson "dist\update.json"
+          } elseif ($ver -notmatch '-') {
+            throw "UPDATE_SIGNING_KEY secret is required for stable release tag $tag (use a prerelease tag like v$ver-dev.1 for unsigned test builds)."
+          } else {
+            Write-Warning "UPDATE_SIGNING_KEY secret not set; generating unsigned prerelease update.json."
+            $manifest = [ordered]@{
+              version         = $ver
+              url             = $setupUrl
+              portable_url    = $appUrl
+              size            = $setupSize
+              sha256          = $setupSha
+              portable_size   = $appSize
+              portable_sha256 = $appSha
+              notes           = "Infinity Bar $tag"
+              signature       = ""
+            }
+            $manifest | ConvertTo-Json -Depth 4 | Set-Content -Path dist\update.json -Encoding UTF8
           }
-          $manifest | ConvertTo-Json -Depth 4 | Set-Content -Path dist\update.json -Encoding UTF8
 
           Get-ChildItem dist\*.exe | ForEach-Object {
             $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -93,8 +192,7 @@ jobs:
           draft: false
           prerelease: false
           files: |
-            dist/InfinityBar-Portable.exe
+            dist/InfinityBar.exe
             dist/InfinityBar-Setup-*.exe
             dist/update.json
             dist/SHA256SUMS.txt
-

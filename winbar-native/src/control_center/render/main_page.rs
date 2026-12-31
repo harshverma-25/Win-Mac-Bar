@@ -173,7 +173,11 @@ pub(super) fn draw_main_page(
         focus_rect,
         if state.dnd_on { "dnd" } else { "dnd_outline" },
         "Focus",
-        if state.dnd_on { "Do not disturb" } else { "Off" },
+        if state.dnd_on {
+            "Do not disturb"
+        } else {
+            "Off"
+        },
         state.dnd_on,
         Rgba::new(0xBF, 0x5A, 0xF2, 255),
         hovered == Some(CcAction::ToggleDnd),

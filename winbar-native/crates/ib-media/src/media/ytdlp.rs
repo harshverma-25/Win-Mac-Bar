@@ -163,8 +163,35 @@ pub fn store_cached_thumb(url: String, bytes: Vec<u8>) {
     }
 }
 
-/// Returns the user-local managed `yt-dlp.exe` path (`~/.winbar-v3-dev/bin/yt-dlp.exe`).
+/// Official standalone Windows `yt-dlp.exe` release download URL & checksum manifest (GitHub HTTPS).
+const YTDLP_DOWNLOAD_URL: &str =
+    "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
+const YTDLP_SHA256SUMS_URL: &str =
+    "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS";
+
+/// Returns the production per-user components path (`%LOCALAPPDATA%\InfinityBar\components\yt-dlp.exe`)
+/// while preserving dev isolation (`%USERPROFILE%\.winbar-v3-dev\bin\yt-dlp.exe`) in debug builds.
 pub fn managed_ytdlp_path() -> Option<PathBuf> {
+    if cfg!(debug_assertions) {
+        let profile = std::env::var_os("USERPROFILE")?;
+        return Some(
+            PathBuf::from(profile)
+                .join(crate::app::DEV_DATA_DIR_NAME)
+                .join("bin")
+                .join("yt-dlp.exe"),
+        );
+    }
+    let local = std::env::var_os("LOCALAPPDATA")?;
+    Some(
+        PathBuf::from(local)
+            .join("InfinityBar")
+            .join("components")
+            .join("yt-dlp.exe"),
+    )
+}
+
+/// Legacy v3.0.x managed `yt-dlp.exe` path used for automatic one-time migration in production.
+fn legacy_ytdlp_path() -> Option<PathBuf> {
     let profile = std::env::var_os("USERPROFILE")?;
     Some(
         PathBuf::from(profile)
@@ -174,16 +201,71 @@ pub fn managed_ytdlp_path() -> Option<PathBuf> {
     )
 }
 
-/// Official standalone Windows `yt-dlp.exe` release download URL (GitHub HTTPS).
-const YTDLP_DOWNLOAD_URL: &str =
-    "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
+/// Migrates an existing legacy `~/.winbar-v3-dev/bin/yt-dlp.exe` into
+/// `%LOCALAPPDATA%\InfinityBar\components\yt-dlp.exe` on production builds (safe, idempotent).
+pub fn migrate_legacy_ytdlp() -> Option<PathBuf> {
+    if cfg!(debug_assertions) {
+        return None;
+    }
+    let dst = managed_ytdlp_path()?;
+    if dst.is_file() {
+        return Some(dst);
+    }
+    let src = legacy_ytdlp_path()?;
+    if !src.is_file() || src == dst {
+        return None;
+    }
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent).ok()?;
+    }
+    if std::fs::rename(&src, &dst).is_err() {
+        std::fs::copy(&src, &dst).ok()?;
+        let _ = std::fs::remove_file(&src);
+    }
+    tracing::info!(from = %src.display(), to = %dst.display(), "Migrated legacy yt-dlp.exe to components directory");
+    Some(dst)
+}
 
-type YtdlpDownloader = fn(&str, &str) -> Result<PathBuf, String>;
+/// Parses an official yt-dlp `SHA2-256SUMS` text body and returns the 64-hex SHA-256 for `yt-dlp.exe`.
+pub fn parse_ytdlp_sha256sums(body: &str) -> Option<String> {
+    for line in body.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(hash) = parts.next() else { continue };
+        let Some(name) = parts.next() else { continue };
+        let clean_name = name.trim_start_matches('*');
+        if clean_name.eq_ignore_ascii_case("yt-dlp.exe")
+            && hash.len() == 64
+            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+fn fetch_official_ytdlp_sha256() -> Result<String, String> {
+    let text_fetcher = YTDLP_TEXT_FETCHER
+        .get()
+        .ok_or_else(|| "No HTTPS text fetcher registered for yt-dlp SHA2-256SUMS.".to_owned())?;
+    let body = text_fetcher(YTDLP_SHA256SUMS_URL)
+        .map_err(|e| format!("Failed to fetch yt-dlp SHA2-256SUMS: {e}"))?;
+    parse_ytdlp_sha256sums(&body)
+        .ok_or_else(|| "Official SHA2-256SUMS missing valid yt-dlp.exe digest".to_owned())
+}
+
+type YtdlpDownloader = fn(&str, &str, Option<&str>) -> Result<PathBuf, String>;
+type YtdlpTextFetcher = fn(&str) -> Result<String, String>;
 static YTDLP_DOWNLOADER: OnceLock<YtdlpDownloader> = OnceLock::new();
+static YTDLP_TEXT_FETCHER: OnceLock<YtdlpTextFetcher> = OnceLock::new();
 
-/// Registers the HTTPS download callback used by `ensure_ytdlp_exe()` when `yt-dlp.exe` is missing.
+/// Registers the HTTPS download callback (with optional expected SHA-256) used by `ensure_ytdlp_exe()`.
 pub fn register_ytdlp_downloader(f: YtdlpDownloader) {
     let _ = YTDLP_DOWNLOADER.set(f);
+}
+
+/// Registers the HTTPS text fetcher used to retrieve official `SHA2-256SUMS` metadata.
+pub fn register_ytdlp_text_fetcher(f: YtdlpTextFetcher) {
+    let _ = YTDLP_TEXT_FETCHER.set(f);
 }
 
 /// Locates `yt-dlp.exe` without spawning a shell: checks `PATH`, executable siblings,
@@ -221,10 +303,18 @@ pub fn find_ytdlp_exe() -> Option<PathBuf> {
             dir_opt = dir.parent();
         }
     }
+    if let Some(migrated) = migrate_legacy_ytdlp() {
+        return Some(migrated);
+    }
     if let Some(managed) = managed_ytdlp_path()
         && managed.is_file()
     {
         return Some(managed);
+    }
+    if let Some(legacy) = legacy_ytdlp_path()
+        && legacy.is_file()
+    {
+        return Some(legacy);
     }
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
         let local_path = PathBuf::from(local);
@@ -285,11 +375,75 @@ pub fn find_ytdlp_exe() -> Option<PathBuf> {
     None
 }
 
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+/// Lifecycle state of the background `yt-dlp.exe` component download.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum YtdlpStatus {
+    Idle = 0,
+    Downloading = 1,
+    Ready = 2,
+    Failed = 3,
+}
+
+static YTDLP_STATUS: AtomicU8 = AtomicU8::new(YtdlpStatus::Idle as u8);
+static YTDLP_CANCEL: AtomicBool = AtomicBool::new(false);
+
+/// Returns the current background initialization status of `yt-dlp.exe`.
+pub fn ytdlp_status() -> YtdlpStatus {
+    match YTDLP_STATUS.load(Ordering::Acquire) {
+        1 => YtdlpStatus::Downloading,
+        2 => YtdlpStatus::Ready,
+        3 => YtdlpStatus::Failed,
+        _ => YtdlpStatus::Idle,
+    }
+}
+
+/// Returns `true` when `yt-dlp.exe` is ready for use.
+pub fn is_ytdlp_ready() -> bool {
+    ytdlp_status() == YtdlpStatus::Ready || find_ytdlp_exe().is_some()
+}
+
+/// Returns the shared cancellation flag for the in-flight `yt-dlp.exe` download stream.
+pub fn ytdlp_cancel_flag() -> &'static AtomicBool {
+    &YTDLP_CANCEL
+}
+
+/// Requests cancellation of an in-flight `yt-dlp.exe` download.
+pub fn cancel_ytdlp_download() {
+    YTDLP_CANCEL.store(true, Ordering::Release);
+}
+
+/// Clears any failed/cancelled state so the next `ensure_ytdlp_exe()` call retries cleanly.
+pub fn retry_ytdlp_init() {
+    YTDLP_CANCEL.store(false, Ordering::Release);
+    if ytdlp_status() == YtdlpStatus::Failed {
+        YTDLP_STATUS.store(YtdlpStatus::Idle as u8, Ordering::Release);
+    }
+}
+
+fn verify_ytdlp_pe(path: &Path) -> Result<(), String> {
+    let mut file = std::fs::File::open(path)
+        .map_err(|e| format!("Could not open downloaded yt-dlp.exe: {e}"))?;
+    let mut hdr = [0u8; 64];
+    let n = file
+        .read(&mut hdr)
+        .map_err(|e| format!("Could not read downloaded yt-dlp.exe header: {e}"))?;
+    if n < 2 || hdr[0] != b'M' || hdr[1] != b'Z' {
+        return Err("Downloaded yt-dlp.exe is not a valid Windows executable".to_owned());
+    }
+    Ok(())
+}
+
 /// Ensures standalone `yt-dlp.exe` is available, downloading it once from official GitHub
 /// Releases into `~/.winbar-v3-dev/bin/yt-dlp.exe` if missing (serialized across threads).
 pub fn ensure_ytdlp_exe() -> Result<PathBuf, String> {
     if let Some(p) = find_ytdlp_exe() {
+        YTDLP_STATUS.store(YtdlpStatus::Ready as u8, Ordering::Release);
         return Ok(p);
+    }
+    if YTDLP_CANCEL.load(Ordering::Acquire) {
+        return Err("yt-dlp download cancelled".to_owned());
     }
     static DOWNLOAD_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     let _guard = DOWNLOAD_LOCK
@@ -298,30 +452,71 @@ pub fn ensure_ytdlp_exe() -> Result<PathBuf, String> {
         .map_err(|_| "yt-dlp download lock poisoned".to_owned())?;
     // Re-check after acquiring lock in case another thread finished downloading it.
     if let Some(p) = find_ytdlp_exe() {
+        YTDLP_STATUS.store(YtdlpStatus::Ready as u8, Ordering::Release);
         return Ok(p);
     }
-    let dest = managed_ytdlp_path()
-        .ok_or_else(|| "Could not resolve user profile directory for yt-dlp.exe".to_owned())?;
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("Could not create bin folder for yt-dlp: {e}"))?;
+    YTDLP_STATUS.store(YtdlpStatus::Downloading as u8, Ordering::Release);
+    let dest = match managed_ytdlp_path() {
+        Some(p) => p,
+        None => {
+            YTDLP_STATUS.store(YtdlpStatus::Failed as u8, Ordering::Release);
+            return Err("Could not resolve user profile directory for yt-dlp.exe".to_owned());
+        }
+    };
+    if let Some(parent) = dest.parent()
+        && let Err(e) = std::fs::create_dir_all(parent)
+    {
+        YTDLP_STATUS.store(YtdlpStatus::Failed as u8, Ordering::Release);
+        return Err(format!("Could not create bin folder for yt-dlp: {e}"));
     }
     tracing::info!(
         url = YTDLP_DOWNLOAD_URL,
         dest = %dest.display(),
         "yt-dlp not found locally; downloading standalone yt-dlp.exe"
     );
-    let downloader = YTDLP_DOWNLOADER
-        .get()
-        .ok_or_else(|| "yt-dlp not found and no downloader is registered.".to_owned())?;
-    let tmp = downloader(YTDLP_DOWNLOAD_URL, "ytdlp")
-        .map_err(|e| format!("yt-dlp not found & auto-download failed: {e}"))?;
+    let Some(downloader) = YTDLP_DOWNLOADER.get() else {
+        YTDLP_STATUS.store(YtdlpStatus::Failed as u8, Ordering::Release);
+        return Err("yt-dlp not found and no downloader is registered.".to_owned());
+    };
+    let expected_sha256 = match fetch_official_ytdlp_sha256() {
+        Ok(h) => h,
+        Err(e) => {
+            YTDLP_STATUS.store(YtdlpStatus::Failed as u8, Ordering::Release);
+            return Err(e);
+        }
+    };
+    let tmp = match downloader(YTDLP_DOWNLOAD_URL, "ytdlp", Some(&expected_sha256)) {
+        Ok(p) => p,
+        Err(e) => {
+            YTDLP_STATUS.store(YtdlpStatus::Failed as u8, Ordering::Release);
+            return Err(format!("yt-dlp not found & auto-download failed: {e}"));
+        }
+    };
+    if YTDLP_CANCEL.load(Ordering::Acquire) {
+        let _ = std::fs::remove_file(&tmp);
+        YTDLP_STATUS.store(YtdlpStatus::Failed as u8, Ordering::Release);
+        return Err("yt-dlp download cancelled".to_owned());
+    }
+    if let Err(e) = verify_ytdlp_pe(&tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        YTDLP_STATUS.store(YtdlpStatus::Failed as u8, Ordering::Release);
+        return Err(e);
+    }
     let _ = std::fs::remove_file(&dest);
     if std::fs::rename(&tmp, &dest).is_err() {
         // Cross-volume fallback (e.g. %TEMP% on another drive from %USERPROFILE%).
-        std::fs::copy(&tmp, &dest).map_err(|e| format!("Failed to install yt-dlp.exe: {e}"))?;
+        if let Err(e) = std::fs::copy(&tmp, &dest) {
+            let _ = std::fs::remove_file(&tmp);
+            YTDLP_STATUS.store(YtdlpStatus::Failed as u8, Ordering::Release);
+            return Err(format!("Failed to install yt-dlp.exe: {e}"));
+        }
         let _ = std::fs::remove_file(&tmp);
     }
+    if !dest.is_file() {
+        YTDLP_STATUS.store(YtdlpStatus::Failed as u8, Ordering::Release);
+        return Err("yt-dlp.exe missing after install".to_owned());
+    }
+    YTDLP_STATUS.store(YtdlpStatus::Ready as u8, Ordering::Release);
     tracing::info!(path = %dest.display(), "Standalone yt-dlp.exe downloaded and verified");
     Ok(dest)
 }
@@ -554,8 +749,10 @@ pub fn resolve_audio_stream_tier(
     type Gates = std::collections::HashMap<String, Weak<Mutex<()>>>;
     static GATES: OnceLock<Mutex<Gates>> = OnceLock::new();
     let gate = {
-        let mut gates = GATES.get_or_init(Mutex::default)
-            .lock().unwrap_or_else(|e| e.into_inner());
+        let mut gates = GATES
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         gates.retain(|_, gate| gate.strong_count() > 0);
         if let Some(existing) = gates.get(video_url).and_then(Weak::upgrade) {
             existing
@@ -930,5 +1127,36 @@ mod tests {
             Some("https://rr1.googlevideo.com/videoplayback?itag=140")
         );
         assert!(parse_stream_url_output("not a url").is_none());
+    }
+
+    #[test]
+    fn parses_official_ytdlp_sha256sums() {
+        let digest = "a".repeat(64);
+        let body = format!(
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  yt-dlp\n\
+             {digest} *yt-dlp.exe\n"
+        );
+        assert_eq!(
+            parse_ytdlp_sha256sums(&body).as_deref(),
+            Some(digest.as_str())
+        );
+        assert!(parse_ytdlp_sha256sums("deadbeef  yt-dlp.exe\n").is_none());
+        assert!(parse_ytdlp_sha256sums("empty").is_none());
+    }
+
+    #[test]
+    fn rejects_corrupt_non_pe_ytdlp_download() {
+        let tmp = std::env::temp_dir().join(format!("ib-ytdlp-bad-{}.exe", std::process::id()));
+        std::fs::write(&tmp, b"not an executable").unwrap();
+        assert!(verify_ytdlp_pe(&tmp).is_err());
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn ytdlp_cancel_and_retry_reset_flag() {
+        cancel_ytdlp_download();
+        assert!(ytdlp_cancel_flag().load(Ordering::Acquire));
+        retry_ytdlp_init();
+        assert!(!ytdlp_cancel_flag().load(Ordering::Acquire));
     }
 }

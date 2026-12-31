@@ -621,7 +621,16 @@ impl UnifiedBarState {
         let mon_bounds = self.monitor_bounds;
         let mut new_hits = Vec::new();
         host.draw_content(dpi, |dc, _, _| {
-            Self::draw_popup_wallpaper_layer(dc, &factory, popup_hwnd, mon_bounds, lw, lh, pop_radius_dip, &glass);
+            Self::draw_popup_wallpaper_layer(
+                dc,
+                &factory,
+                popup_hwnd,
+                mon_bounds,
+                lw,
+                lh,
+                pop_radius_dip,
+                &glass,
+            );
             new_hits = draw_widget_popup(dc, &factory, &mut self.text, lw, lh, &mut bundle, &tok)?;
             Self::draw_popup_rim(dc, lw, lh, pop_radius_dip, &tok)?;
             Ok(())
@@ -1222,14 +1231,18 @@ impl UnifiedBarState {
                 let _ = crate::services::system_actions::set_dnd_state(true);
                 self.widget_timer = crate::widgets::timer::TimerState::new_seconds(25 * 60);
                 self.widget_timer.phase = crate::widgets::timer::TimerPhase::Focus;
-                let _ = self.widget_timer.start(crate::widgets::timer::monotonic_now_ms());
+                let _ = self
+                    .widget_timer
+                    .start(crate::widgets::timer::monotonic_now_ms());
                 self.sync_timer_anim_timer();
                 let _ = self.render_bar();
                 let _ = self.render_widget_for("user");
             }
             WidgetAction::HomeStartTimer(secs) => {
                 self.widget_timer = crate::widgets::timer::TimerState::new_seconds(secs);
-                let _ = self.widget_timer.start(crate::widgets::timer::monotonic_now_ms());
+                let _ = self
+                    .widget_timer
+                    .start(crate::widgets::timer::monotonic_now_ms());
                 self.sync_timer_anim_timer();
                 let _ = self.render_bar();
                 let _ = self.render_widget_for("user");
@@ -1429,9 +1442,7 @@ impl UnifiedBarState {
             }
             _ => {
                 let p = temp_dir.join(format!("WinBar-share-{}.txt", entry.id));
-                std::fs::write(&p, entry.content.as_bytes())
-                    .ok()
-                    .map(|_| p)
+                std::fs::write(&p, entry.content.as_bytes()).ok().map(|_| p)
             }
         };
         if let Some(p) = share_path {

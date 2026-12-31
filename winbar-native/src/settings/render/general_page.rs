@@ -146,9 +146,21 @@ pub(super) fn draw_general_page(
     let has_custom = !state.config.user_display_name.is_empty();
     let clear_w = if has_custom { 64.0 } else { 0.0 };
     let input_w = 172.0_f32;
-    let input_r = Rect::new(cx + cw - 18.0 - input_w - if has_custom { clear_w + 8.0 } else { 0.0 }, y + 15.0, input_w, 32.0);
+    let input_r = Rect::new(
+        cx + cw - 18.0 - input_w - if has_custom { clear_w + 8.0 } else { 0.0 },
+        y + 15.0,
+        input_w,
+        32.0,
+    );
     let focused = state.search_focus == SearchFocus::ProfileName;
-    let ibg = make_brush(dc, if focused { c.control_hover } else { c.control_bg })?;
+    let ibg = make_brush(
+        dc,
+        if focused {
+            c.control_hover
+        } else {
+            c.control_bg
+        },
+    )?;
     let ibd = make_brush(dc, if focused { c.accent } else { c.control_border })?;
     fill_rr(dc, input_r, 9.0, &ibg);
     stroke_rr(dc, input_r, 9.0, &ibd, if focused { 1.3 } else { 0.9 });

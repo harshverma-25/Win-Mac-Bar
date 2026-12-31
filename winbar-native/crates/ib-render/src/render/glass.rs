@@ -221,7 +221,11 @@ fn hsl_to_rgb(h: f32, s: f32, l: f32) -> (u8, u8, u8) {
 
 /// Computes `infinity-v4`'s exact HSL luminance-locked vertical gradient glass palette:
 /// `(tint_top, tint_bot, rim_top, rim_bot, solid)`.
-pub fn v4_glass_palette(accent: Rgba, is_dark: bool, tint_pct: i32) -> (Rgba, Rgba, Rgba, Rgba, Rgba) {
+pub fn v4_glass_palette(
+    accent: Rgba,
+    is_dark: bool,
+    tint_pct: i32,
+) -> (Rgba, Rgba, Rgba, Rgba, Rgba) {
     let (h, _, _) = rgb_to_hsl(accent.r, accent.g, accent.b);
     let raw = (tint_pct.clamp(0, 100) as f32) / 100.0;
     // Keep glass visibly translucent across the entire 0..=100% slider (`0.28..=0.78` dark)
@@ -334,7 +338,11 @@ pub fn resolve_glass_for_config(
                 ttop.r,
                 ttop.g,
                 ttop.b,
-                if surface == GlassSurface::Bar { 0 } else { ttop.a },
+                if surface == GlassSurface::Bar {
+                    0
+                } else {
+                    ttop.a
+                },
             );
         }
     }
@@ -635,8 +643,7 @@ mod tests {
         assert!(t1.a > t0.a, "bottom tint deeper than top");
         assert!(r0.a > r1.a, "top rim brighter than bottom");
         assert_eq!(solid.a, 255);
-        let (lt0, lt1, lr0, lr1, lsolid) =
-            v4_glass_palette(Rgba::new(10, 132, 255, 255), false, 0);
+        let (lt0, lt1, lr0, lr1, lsolid) = v4_glass_palette(Rgba::new(10, 132, 255, 255), false, 0);
         assert!(lt0.a >= 120, "light glass keeps body even at 0% tint");
         assert!(lt1.a > lt0.a);
         assert!(lr0.a > lr1.a);

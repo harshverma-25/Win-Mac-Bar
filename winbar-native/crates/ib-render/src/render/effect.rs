@@ -98,4 +98,3 @@ impl IGraphicsEffectD2D1Interop_Impl for Effect_Impl {
         Ok(1)
     }
 }
-

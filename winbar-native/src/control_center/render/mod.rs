@@ -877,7 +877,9 @@ pub(super) fn draw_v4_slider(
     let track_b = make_brush(dc, track_col)?;
     fill_rr(dc, rect, r, &track_b);
 
-    let fill_w = (rect.h + (rect.w - rect.h) * clamped).max(rect.h).min(rect.w);
+    let fill_w = (rect.h + (rect.w - rect.h) * clamped)
+        .max(rect.h)
+        .min(rect.w);
     let fill_col = if !enabled {
         if tok.is_dark {
             Rgba::new(255, 255, 255, 42)
@@ -926,7 +928,10 @@ pub(super) fn draw_v4_slider(
     };
     let rest_r = Rect::new(rect.x + fill_w, rect.y, (rect.w - fill_w).max(0.0), rect.h);
     let ink_on = as_brush(&make_brush(dc, on_accent_ink(fill_col))?)?;
-    let ink_off = as_brush(&make_brush(dc, if enabled { tok.fg } else { tok.fg_muted })?)?;
+    let ink_off = as_brush(&make_brush(
+        dc,
+        if enabled { tok.fg } else { tok.fg_muted },
+    )?)?;
     if filled.w > 0.5 {
         let _ = crate::render::d2d_helpers::with_axis_clip(dc, filled, |dc| {
             text.draw_text(dc, label, lbl_d2d, &ink_on, lbl_style)

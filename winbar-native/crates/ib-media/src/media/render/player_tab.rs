@@ -66,20 +66,35 @@ pub(super) fn draw_player_tab(
                 centered: true,
             },
         )?;
+        let ytdlp_dl =
+            crate::media::ytdlp::ytdlp_status() == crate::media::ytdlp::YtdlpStatus::Downloading;
+        let subtitle = if ytdlp_dl {
+            let phase = (std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| (d.as_millis() / 420) % 3)
+                .unwrap_or(0)) as usize;
+            match phase {
+                0 => "Preparing Music.",
+                1 => "Preparing Music..",
+                _ => "Preparing Music...",
+            }
+        } else {
+            "Play from a browser, or search YouTube Music"
+        };
         text.draw_text(
             dc,
-            "Play from a browser, or search YouTube Music",
+            subtitle,
             D2D_RECT_F {
                 left: card.x + 16.0,
                 top: cy + 51.0,
                 right: card.right() - 16.0,
                 bottom: cy + 70.0,
             },
-            &muted,
+            if ytdlp_dl { &tint_b } else { &muted },
             TextStyle {
                 family: DEFAULT_FONT_FAMILY,
                 size_dip: FONT_CAPTION + 0.5,
-                semibold: false,
+                semibold: ytdlp_dl,
                 centered: true,
             },
         )?;
