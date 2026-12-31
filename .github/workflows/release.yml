@@ -59,7 +59,7 @@ jobs:
           if ($iss -notmatch '#define MyAppVersion "([^"]+)"' -or $Matches[1] -ne $tagVer) {
             throw "Version mismatch in WinBarV3.iss (expected $tagVer)"
           }
-          if ($iss -notmatch '\{\{8D6E4A2B-7A1E-4C4B-9F22-6D1C2B3A4E5F\}\}') {
+          if ($iss -notmatch '\{\{8D6E4A2B-7A1E-4C4B-9F22-6D1C2B3A4E5F\}') {
             throw "AppId was altered in WinBarV3.iss!"
           }
 
