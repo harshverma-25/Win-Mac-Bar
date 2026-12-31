@@ -411,12 +411,24 @@ impl UnifiedBarState {
         let media_title_owned = self.runtime.media.snapshot.title.clone();
         let media_disc_angle = self.runtime.media.disc_angle_deg;
         let media_thumb_bytes = self.runtime.media.snapshot.thumb_bytes.clone();
-        let media_thumb_key = self
-            .runtime
-            .media
-            .current_track_ref
-            .clone()
-            .unwrap_or_else(|| media_title_owned.clone());
+        let media_thumb_key = if self.runtime.media.local_active {
+            self.runtime
+                .media
+                .current_track_ref
+                .clone()
+                .unwrap_or_else(|| media_title_owned.clone())
+        } else {
+            self.runtime
+                .media
+                .last_smtc_thumb_key
+                .clone()
+                .unwrap_or_else(|| {
+                    format!(
+                        "{}:{}",
+                        self.runtime.media.snapshot.app_id, media_title_owned
+                    )
+                })
+        };
         let media_reactive_amb = if self.runtime.config().reactive_media_tint {
             self.runtime
                 .media

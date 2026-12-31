@@ -545,6 +545,8 @@ impl UnifiedBarState {
                     ) {
                         if self.runtime.media.local_active && snap.is_playing {
                             self.runtime.media.local_active = false;
+                            self.runtime.media.current_track_ref = None;
+                            self.runtime.media.last_smtc_thumb_key = None;
                             self.local_player.stop();
                         }
                         let prev_thumb = self.runtime.media.snapshot.thumb_bytes.take();
@@ -569,19 +571,26 @@ impl UnifiedBarState {
                             self.runtime.media.snapshot.thumb_bytes = prev_thumb;
                         } else {
                             self.runtime.media.ambient_color = None;
+                            self.runtime.media.last_smtc_thumb_key = None;
                         }
                         if let (Some(app_id), Some(key)) = (thumb_app, thumb_key)
-                            && self.runtime.media.last_smtc_thumb_key.as_deref()
-                                != Some(key.as_str())
+                            && (self.runtime.media.snapshot.thumb_bytes.is_none()
+                                || self.runtime.media.last_smtc_thumb_key.as_deref()
+                                    != Some(key.as_str()))
                         {
-                            self.runtime.media.last_smtc_thumb_key = Some(key.clone());
+                            // Do NOT set `last_smtc_thumb_key` here — only commit it once bytes
+                            // arrive in `MediaAsyncEvent::SmtcThumb`, so late browser thumbnails retry.
                             let tx = self.media_tx.clone();
                             let hwnd_raw = self.bar_hwnd.0 as isize;
                             let _ = self.bg_pool.spawn(move || {
                                 let _apt = ApartmentGuard::init_mta("smtc-thumb").ok();
-                                if let Some(bytes) =
-                                    read_smtc_thumbnail_bytes(Some(app_id.as_str()))
-                                {
+                                let mut fetched = read_smtc_thumbnail_bytes(Some(app_id.as_str()));
+                                if fetched.is_none() {
+                                    // Browsers often expose track title slightly before artwork stream is ready.
+                                    std::thread::sleep(std::time::Duration::from_millis(280));
+                                    fetched = read_smtc_thumbnail_bytes(Some(app_id.as_str()));
+                                }
+                                if let Some(bytes) = fetched {
                                     let ambient = crate::media::art::extract_dominant_color(&bytes);
                                     let _ = tx.try_send(MediaAsyncEvent::SmtcThumb {
                                         key,
@@ -851,7 +860,11 @@ impl UnifiedBarState {
                     bytes,
                     ambient,
                 } => {
-                    if !self.runtime.media.local_active {
+                    let expected_key = format!(
+                        "{}:{}",
+                        self.runtime.media.snapshot.app_id, self.runtime.media.snapshot.title
+                    );
+                    if !self.runtime.media.local_active && key == expected_key {
                         self.runtime.media.last_smtc_thumb_key = Some(key);
                         self.runtime.media.snapshot.thumb_bytes = Some(bytes);
                         self.runtime.media.snapshot.has_art = true;

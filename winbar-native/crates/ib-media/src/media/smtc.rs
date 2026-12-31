@@ -279,7 +279,7 @@ pub fn query_smtc_snapshot_for(preferred_app_id: Option<&str>) -> ServiceOutcome
     query_smtc_snapshot_with_manager(&manager, preferred_app_id)
 }
 
-/// Reads raw encoded thumbnail bytes (capped at 512 KB) from the active SMTC session.
+/// Reads raw encoded thumbnail bytes (capped at 2 MB) from the active SMTC session.
 pub fn read_smtc_thumbnail_bytes(preferred_app_id: Option<&str>) -> Option<Vec<u8>> {
     let manager = request_manager().ok()?;
     let sess = find_session(&manager, preferred_app_id)?;
@@ -289,7 +289,7 @@ pub fn read_smtc_thumbnail_bytes(preferred_app_id: Option<&str>) -> Option<Vec<u
     let stream_op = thumb.OpenReadAsync().ok()?;
     let stream = await_winrt_op!(stream_op, SMTC_TIMEOUT).ok()?;
     let size = stream.Size().ok()?;
-    if size == 0 || size > 512 * 1024 {
+    if size == 0 || size > 2 * 1024 * 1024 {
         return None;
     }
     let reader = DataReader::CreateDataReader(&stream).ok()?;
