@@ -28,6 +28,9 @@ impl UnifiedBarState {
     }
 
     pub(super) fn prepare_media_popup_resources(&mut self) {
+        if !crate::media::ytdlp::is_ytdlp_ready() {
+            return;
+        }
         crate::media::ytdlp_worker::prewarm();
         let urls: Vec<String> = self
             .runtime
@@ -201,18 +204,26 @@ impl UnifiedBarState {
                 || (self.runtime.config().show_visualizer && self.media_wave.is_some()));
         let is_playing = media.snapshot.is_playing && (popup_open || bar_motion);
         let loading = media.local_active && media.snapshot.is_loading;
-        let should_anim = (bar_visible || popup_open)
-            && (media.anim.needs_tick(
-                mode,
-                is_playing,
-                popup_open && media.online_searching,
-                media.status_banner.is_some() && !media.status_is_error,
-                popup_open
-                    && (media.seek_hover_ratio.is_some()
-                        || self.media_hovered == Some(MediaAction::Seek)),
-                popup_open && media.more_menu_open,
-                popup_open,
-            ) || (loading && mode != crate::render::anim::MotionMode::Reduced));
+        let should_anim = if popup_open && !crate::media::ytdlp::is_ytdlp_ready() {
+            mode != crate::render::anim::MotionMode::Reduced
+                && matches!(
+                    crate::media::ytdlp::setup_status(),
+                    crate::media::ytdlp::SetupStatus::Installing(_)
+                )
+        } else {
+            (bar_visible || popup_open)
+                && (media.anim.needs_tick(
+                    mode,
+                    is_playing,
+                    popup_open && media.online_searching,
+                    media.status_banner.is_some() && !media.status_is_error,
+                    popup_open
+                        && (media.seek_hover_ratio.is_some()
+                            || self.media_hovered == Some(MediaAction::Seek)),
+                    popup_open && media.more_menu_open,
+                    popup_open,
+                ) || (loading && mode != crate::render::anim::MotionMode::Reduced))
+        };
         if should_anim != self.media_spin_active {
             self.media_spin_active = should_anim;
             self.media_ambient_last = None;
@@ -262,6 +273,9 @@ impl UnifiedBarState {
     }
 
     pub(super) fn spawn_local_library_scan(&mut self, force: bool) {
+        if !crate::media::ytdlp::is_ytdlp_ready() {
+            return;
+        }
         self.runtime.media.local_scanning = true;
         let tx = self.media_tx.clone();
         let hwnd_raw = self.bar_hwnd.0 as isize;
@@ -282,6 +296,9 @@ impl UnifiedBarState {
 
     /// Fetches live YouTube autocomplete suggestions off-thread via WinHTTP.
     pub(super) fn spawn_search_suggestions(&mut self, query: String) {
+        if !crate::media::ytdlp::is_ytdlp_ready() {
+            return;
+        }
         let q = query.trim().to_owned();
         if q.chars().count() < 2 {
             self.media_suggest_req.cancel_all();
@@ -343,6 +360,9 @@ impl UnifiedBarState {
     }
 
     fn spawn_radio_fetch(&mut self, seed_url: String) {
+        if !crate::media::ytdlp::is_ytdlp_ready() {
+            return;
+        }
         if self.runtime.media.radio_fetching || !crate::media::ytdlp::is_valid_http_url(&seed_url) {
             return;
         }
@@ -373,6 +393,9 @@ impl UnifiedBarState {
     }
 
     fn maybe_preload_next_and_radio(&mut self) {
+        if !crate::media::ytdlp::is_ytdlp_ready() {
+            return;
+        }
         if !self.runtime.media.local_active
             || self.runtime.media.online_searching
             || self.runtime.media.resolving_track
@@ -519,6 +542,9 @@ impl UnifiedBarState {
     }
 
     pub(super) fn advance_next(&mut self, from_end: bool) {
+        if !crate::media::ytdlp::is_ytdlp_ready() {
+            return;
+        }
         if from_end && self.runtime.media.sleep_end_of_track {
             self.runtime.media.sleep_end_of_track = false;
             crate::media::ytdlp::cancel_preloads_except("");
@@ -806,13 +832,7 @@ impl UnifiedBarState {
                         }
                         other => {
                             tracing::warn!(error = %other.user_message(), "YouTube stream open failed");
-                            if crate::media::ytdlp::ytdlp_status()
-                                == crate::media::ytdlp::YtdlpStatus::Failed
-                            {
-                                self.runtime.media.status_banner =
-                                    Some("Music setup failed".to_owned());
-                                self.runtime.media.status_is_error = true;
-                            } else {
+                            if crate::media::ytdlp::is_ytdlp_ready() {
                                 self.handle_stream_failure(other.user_message());
                             }
                         }
@@ -927,6 +947,9 @@ impl UnifiedBarState {
     }
 
     pub(super) fn spawn_online_search(&mut self, query: String) {
+        if !crate::media::ytdlp::is_ytdlp_ready() {
+            return;
+        }
         let q = query.trim().to_owned();
         if q.is_empty() {
             self.media_search_req.cancel_all();
@@ -969,6 +992,9 @@ impl UnifiedBarState {
     }
 
     pub(super) fn play_track(&mut self, tr: crate::media::TrackInfo) {
+        if !crate::media::ytdlp::is_ytdlp_ready() {
+            return;
+        }
         crate::media::ytdlp::cancel_preloads_except(&tr.reference);
         self.media_playback_started_at = None;
         let mode = self.effective_motion_mode();
@@ -1026,6 +1052,9 @@ impl UnifiedBarState {
         force_refresh: bool,
         resume_pos_sec: f64,
     ) {
+        if !crate::media::ytdlp::is_ytdlp_ready() {
+            return;
+        }
         self.media_stream_cancel
             .store(true, std::sync::atomic::Ordering::Release);
         self.media_stream_cancel = Default::default();
@@ -1312,6 +1341,24 @@ impl UnifiedBarState {
     }
 
     pub(super) fn render_media_popup(&mut self) -> Result<()> {
+        use crate::media::ytdlp::{SetupStatus, setup_status};
+        let setup = setup_status();
+        let ready = matches!(&setup, SetupStatus::Ready(_));
+        let animate = self.effective_motion_mode() != crate::render::anim::MotionMode::Reduced;
+        let animate = animate && !matches!(&setup, SetupStatus::Failed(_));
+        if ready
+            && self
+                .media_setup_presented
+                .as_ref()
+                .is_some_and(|last| !matches!(last, SetupStatus::Ready(_)))
+        {
+            self.runtime.media.anim.tab_content_t = if animate { 0.0 } else { 1.0 };
+            self.media_hovered = None;
+            self.prepare_media_popup_resources();
+        }
+        if !ready {
+            self.runtime.media.search_focused = false;
+        }
         let (_, target_h) = self.popup_dimensions_for("media");
         let pop_radius_dip = Self::popup_corner_radius(self.runtime.config().corner_style);
         let scale = self.dpi.max(96) as f32 / 96.0;
@@ -1383,18 +1430,29 @@ impl UnifiedBarState {
                 pop_radius_dip,
                 &glass,
             );
-            new_hits = draw_media_popup(dc, &factory, text, lw, lh, state, hovered, &tok)?;
+            new_hits = if ready {
+                draw_media_popup(dc, &factory, text, lw, lh, state, hovered, &tok)?
+            } else {
+                crate::media::render::draw_music_setup(
+                    dc, &factory, text, lw, &setup, hovered, &tok, animate,
+                )?
+            };
             Self::draw_popup_rim(dc, lw, lh, pop_radius_dip, &tok)?;
             Ok(())
         });
         self.runtime.media.ambient_color = saved_amb;
         res?;
         self.media_hits = new_hits;
+        self.media_setup_presented = Some(setup);
         self.sync_media_edit();
+        self.sync_media_spin_timer();
         Ok(())
     }
 
     pub(super) fn play_local_track(&mut self, tr: crate::media::TrackInfo) {
+        if !crate::media::ytdlp::is_ytdlp_ready() {
+            return;
+        }
         match self.local_player.load_and_play(&tr) {
             ServiceOutcome::Success(()) => {
                 self.runtime.media.local_active = true;
@@ -1428,6 +1486,9 @@ impl UnifiedBarState {
     }
 
     pub(super) fn apply_media_slider_drag(&mut self, action: MediaAction, rect: Rect, x_dip: f32) {
+        if !crate::media::ytdlp::is_ytdlp_ready() {
+            return;
+        }
         let ratio = ((x_dip - rect.x) / rect.w.max(1.0)).clamp(0.0, 1.0);
         match action {
             MediaAction::Seek => {
@@ -1482,6 +1543,19 @@ impl UnifiedBarState {
         hit_rect: Rect,
         click_x: f32,
     ) {
+        if action == MediaAction::RetryYtdlp {
+            if matches!(
+                crate::media::ytdlp::setup_status(),
+                crate::media::ytdlp::SetupStatus::Failed(_)
+            ) {
+                crate::media::ytdlp::retry_ytdlp_init();
+                let _ = self.render_media_popup();
+            }
+            return;
+        }
+        if !crate::media::ytdlp::is_ytdlp_ready() {
+            return;
+        }
         match action {
             MediaAction::TabPlayer => {
                 let mode = self.effective_motion_mode();
@@ -1631,11 +1705,7 @@ impl UnifiedBarState {
                 };
                 let _ = self.render_media_popup();
             }
-            MediaAction::RetryYtdlp => {
-                crate::media::ytdlp::retry_ytdlp_init();
-                crate::media::ytdlp::start_ytdlp_init();
-                let _ = self.render_media_popup();
-            }
+            MediaAction::RetryYtdlp => {}
             MediaAction::RetryStream => {
                 if let Some(cur_ref) = self.runtime.media.current_track_ref.clone()
                     && let Some(tr) = self

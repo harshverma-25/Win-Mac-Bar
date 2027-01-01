@@ -420,6 +420,206 @@ pub fn compute_media_popup_height(state: &SharedMediaState) -> f32 {
     }
 }
 
+pub const MUSIC_SETUP_HEIGHT: f32 = 280.0;
+
+/// Renders the only available Music surface until the managed player is verified.
+pub fn draw_music_setup(
+    dc: &ID2D1DeviceContext,
+    factory: &ID2D1Factory1,
+    text: &mut TextRenderer,
+    width: f32,
+    setup: &crate::media::ytdlp::SetupStatus,
+    hovered: Option<MediaAction>,
+    tok: &SemanticTokens,
+    animate: bool,
+) -> Result<Vec<MediaHit>> {
+    use crate::media::ytdlp::{SetupStage, SetupStatus};
+    use std::sync::OnceLock;
+    use std::time::Instant;
+
+    static ANIMATION_START: OnceLock<Instant> = OnceLock::new();
+    let elapsed = if animate {
+        ANIMATION_START
+            .get_or_init(Instant::now)
+            .elapsed()
+            .as_secs_f32()
+    } else {
+        0.0
+    };
+    let card = Rect::new(16.0, 16.0, width - 32.0, MUSIC_SETUP_HEIGHT - 32.0);
+    let center = width * 0.5;
+    draw_bento_card(dc, card, 20.0, false, tok)?;
+    draw_v4_wash(dc, card, 20.0, tok.accent, 0.14, tok)?;
+    let accent = make_brush(dc, tok.accent)?;
+    let accent_ink = as_brush(&accent)?;
+    let fg = as_brush(&make_brush(dc, tok.fg)?)?;
+    let muted = as_brush(&make_brush(dc, tok.fg_muted)?)?;
+    let glow = (40.0 + 16.0 * (elapsed * 3.0).sin()) as u8;
+    let icon_plate = make_brush(
+        dc,
+        Rgba::new(tok.accent.r, tok.accent.g, tok.accent.b, glow),
+    )?;
+    fill_rr(
+        dc,
+        Rect::new(center - 24.0, 37.0, 48.0, 48.0),
+        16.0,
+        &icon_plate,
+    );
+    draw_catalog_icon(
+        dc,
+        factory,
+        "music_note",
+        center - 11.0,
+        50.0,
+        22.0,
+        &accent_ink,
+    );
+    let failed = matches!(setup, SetupStatus::Failed(_));
+    let title = if failed {
+        "Music Player setup failed"
+    } else {
+        "Installing Music Player..."
+    };
+    let label = |text: &mut TextRenderer,
+                 line: &str,
+                 y: f32,
+                 size: f32,
+                 bold: bool,
+                 brush: &windows::Win32::Graphics::Direct2D::ID2D1Brush| {
+        text.draw_text(
+            dc,
+            line,
+            D2D_RECT_F {
+                left: card.x + 12.0,
+                top: y,
+                right: card.right() - 12.0,
+                bottom: y + size + 9.0,
+            },
+            brush,
+            TextStyle {
+                family: DEFAULT_FONT_FAMILY,
+                size_dip: size,
+                semibold: bold,
+                centered: true,
+            },
+        )
+    };
+    label(text, title, 95.0, FONT_SUBHEAD + 2.0, true, &fg)?;
+
+    if let SetupStatus::Failed(error) = setup {
+        let style = TextStyle {
+            family: DEFAULT_FONT_FAMILY,
+            size_dip: FONT_CAPTION,
+            semibold: false,
+            centered: true,
+        };
+        let mut line = String::new();
+        let mut y = 132.0;
+        for word in error.split_whitespace() {
+            let candidate = if line.is_empty() {
+                word.to_owned()
+            } else {
+                format!("{line} {word}")
+            };
+            if !line.is_empty() && text.measure_width(&candidate, style) > card.w - 24.0 {
+                label(text, &line, y, FONT_CAPTION, false, &muted)?;
+                line = word.to_owned();
+                y += 15.0;
+                if y >= 207.0 {
+                    break;
+                }
+            } else {
+                line = candidate;
+            }
+        }
+        if y < 207.0 {
+            label(text, &line, y, FONT_CAPTION, false, &muted)?;
+        }
+        let retry = Rect::new(center - 55.0, 218.0, 110.0, 30.0);
+        let brush = make_brush(
+            dc,
+            if hovered == Some(MediaAction::RetryYtdlp) {
+                mix_rgba(tok.accent, Rgba::new(255, 255, 255, 255), 0.18)
+            } else {
+                tok.accent
+            },
+        )?;
+        fill_rr(dc, retry, 10.0, &brush);
+        let ink = as_brush(&make_brush(dc, on_tint_ink(tok.accent))?)?;
+        label(text, "Retry", 222.0, FONT_BODY, true, &ink)?;
+        return Ok(vec![MediaHit {
+            rect: retry,
+            action: MediaAction::RetryYtdlp,
+            cursor: CursorKind::Hand,
+        }]);
+    }
+
+    let (message, progress) = match setup {
+        SetupStatus::Installing(SetupStage::Downloading {
+            bytes,
+            total: Some(total),
+        }) if *total > 0 => {
+            let percent = bytes
+                .saturating_mul(100)
+                .checked_div(*total)
+                .unwrap_or(0)
+                .min(100);
+            (
+                format!("Downloading · {percent}%"),
+                Some((*bytes as f32 / *total as f32).clamp(0.0, 1.0)),
+            )
+        }
+        SetupStatus::Installing(SetupStage::Downloading { bytes, .. }) if *bytes > 0 => (
+            format!(
+                "Downloading · {:.1} MB received",
+                *bytes as f64 / 1_000_000.0
+            ),
+            None,
+        ),
+        SetupStatus::Installing(SetupStage::Downloading { .. }) => {
+            ("Connecting to GitHub…".into(), None)
+        }
+        SetupStatus::Installing(SetupStage::Checksum) => {
+            ("Retrieving the official checksum…".into(), None)
+        }
+        SetupStatus::Installing(SetupStage::Verifying) => ("Verifying the download…".into(), None),
+        SetupStatus::Installing(SetupStage::Retrying { attempt }) => {
+            (format!("Reconnecting · attempt {attempt} of 3"), None)
+        }
+        _ => ("Checking the existing installation…".into(), None),
+    };
+    label(text, &message, 135.0, FONT_BODY, true, &fg)?;
+    let track = Rect::new(card.x + 28.0, 174.0, card.w - 56.0, 6.0);
+    let trough = make_brush(dc, Rgba::new(tok.fg.r, tok.fg.g, tok.fg.b, 26))?;
+    fill_rr(dc, track, 3.0, &trough);
+    let (x, w) = if let Some(progress) = progress {
+        (track.x, track.w * progress)
+    } else {
+        let travel = 0.5 - 0.5 * (elapsed * 4.0).cos();
+        (track.x + track.w * 0.74 * travel, track.w * 0.26)
+    };
+    if w > 0.0 {
+        fill_rr(dc, Rect::new(x, track.y, w, track.h), 3.0, &accent);
+    }
+    label(
+        text,
+        "A one-time setup for this Windows account.",
+        203.0,
+        FONT_CAPTION,
+        false,
+        &muted,
+    )?;
+    label(
+        text,
+        "You can close Music while setup continues.",
+        222.0,
+        FONT_CAPTION,
+        false,
+        &muted,
+    )?;
+    Ok(Vec::new())
+}
+
 /// Renders the v4-inspired Media Player popup and returns prioritized hit-test targets.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_media_popup(

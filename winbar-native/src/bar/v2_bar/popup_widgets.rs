@@ -2003,7 +2003,11 @@ impl UnifiedBarState {
             "control_center" => (CC_POPUP_W_DIP, CC_POPUP_H_DIP),
             "media" => (
                 MEDIA_POPUP_W_DIP,
-                compute_media_popup_height(&self.runtime.media),
+                if crate::media::ytdlp::is_ytdlp_ready() {
+                    compute_media_popup_height(&self.runtime.media)
+                } else {
+                    crate::media::render::MUSIC_SETUP_HEIGHT
+                },
             ),
             "search" => (SPOTLIGHT_W_DIP, SPOTLIGHT_H_DIP),
             "clock" => (356.0, 512.0),

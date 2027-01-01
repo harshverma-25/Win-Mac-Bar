@@ -220,17 +220,8 @@ const YTDLP_SHA256SUMS_URL: &str =
     "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS";
 
 /// Returns the production per-user components path (`%LOCALAPPDATA%\InfinityBar\components\yt-dlp.exe`)
-/// while preserving dev isolation (`%USERPROFILE%\.winbar-v3-dev\bin\yt-dlp.exe`) in debug builds.
+/// for all application builds, irrespective of the executable name or installation directory.
 pub fn managed_ytdlp_path() -> Option<PathBuf> {
-    if cfg!(debug_assertions) {
-        let profile = std::env::var_os("USERPROFILE")?;
-        return Some(
-            PathBuf::from(profile)
-                .join(crate::app::DEV_DATA_DIR_NAME)
-                .join("bin")
-                .join("yt-dlp.exe"),
-        );
-    }
     let local = std::env::var_os("LOCALAPPDATA")?;
     Some(
         PathBuf::from(local)
@@ -257,18 +248,20 @@ pub fn parse_ytdlp_sha256sums(body: &str) -> Option<String> {
     None
 }
 
-fn fetch_official_ytdlp_sha256() -> Result<String, String> {
+fn fetch_official_ytdlp_sha256() -> Result<String, InstallError> {
     let text_fetcher = YTDLP_TEXT_FETCHER
         .get()
         .ok_or_else(|| "No HTTPS text fetcher registered for yt-dlp SHA2-256SUMS.".to_owned())?;
-    let body = text_fetcher(YTDLP_SHA256SUMS_URL)
-        .map_err(|e| format!("Failed to fetch yt-dlp SHA2-256SUMS: {e}"))?;
+    let body = text_fetcher(YTDLP_SHA256SUMS_URL).map_err(|mut error| {
+        error.message = format!("Could not fetch yt-dlp checksums: {}", error.message);
+        error
+    })?;
     parse_ytdlp_sha256sums(&body)
-        .ok_or_else(|| "Official SHA2-256SUMS missing valid yt-dlp.exe digest".to_owned())
+        .ok_or_else(|| "Official SHA2-256SUMS missing valid yt-dlp.exe digest".into())
 }
 
-type YtdlpDownloader = fn(&str, &str, Option<&str>) -> Result<PathBuf, String>;
-type YtdlpTextFetcher = fn(&str) -> Result<String, String>;
+type YtdlpDownloader = fn(&str) -> Result<PathBuf, InstallError>;
+type YtdlpTextFetcher = fn(&str) -> Result<String, InstallError>;
 static YTDLP_DOWNLOADER: OnceLock<YtdlpDownloader> = OnceLock::new();
 static YTDLP_TEXT_FETCHER: OnceLock<YtdlpTextFetcher> = OnceLock::new();
 
@@ -284,63 +277,91 @@ pub fn register_ytdlp_text_fetcher(f: YtdlpTextFetcher) {
 
 type YtdlpHasher = fn(&Path) -> Result<String, String>;
 static YTDLP_HASHER: OnceLock<YtdlpHasher> = OnceLock::new();
-static READY_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 pub fn register_ytdlp_hasher(hash: YtdlpHasher) {
     let _ = YTDLP_HASHER.set(hash);
 }
 
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Lifecycle state of the background `yt-dlp.exe` component download.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum YtdlpStatus {
-    Idle = 0,
-    Downloading = 1,
-    Ready = 2,
-    Failed = 3,
+#[derive(Debug)]
+pub struct InstallError {
+    pub message: String,
+    pub transient: bool,
 }
 
-static YTDLP_STATUS: AtomicU8 = AtomicU8::new(YtdlpStatus::Idle as u8);
-static YTDLP_CANCEL: AtomicBool = AtomicBool::new(false);
-
-/// Returns the current background initialization status of `yt-dlp.exe`.
-pub fn ytdlp_status() -> YtdlpStatus {
-    match YTDLP_STATUS.load(Ordering::Acquire) {
-        1 => YtdlpStatus::Downloading,
-        2 if READY_PATH
-            .lock()
-            .is_ok_and(|p| p.as_ref().is_some_and(|p| p.is_file())) =>
-        {
-            YtdlpStatus::Ready
+impl From<String> for InstallError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            transient: false,
         }
-        2 => YtdlpStatus::Failed,
-        3 => YtdlpStatus::Failed,
-        _ => YtdlpStatus::Idle,
     }
 }
 
-/// Returns `true` when `yt-dlp.exe` is ready for use.
-pub fn is_ytdlp_ready() -> bool {
-    ytdlp_status() == YtdlpStatus::Ready
+impl From<&str> for InstallError {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
 }
 
-/// Returns the shared cancellation flag for the in-flight `yt-dlp.exe` download stream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SetupStage {
+    Checking,
+    Checksum,
+    Downloading { bytes: u64, total: Option<u64> },
+    Verifying,
+    Retrying { attempt: u32 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SetupStatus {
+    Pending,
+    Installing(SetupStage),
+    Ready(PathBuf),
+    Failed(String),
+}
+
+static SETUP: Mutex<SetupStatus> = Mutex::new(SetupStatus::Pending);
+static YTDLP_CANCEL: AtomicBool = AtomicBool::new(false);
+
+pub fn setup_status() -> SetupStatus {
+    SETUP
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()
+}
+
+fn set_setup(status: SetupStatus) {
+    *SETUP.lock().unwrap_or_else(|error| error.into_inner()) = status;
+}
+
+fn stage(stage: SetupStage) {
+    set_setup(SetupStatus::Installing(stage));
+}
+
+/// Called by the HTTPS transport with bytes written for the current HTTP 200 response.
+pub fn report_download_progress(bytes: u64, total: Option<u64>) {
+    stage(SetupStage::Downloading { bytes, total });
+}
+
+pub fn is_ytdlp_ready() -> bool {
+    matches!(
+        *SETUP.lock().unwrap_or_else(|error| error.into_inner()),
+        SetupStatus::Ready(_)
+    )
+}
+
 pub fn ytdlp_cancel_flag() -> &'static AtomicBool {
     &YTDLP_CANCEL
 }
 
-/// Requests cancellation of an in-flight `yt-dlp.exe` download.
 pub fn cancel_ytdlp_download() {
     YTDLP_CANCEL.store(true, Ordering::Release);
 }
 
-/// Clears any failed/cancelled state so the next `ensure_ytdlp_exe()` call retries cleanly.
 pub fn retry_ytdlp_init() {
-    YTDLP_CANCEL.store(false, Ordering::Release);
-    if ytdlp_status() == YtdlpStatus::Failed {
-        YTDLP_STATUS.store(YtdlpStatus::Idle as u8, Ordering::Release);
-    }
+    begin_ytdlp_init(true);
 }
 
 fn verify_ytdlp_pe(path: &Path) -> Result<(), String> {
@@ -398,7 +419,8 @@ fn check_cancelled() -> Result<(), String> {
     }
 }
 
-fn install_ytdlp(dest: &Path, receipt: &Path) -> Result<(), String> {
+fn install_ytdlp(dest: &Path, receipt: &Path) -> Result<(), InstallError> {
+    stage(SetupStage::Checksum);
     check_cancelled()?;
     tracing::info!(
         url = YTDLP_SHA256SUMS_URL,
@@ -410,31 +432,47 @@ fn install_ytdlp(dest: &Path, receipt: &Path) -> Result<(), String> {
     let downloader = YTDLP_DOWNLOADER
         .get()
         .ok_or("yt-dlp downloader is unavailable")?;
-    tracing::info!(
-        url = YTDLP_DOWNLOAD_URL,
-        "Downloading official yt-dlp executable"
-    );
-    let downloaded = downloader(YTDLP_DOWNLOAD_URL, "ytdlp", Some(&expected))?;
+    let existing_verified = dest.is_file() && verify_install(dest, &expected).is_ok();
+    let downloaded = if existing_verified {
+        None
+    } else {
+        tracing::info!(
+            url = YTDLP_DOWNLOAD_URL,
+            "Downloading official yt-dlp executable"
+        );
+        report_download_progress(0, None);
+        Some(downloader(YTDLP_DOWNLOAD_URL)?)
+    };
+    stage(SetupStage::Verifying);
     // Stage on the destination volume so replacement never exposes a partial executable.
     let stage = dest.with_file_name(format!("yt-dlp-stage-{}.exe", std::process::id()));
     let stage_receipt = stage.with_extension("sha256");
-    let result = (|| {
+    let result = (|| -> Result<(), InstallError> {
         check_cancelled()?;
-        std::fs::copy(&downloaded, &stage).map_err(|e| format!("Stage yt-dlp executable: {e}"))?;
-        verify_install(&stage, &expected)?;
+        if let Some(downloaded) = &downloaded {
+            std::fs::copy(downloaded, &stage)
+                .map_err(|e| format!("Stage yt-dlp executable: {e}"))?;
+            verify_install(&stage, &expected)?;
+        }
         check_cancelled()?;
         std::fs::write(&stage_receipt, &expected)
             .map_err(|e| format!("Stage yt-dlp checksum: {e}"))?;
-        std::fs::rename(&stage, dest).map_err(|e| format!("Replace yt-dlp executable: {e}"))?;
+        if downloaded.is_some() {
+            std::fs::rename(&stage, dest).map_err(|e| format!("Replace yt-dlp executable: {e}"))?;
+        }
         std::fs::rename(&stage_receipt, receipt)
             .map_err(|e| format!("Replace yt-dlp checksum: {e}"))?;
         if !dest.is_file() {
-            return Err("Verified yt-dlp executable is missing after replacement".to_owned());
+            return Err("Verified yt-dlp executable is missing after replacement".into());
         }
         tracing::info!(path = %dest.display(), "Installed verified yt-dlp atomically");
         Ok(())
     })();
-    for file in [&downloaded, &stage, &stage_receipt] {
+    for file in downloaded
+        .as_deref()
+        .into_iter()
+        .chain([stage.as_path(), stage_receipt.as_path()])
+    {
         let _ = std::fs::remove_file(file);
     }
     result
@@ -449,7 +487,13 @@ fn init_ytdlp() -> Result<PathBuf, String> {
         .map_err(|e| format!("Create yt-dlp components directory: {e}"))?;
     tracing::info!(path = %dest.display(), "Resolved managed yt-dlp path");
     let receipt = dest.with_extension("sha256");
-    if let Ok(expected) = std::fs::read_to_string(&receipt) {
+    let mut expected = String::new();
+    if std::fs::File::open(&receipt)
+        .and_then(|file| file.take(128).read_to_string(&mut expected))
+        .is_ok()
+        && expected.trim().len() == 64
+        && expected.trim().bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
         match verify_install(&dest, expected.trim()) {
             Ok(()) => {
                 tracing::info!(path = %dest.display(), "Reusing verified yt-dlp installation");
@@ -463,10 +507,13 @@ fn init_ytdlp() -> Result<PathBuf, String> {
         match install_ytdlp(&dest, &receipt) {
             Ok(()) => return Ok(dest),
             Err(error) => {
-                tracing::warn!(attempt, %error, "yt-dlp initialization attempt failed");
-                if attempt == 3 {
-                    return Err(error);
+                tracing::warn!(attempt, error = %error.message, "yt-dlp initialization attempt failed");
+                if attempt == 3 || !error.transient {
+                    return Err(error.message);
                 }
+                stage(SetupStage::Retrying {
+                    attempt: attempt + 1,
+                });
                 for _ in 0..attempt * 10 {
                     check_cancelled()?;
                     std::thread::sleep(Duration::from_millis(100));
@@ -477,47 +524,48 @@ fn init_ytdlp() -> Result<PathBuf, String> {
     unreachable!()
 }
 
-/// Shared by startup, playback, and the Music popup retry.
+/// Playback may use only the executable verified by the startup or retry worker.
 pub fn ensure_ytdlp_exe() -> Result<PathBuf, String> {
-    static LOCK: Mutex<()> = Mutex::new(());
-    let _guard = LOCK
-        .lock()
-        .map_err(|_| "yt-dlp initialization lock poisoned")?;
-    if is_ytdlp_ready() {
-        return READY_PATH
-            .lock()
-            .map_err(|_| "yt-dlp readiness lock poisoned")?
-            .clone()
-            .ok_or_else(|| "yt-dlp readiness path missing".to_owned());
+    match setup_status() {
+        SetupStatus::Ready(path) if path.is_file() => Ok(path),
+        SetupStatus::Ready(_) => {
+            begin_ytdlp_init(false);
+            Err("The Music Player executable was removed. Repair has started.".to_owned())
+        }
+        SetupStatus::Failed(error) => Err(error),
+        _ => Err("Music Player setup is still running.".to_owned()),
     }
-    if ytdlp_status() == YtdlpStatus::Failed {
-        return Err("Music setup failed. Choose Retry music setup in the Music popup.".to_owned());
-    }
-    YTDLP_STATUS.store(YtdlpStatus::Downloading as u8, Ordering::Release);
-    let result = init_ytdlp();
-    if let Ok(path) = &result {
-        *READY_PATH
-            .lock()
-            .map_err(|_| "yt-dlp readiness lock poisoned")? = Some(path.clone());
-        YTDLP_STATUS.store(YtdlpStatus::Ready as u8, Ordering::Release);
-    } else {
-        YTDLP_STATUS.store(YtdlpStatus::Failed as u8, Ordering::Release);
-    }
-    result
 }
 
 pub fn start_ytdlp_init() {
+    begin_ytdlp_init(false);
+}
+
+fn begin_ytdlp_init(manual: bool) {
+    {
+        let mut setup = SETUP.lock().unwrap_or_else(|error| error.into_inner());
+        match &*setup {
+            SetupStatus::Installing(_) => return,
+            SetupStatus::Ready(path) if path.is_file() => return,
+            SetupStatus::Failed(_) if !manual => return,
+            _ => {}
+        }
+        YTDLP_CANCEL.store(false, Ordering::Release);
+        *setup = SetupStatus::Installing(SetupStage::Checking);
+    }
     if let Err(error) = std::thread::Builder::new()
-        .name("ytdlp-prefetch".into())
-        .spawn(|| {
-            tracing::info!("yt-dlp initialization worker started");
-            if let Err(error) = ensure_ytdlp_exe() {
-                tracing::warn!(%error, "yt-dlp initialization worker failed");
+        .name("ytdlp-setup".into())
+        .spawn(|| match init_ytdlp() {
+            Ok(path) => set_setup(SetupStatus::Ready(path)),
+            Err(error) => {
+                tracing::warn!(%error, "Music Player setup failed");
+                set_setup(SetupStatus::Failed(error));
             }
         })
     {
-        YTDLP_STATUS.store(YtdlpStatus::Failed as u8, Ordering::Release);
-        tracing::error!(%error, "Could not start yt-dlp initialization worker");
+        set_setup(SetupStatus::Failed(format!(
+            "Could not start Music Player setup: {error}"
+        )));
     }
 }
 
@@ -694,6 +742,9 @@ pub fn parse_stream_url_output(raw: &str) -> Option<String> {
 
 /// Searches YouTube online (warm `yt_dlp` worker first, standalone CLI fallback).
 pub fn search_youtube(query: &str, limit: usize) -> ServiceOutcome<Vec<TrackInfo>> {
+    if let Err(error) = ensure_ytdlp_exe() {
+        return ServiceOutcome::Unavailable(error);
+    }
     let q = query.trim();
     if q.is_empty() {
         return ServiceOutcome::Success(Vec::new());
@@ -765,6 +816,9 @@ pub fn resolve_audio_stream_cancellable(
     force_refresh: bool,
     cancel: &AtomicBool,
 ) -> ServiceOutcome<ResolvedStream> {
+    if let Err(error) = ensure_ytdlp_exe() {
+        return ServiceOutcome::Unavailable(error);
+    }
     let started = Instant::now();
     if !is_valid_http_url(video_url) {
         return ServiceOutcome::Unavailable("Invalid video URL.".to_owned());
@@ -917,6 +971,9 @@ pub fn fetch_related_youtube(
     exclude: &[String],
     limit: usize,
 ) -> ServiceOutcome<Vec<TrackInfo>> {
+    if let Err(error) = ensure_ytdlp_exe() {
+        return ServiceOutcome::Unavailable(error);
+    }
     let Some(vid) = extract_video_id(video_url) else {
         return ServiceOutcome::Success(Vec::new());
     };
@@ -979,7 +1036,7 @@ pub fn take_prepared_source(
 }
 
 pub fn preload_youtube_stream(video_url: String, tier: u8) -> bool {
-    if !is_valid_http_url(&video_url) {
+    if !is_ytdlp_ready() || !is_valid_http_url(&video_url) {
         return false;
     }
     let video_url = stream_identity(&video_url);
@@ -1326,10 +1383,10 @@ mod tests {
     }
 
     #[test]
-    fn ytdlp_cancel_and_retry_reset_flag() {
+    fn ytdlp_cancellation_flag_can_be_reset() {
         cancel_ytdlp_download();
         assert!(ytdlp_cancel_flag().load(Ordering::Acquire));
-        retry_ytdlp_init();
+        YTDLP_CANCEL.store(false, Ordering::Release);
         assert!(!ytdlp_cancel_flag().load(Ordering::Acquire));
     }
 }

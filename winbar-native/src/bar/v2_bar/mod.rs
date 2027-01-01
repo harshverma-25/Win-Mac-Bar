@@ -397,7 +397,7 @@ struct UnifiedBarState {
     bg_pool: crate::services::executor::BoundedExecutor,
     media_hits: Vec<MediaHit>,
     media_hovered: Option<MediaAction>,
-    ytdlp_status: crate::media::ytdlp::YtdlpStatus,
+    media_setup_presented: Option<crate::media::ytdlp::SetupStatus>,
     media_cursor: crate::ui::CursorKind,
     media_dragging: Option<(MediaAction, Rect)>,
     media_bar_sub_hits: Vec<(MediaAction, Rect)>,

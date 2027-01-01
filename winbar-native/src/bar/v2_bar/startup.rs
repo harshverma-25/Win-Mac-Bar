@@ -257,7 +257,7 @@ pub fn run_winbar(data_dir: std::path::PathBuf, opts: WinBarOptions) -> Result<i
         bg_pool: crate::services::executor::BoundedExecutor::new("winbar-v3-bg", 3, 32),
         media_hits: Vec::new(),
         media_hovered: None,
-        ytdlp_status: crate::media::ytdlp::YtdlpStatus::Idle,
+        media_setup_presented: None,
         media_cursor: crate::ui::CursorKind::Arrow,
         media_dragging: None,
         media_bar_sub_hits: Vec::new(),
@@ -635,9 +635,7 @@ pub fn run_winbar(data_dir: std::path::PathBuf, opts: WinBarOptions) -> Result<i
         // Signal explicit UI health to `--update-handover` so the updater keeps this version.
         crate::updater::apply::acknowledge_update_health();
         // Kick off yt-dlp background initialization only after the bar window is visible.
-        if !opts.safe_mode && opts.smoke_close_ms.is_none() {
-            crate::media::ytdlp::start_ytdlp_init();
-        }
+        crate::media::ytdlp::start_ytdlp_init();
         let _ = SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),

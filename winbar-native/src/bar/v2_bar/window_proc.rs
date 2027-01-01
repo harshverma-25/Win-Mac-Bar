@@ -738,6 +738,12 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                         _ => {}
                     }
                 } else if st.popups.active_widget() == Some("media")
+                    && !crate::media::ytdlp::is_ytdlp_ready()
+                {
+                    if wparam.0 == VK_RETURN {
+                        st.dispatch_media_action(MediaAction::RetryYtdlp, Rect::new(0.0, 0.0, 0.0, 0.0), 0.0);
+                    }
+                } else if st.popups.active_widget() == Some("media")
                     && !st.runtime.media.search_focused
                 {
                     let ctrl = unsafe {
@@ -887,7 +893,7 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                             st.sync_clip_anim_timer();
                             let _ = st.render_widget_for("clipboard");
                         }
-                    } else if active == Some("media") {
+                    } else if active == Some("media") && crate::media::ytdlp::is_ytdlp_ready() {
                         st.runtime.media.search_focused = true;
                         if apply_text(&mut st.runtime.media.search_query) {
                             st.runtime.media.online_results.clear();
@@ -1283,6 +1289,7 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
 
                 if st.media_spin_active {
                     let popup_open = st.popups.active_widget() == Some("media");
+                    let ready = crate::media::ytdlp::is_ytdlp_ready();
                     let bar_visible = st.media_bar_visible();
                     let visualizer = st.runtime.config().show_visualizer;
                     let playing = st.runtime.media.snapshot.is_playing;
@@ -1310,7 +1317,7 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                     } else {
                         None
                     };
-                    let marquee_hero_active = playing && popup_open;
+                    let marquee_hero_active = playing && popup_open && ready;
                     let (m_bar_dirty, popup_dirty) = st.runtime.media.anim.step(
                         mode,
                         is_playing,
@@ -1332,7 +1339,10 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                     if playback_dt > 0.0 && !bar_dirty && bar_visible && visualizer && st.media_wave.is_some() {
                         let _ = st.host.update_media_wave(st.media_wave, st.runtime.media.anim.pill_wave_bars);
                     }
-                    if popup_dirty && popup_open {
+                    if popup_open && ((ready && popup_dirty) || (!ready && playback_dt > 0.0
+                        && matches!(crate::media::ytdlp::setup_status(),
+                            crate::media::ytdlp::SetupStatus::Installing(_))))
+                    {
                         let _ = st.render_media_popup();
                     }
                     st.sync_media_spin_timer();
@@ -1650,10 +1660,9 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                 if !st.runtime.media.local_active && !st.runtime.media.resolving_track {
                     crate::media::stream_proxy::release_idle_blocks();
                 }
-                let status = crate::media::ytdlp::ytdlp_status();
-                if st.ytdlp_status != status {
-                    st.ytdlp_status = status;
-                    if st.popups.active_widget() == Some("media") {
+                if st.popups.active_widget() == Some("media") {
+                    let setup = crate::media::ytdlp::setup_status();
+                    if st.media_setup_presented.as_ref() != Some(&setup) {
                         let _ = st.render_media_popup();
                     }
                 }

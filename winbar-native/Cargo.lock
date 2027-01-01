@@ -19,7 +19,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "ib-core"
-version = "3.0.10"
+version = "3.0.11"
 dependencies = [
  "serde",
  "serde_json",
@@ -30,7 +30,7 @@ dependencies = [
 
 [[package]]
 name = "ib-media"
-version = "3.0.10"
+version = "3.0.11"
 dependencies = [
  "ib-core",
  "ib-render",
@@ -43,7 +43,7 @@ dependencies = [
 
 [[package]]
 name = "ib-platform"
-version = "3.0.10"
+version = "3.0.11"
 dependencies = [
  "ib-core",
  "serde",
@@ -54,7 +54,7 @@ dependencies = [
 
 [[package]]
 name = "ib-render"
-version = "3.0.10"
+version = "3.0.11"
 dependencies = [
  "ib-core",
  "tracing",
@@ -65,7 +65,7 @@ dependencies = [
 
 [[package]]
 name = "ib-services"
-version = "3.0.10"
+version = "3.0.11"
 dependencies = [
  "ib-core",
  "ib-media",
@@ -79,7 +79,7 @@ dependencies = [
 
 [[package]]
 name = "ib-updater"
-version = "3.0.10"
+version = "3.0.11"
 dependencies = [
  "ib-core",
  "ib-media",
@@ -297,7 +297,7 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "winbar-native"
-version = "3.0.10"
+version = "3.0.11"
 dependencies = [
  "ib-core",
  "ib-media",

@@ -2,6 +2,11 @@
 
 All notable changes to **Infinity Bar** are documented in this file.
 
+## [3.0.11] - 2027-01-01
+
+### Fixed
+- Fixed automatic `yt-dlp` installation, setup status UI, and music playback lifecycle across standalone `InfinityBar.exe` and Inno Setup builds.
+
 ## [3.0.10] - 2027-01-01
 
 ### Fixed

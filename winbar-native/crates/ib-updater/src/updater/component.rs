@@ -8,7 +8,8 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use super::{constant_time_eq, validate_redirect_host, verify::sha256_file, verify_pe_header};
+use super::validate_redirect_host;
+use crate::media::ytdlp::{InstallError, report_download_progress};
 
 const RELEASE: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/";
 
@@ -44,16 +45,55 @@ fn release_host(url: &str) -> Result<&str, String> {
     Ok(host)
 }
 
-fn transfer(asset: &str, dest: &Path, limit: &str) -> Result<(), String> {
+fn content_length(headers: &str) -> Option<Option<u64>> {
+    let response = headers.trim_end().rsplit("\r\n\r\n").next()?;
+    let mut lines = response.lines();
+    let status = lines.next()?;
+    if status.split_whitespace().nth(1)? != "200"
+        || status
+            .to_ascii_lowercase()
+            .contains("connection established")
+    {
+        return None;
+    }
+    Some(
+        lines
+            .filter_map(|line| line.split_once(':'))
+            .find_map(|(name, value)| {
+                if name.eq_ignore_ascii_case("content-length") {
+                    value
+                        .trim()
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|&length| length != 0)
+                } else {
+                    None
+                }
+            }),
+    )
+}
+
+fn transfer(
+    asset: &str,
+    dest: &Path,
+    limit: &str,
+    headers: Option<&Path>,
+) -> Result<(), InstallError> {
     let curl = system_curl()?;
     let cancel = crate::media::ytdlp::ytdlp_cancel_flag();
     let mut url = format!("{RELEASE}{asset}");
     for hop in 0..=5 {
         if cancel.load(Ordering::Acquire) {
-            return Err("yt-dlp download cancelled".to_owned());
+            return Err("yt-dlp download cancelled".into());
         }
         let host = release_host(&url)?;
-        let mut child = Command::new(&curl)
+        let mut command = Command::new(&curl);
+        if let Some(headers) = headers {
+            let _ = fs::remove_file(headers);
+            let _ = fs::remove_file(dest);
+            command.arg("--dump-header").arg(headers);
+        }
+        let mut child = command
             .args([
                 "--disable",
                 "--silent",
@@ -81,7 +121,7 @@ fn transfer(asset: &str, dest: &Path, limit: &str) -> Result<(), String> {
         let Some(mut stdout) = child.stdout.take() else {
             let _ = child.kill();
             let _ = child.wait();
-            return Err("Could not capture yt-dlp HTTP response".to_owned());
+            return Err("Could not capture yt-dlp HTTP response".into());
         };
         let response = std::thread::spawn(move || {
             let mut buf = Vec::new();
@@ -91,7 +131,23 @@ fn transfer(asset: &str, dest: &Path, limit: &str) -> Result<(), String> {
                 .read_to_end(&mut buf)
                 .map(|_| buf)
         });
+        let mut final_response = None;
+        let mut last_bytes = 0;
         let status = loop {
+            if let Some(headers) = headers {
+                if final_response.is_none() {
+                    final_response = fs::read_to_string(headers)
+                        .ok()
+                        .and_then(|text| content_length(&text));
+                }
+                if let Some(total) = final_response
+                    && let Ok(metadata) = fs::metadata(dest)
+                    && metadata.len() != last_bytes
+                {
+                    last_bytes = metadata.len();
+                    report_download_progress(last_bytes, total);
+                }
+            }
             if cancel.load(Ordering::Acquire) {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -116,52 +172,52 @@ fn transfer(asset: &str, dest: &Path, limit: &str) -> Result<(), String> {
         let status = status?;
         tracing::info!(asset, %host, hop, http_status = code.trim(), exit = ?status.code(), "yt-dlp HTTP response");
         if !status.success() {
-            return Err(format!("yt-dlp transfer from {host} failed: curl {status}"));
+            let code = status.code();
+            return Err(InstallError {
+                message: format!("yt-dlp transfer from {host} failed (curl {status})"),
+                transient: matches!(code, Some(5 | 6 | 7 | 18 | 28 | 52 | 55 | 56 | 92)),
+            });
         }
         match code.trim() {
             "200" => return Ok(()),
             "301" | "302" | "303" | "307" | "308" if !location.trim().is_empty() => {
                 url = location.trim().to_owned();
             }
-            code => return Err(format!("yt-dlp transfer from {host} returned HTTP {code}")),
+            code => {
+                return Err(InstallError {
+                    message: format!("yt-dlp transfer from {host} returned HTTP {code}"),
+                    transient: matches!(code, "408" | "429" | "500" | "502" | "503" | "504"),
+                });
+            }
         }
     }
-    Err("Too many yt-dlp release redirects".to_owned())
+    Err("Too many yt-dlp release redirects".into())
 }
 
-pub fn fetch_ytdlp_checksums(url: &str) -> Result<String, String> {
+pub fn fetch_ytdlp_checksums(url: &str) -> Result<String, InstallError> {
     let asset = "SHA2-256SUMS";
     if url.strip_prefix(RELEASE) != Some(asset) {
-        return Err("Unexpected yt-dlp checksum URL".to_owned());
+        return Err("Unexpected yt-dlp checksum URL".into());
     }
     let temp = std::env::temp_dir().join(format!("InfinityBar-ytdlp-{}.txt", std::process::id()));
-    let result = transfer(asset, &temp, "65536").and_then(|()| {
-        fs::read_to_string(&temp).map_err(|e| format!("Read official yt-dlp checksum list: {e}"))
+    let result = transfer(asset, &temp, "65536", None).and_then(|()| {
+        fs::read_to_string(&temp)
+            .map_err(|e| format!("Read official yt-dlp checksum list: {e}").into())
     });
     let _ = fs::remove_file(temp);
     result
 }
 
-pub fn download_ytdlp(url: &str, _: &str, expected: Option<&str>) -> Result<PathBuf, String> {
+pub fn download_ytdlp(url: &str) -> Result<PathBuf, InstallError> {
     let asset = "yt-dlp.exe";
     if url.strip_prefix(RELEASE) != Some(asset) {
-        return Err("Unexpected yt-dlp executable URL".to_owned());
+        return Err("Unexpected yt-dlp executable URL".into());
     }
-    let expected = expected.ok_or("Official yt-dlp checksum is required")?;
     let temp =
         std::env::temp_dir().join(format!("InfinityBar-ytdlp-{}.download", std::process::id()));
-    let result = transfer(asset, &temp, "67108864").and_then(|()| {
-        let mut header = Vec::with_capacity(4096);
-        fs::File::open(&temp)
-            .and_then(|file| file.take(4096).read_to_end(&mut header))
-            .map_err(|e| format!("Read downloaded yt-dlp PE header: {e}"))?;
-        verify_pe_header(&header)?;
-        if !constant_time_eq(&sha256_file(&temp)?, expected) {
-            return Err("Official yt-dlp checksum mismatch".to_owned());
-        }
-        tracing::info!(asset, "Downloaded yt-dlp passed PE and SHA-256 validation");
-        Ok(())
-    });
+    let headers = temp.with_extension("headers");
+    let result = transfer(asset, &temp, "67108864", Some(&headers));
+    let _ = fs::remove_file(&headers);
     if result.is_err() {
         let _ = fs::remove_file(&temp);
     }

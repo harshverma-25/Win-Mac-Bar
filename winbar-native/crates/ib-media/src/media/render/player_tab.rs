@@ -66,29 +66,20 @@ pub(super) fn draw_player_tab(
                 centered: true,
             },
         )?;
-        use crate::media::ytdlp::YtdlpStatus;
-        let setup = crate::media::ytdlp::ytdlp_status();
-        let ytdlp_dl = setup == YtdlpStatus::Downloading;
-        let setup_failed = setup == YtdlpStatus::Failed;
-        let subtitle = match setup {
-            YtdlpStatus::Downloading => "Preparing Music…",
-            YtdlpStatus::Failed => "Music setup failed. Check your connection and retry.",
-            _ => "Play from a browser, or search YouTube Music",
-        };
         text.draw_text(
             dc,
-            subtitle,
+            "Play from a browser, or search YouTube Music",
             D2D_RECT_F {
                 left: card.x + 16.0,
                 top: cy + 51.0,
                 right: card.right() - 16.0,
                 bottom: cy + 70.0,
             },
-            if ytdlp_dl { &tint_b } else { &muted },
+            &muted,
             TextStyle {
                 family: DEFAULT_FONT_FAMILY,
                 size_dip: FONT_CAPTION + 0.5,
-                semibold: ytdlp_dl,
+                semibold: false,
                 centered: true,
             },
         )?;
@@ -96,11 +87,7 @@ pub(super) fn draw_player_tab(
         // Primary v4 CTA button inside hero card (`Search YouTube Music`).
         let cta_w = 204.0;
         let cta_r = Rect::new(cx - cta_w * 0.5, card.bottom() - 44.0, cta_w, 34.0);
-        let cta_action = if setup_failed {
-            MediaAction::RetryYtdlp
-        } else {
-            MediaAction::FocusSearch
-        };
+        let cta_action = MediaAction::FocusSearch;
         let cta_hov = hovered == Some(cta_action);
         let cta_col = if cta_hov {
             mix_rgba(tint, Rgba::new(255, 255, 255, 255), 0.14)
@@ -113,7 +100,7 @@ pub(super) fn draw_player_tab(
         draw_catalog_icon(
             dc,
             factory,
-            if setup_failed { "music_note" } else { "search" },
+            "search",
             cta_r.x + 18.0,
             cta_r.y + 10.0,
             14.0,
@@ -121,11 +108,7 @@ pub(super) fn draw_player_tab(
         );
         text.draw_text(
             dc,
-            if setup_failed {
-                "Retry music setup"
-            } else {
-                "Search YouTube Music"
-            },
+            "Search YouTube Music",
             D2D_RECT_F {
                 left: cta_r.x + 34.0,
                 top: cta_r.y,
@@ -618,14 +601,8 @@ pub(super) fn draw_player_tab(
     cur_y = card.bottom() + 10.0;
 
     // Amber reconnecting/retrying pill OR red terminal error card with Retry & Skip.
-    let setup_failed =
-        crate::media::ytdlp::ytdlp_status() == crate::media::ytdlp::YtdlpStatus::Failed;
-    let banner = if setup_failed {
-        Some("Music setup failed")
-    } else {
-        state.status_banner.as_deref()
-    };
-    let is_error = setup_failed || state.status_is_error;
+    let banner = state.status_banner.as_deref();
+    let is_error = state.status_is_error;
     if let Some(banner) = banner {
         let bh = if is_error { 34.0 } else { 26.0 };
         let br = Rect::new(pad, cur_y, content_w, bh);
@@ -683,15 +660,7 @@ pub(super) fn draw_player_tab(
             let skip_r = Rect::new(br.right() - 48.0, br.y + 6.0, 42.0, 22.0);
             let retry_r = Rect::new(skip_r.x - 50.0, br.y + 6.0, 46.0, 22.0);
             for (r, label, act) in [
-                (
-                    retry_r,
-                    "Retry",
-                    if setup_failed {
-                        MediaAction::RetryYtdlp
-                    } else {
-                        MediaAction::RetryStream
-                    },
-                ),
+                (retry_r, "Retry", MediaAction::RetryStream),
                 (skip_r, "Skip", MediaAction::SkipStream),
             ] {
                 let bb = make_brush(
