@@ -3,8 +3,8 @@
 1 24 "winbar-native.exe.manifest"
 
 1 VERSIONINFO
-FILEVERSION 3,0,11,0
-PRODUCTVERSION 3,0,11,0
+FILEVERSION 3,0,12,0
+PRODUCTVERSION 3,0,12,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -17,12 +17,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Harsh Verma\0"
             VALUE "FileDescription", "Infinity Bar Native Menu Bar for Windows 11\0"
-            VALUE "FileVersion", "3.0.11\0"
+            VALUE "FileVersion", "3.0.12\0"
             VALUE "InternalName", "winbar-native\0"
             VALUE "LegalCopyright", "MIT License\0"
             VALUE "OriginalFilename", "InfinityBar.exe\0"
             VALUE "ProductName", "Infinity Bar\0"
-            VALUE "ProductVersion", "3.0.11\0"
+            VALUE "ProductVersion", "3.0.12\0"
         END
     END
     BLOCK "VarFileInfo"

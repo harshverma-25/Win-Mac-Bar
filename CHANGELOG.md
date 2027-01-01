@@ -2,6 +2,17 @@
 
 All notable changes to **Infinity Bar** are documented in this file.
 
+## [3.0.12] - 2027-01-01
+
+### Security & Reliability
+- Added `signature_v2` manifest signing covering both installer and standalone `InfinityBar.exe` URLs, sizes, and SHA-256 digests (kept legacy `signature` for v3.0.x clients).
+- Deferred `.bak` backup deletion until after startup health acknowledgment and handover watcher exit using non-blocking background retries; logged critical rollback errors explicitly.
+- Moved production user data to `%LOCALAPPDATA%\InfinityBar` with non-destructive first-run migration from `.winbar-v3-dev`, while keeping debug and local `target\` release builds isolated.
+- Decoupled automatic update checks from system-tray visibility, guarded against duplicate workers, and applied the toggle live without restarting.
+- Captured bounded redacted `curl.exe` `stderr` with classified proxy/DNS/network/timeout/TLS messages for `yt-dlp` downloads.
+- Updated uninstaller to send graceful `WM_CLOSE` to `WinBarV3UnifiedTopBar` before fallback `taskkill`, keep user data by default, and optionally offer to remove `%LOCALAPPDATA%\InfinityBar`.
+- Fixed `release.yml` prerelease detection (`contains(github.ref_name, '-')`).
+
 ## [3.0.11] - 2027-01-01
 
 ### Fixed

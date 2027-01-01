@@ -9,7 +9,8 @@ use serde_json::Value;
 
 use crate::updater::validate_download_url;
 use crate::updater::verify::{
-    embedded_public_key_b64, manifest_signed_text, verify_with_embedded_key,
+    embedded_public_key_b64, manifest_signed_text, manifest_signed_text_v2,
+    verify_with_embedded_key,
 };
 use crate::updater::{
     GITHUB_RELEASES_API, InstallMode, UpdateManifest, detect_install_mode_at, feed_url,
@@ -184,6 +185,50 @@ pub fn parse_signed_manifest_json(
         Err(e) => return UpdateCheckOutcome::Error(e),
     };
     let sig_sha = parse_sha256_digest(&manifest.sha256).unwrap_or_else(|_| sha_norm.clone());
+    let has_portable = !manifest.portable_url.trim().is_empty();
+    let portable_sha_norm = if has_portable {
+        match parse_sha256_digest(&manifest.portable_sha256) {
+            Ok(s) => s,
+            Err(e) => {
+                return UpdateCheckOutcome::Error(format!(
+                    "Incomplete update.json portable digest: {e}"
+                ));
+            }
+        }
+    } else {
+        String::new()
+    };
+
+    let verify_manifest = |m: &UpdateManifest| -> Result<(), String> {
+        if !m.signature_v2.trim().is_empty() {
+            if has_portable && m.portable_size == 0 {
+                return Err("Incomplete update.json: missing portable_size".to_owned());
+            }
+            let msg = manifest_signed_text_v2(
+                clean_ver,
+                m.size,
+                &sig_sha,
+                m.url.trim(),
+                m.portable_size,
+                &portable_sha_norm,
+                m.portable_url.trim(),
+            );
+            return verify_with_embedded_key(msg.as_bytes(), &m.signature_v2);
+        }
+        // Reject v1-only signatures for portable downloads when signing is enforced so
+        // unsigned portable_url/portable_size/portable_sha256 cannot be swapped.
+        if require_sig && use_portable {
+            return Err(
+                "Manifest signature_v2 missing — refusing unauthenticated standalone asset"
+                    .to_owned(),
+            );
+        }
+        if m.signature.trim().is_empty() {
+            return Err("Unsigned update manifest rejected".to_owned());
+        }
+        let msg = manifest_signed_text(clean_ver, m.size, &sig_sha, m.url.trim());
+        verify_with_embedded_key(msg.as_bytes(), &m.signature)
+    };
 
     let mut verified_sig = false;
     if require_sig {
@@ -192,17 +237,14 @@ pub fn parse_signed_manifest_json(
                 "Update signing key is not configured — refusing unsigned manifest".to_owned(),
             );
         };
-        if manifest.signature.trim().is_empty() {
-            return UpdateCheckOutcome::Error("Unsigned update manifest rejected".to_owned());
-        }
-        let msg = manifest_signed_text(clean_ver, manifest.size, &sig_sha, manifest.url.trim());
-        if let Err(e) = verify_with_embedded_key(msg.as_bytes(), &manifest.signature) {
+        if let Err(e) = verify_manifest(&manifest) {
             return UpdateCheckOutcome::Error(e);
         }
         verified_sig = true;
-    } else if !manifest.signature.trim().is_empty() && embedded_public_key_b64().is_some() {
-        let msg = manifest_signed_text(clean_ver, manifest.size, &sig_sha, manifest.url.trim());
-        if let Err(e) = verify_with_embedded_key(msg.as_bytes(), &manifest.signature) {
+    } else if (!manifest.signature_v2.trim().is_empty() || !manifest.signature.trim().is_empty())
+        && embedded_public_key_b64().is_some()
+    {
+        if let Err(e) = verify_manifest(&manifest) {
             return UpdateCheckOutcome::Error(e);
         }
         verified_sig = true;

@@ -10,7 +10,7 @@ use std::path::Path;
 /// Embedded public key file maintained by `scripts/sign-update.ps1 -GenerateKey`.
 pub const EMBEDDED_PUBLIC_KEY_RAW: &str = include_str!("../../../../res/update-key.txt");
 
-/// Canonical text signed by `scripts/sign-update.ps1` and verified by WinBar V3.
+/// Canonical v1 text signed by `scripts/sign-update.ps1` (kept for legacy v3.0.x compatibility).
 pub fn manifest_signed_text(version: &str, size: u64, sha256_hex: &str, url: &str) -> String {
     format!(
         "winbar-v3\n{}\n{}\n{}\n{}",
@@ -18,6 +18,28 @@ pub fn manifest_signed_text(version: &str, size: u64, sha256_hex: &str, url: &st
         size,
         sha256_hex.trim().to_ascii_lowercase(),
         url.trim()
+    )
+}
+
+/// Canonical v2 text covering BOTH installer and standalone executable URLs, sizes, and SHA-256 digests.
+pub fn manifest_signed_text_v2(
+    version: &str,
+    size: u64,
+    sha256_hex: &str,
+    url: &str,
+    portable_size: u64,
+    portable_sha256_hex: &str,
+    portable_url: &str,
+) -> String {
+    format!(
+        "infinity-bar-v2\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        version.trim().trim_start_matches(['v', 'V']),
+        size,
+        sha256_hex.trim().to_ascii_lowercase(),
+        url.trim(),
+        portable_size,
+        portable_sha256_hex.trim().to_ascii_lowercase(),
+        portable_url.trim()
     )
 }
 

@@ -114,7 +114,7 @@ fn transfer(
             .args(["--", &url])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .creation_flags(0x0800_0000)
             .spawn()
             .map_err(|e| format!("Could not launch Windows HTTPS client: {e}"))?;
@@ -123,6 +123,14 @@ fn transfer(
             let _ = child.wait();
             return Err("Could not capture yt-dlp HTTP response".into());
         };
+        let stderr = child.stderr.take();
+        let err_reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut err) = stderr {
+                let _ = err.by_ref().take(4 * 1024).read_to_end(&mut buf);
+            }
+            buf
+        });
         let response = std::thread::spawn(move || {
             let mut buf = Vec::new();
             stdout
@@ -169,13 +177,17 @@ fn transfer(
             .map_err(|e| format!("Could not read yt-dlp HTTP response: {e}"))?;
         let output = String::from_utf8_lossy(&output);
         let (code, location) = output.split_once('\n').unwrap_or((&output, ""));
+        let stderr_bytes = err_reader.join().unwrap_or_default();
         let status = status?;
         tracing::info!(asset, %host, hop, http_status = code.trim(), exit = ?status.code(), "yt-dlp HTTP response");
         if !status.success() {
-            let code = status.code();
+            let err_code = status.code();
+            let raw_err = String::from_utf8_lossy(&stderr_bytes);
+            let detail = sanitize_curl_error(err_code, &raw_err);
+            tracing::warn!(asset, %host, exit = ?err_code, detail = %detail, "yt-dlp curl error");
             return Err(InstallError {
-                message: format!("yt-dlp transfer from {host} failed (curl {status})"),
-                transient: matches!(code, Some(5 | 6 | 7 | 18 | 28 | 52 | 55 | 56 | 92)),
+                message: format!("yt-dlp transfer from {host} failed: {detail}"),
+                transient: matches!(err_code, Some(5 | 6 | 7 | 18 | 28 | 52 | 55 | 56 | 92)),
             });
         }
         match code.trim() {
@@ -192,6 +204,35 @@ fn transfer(
         }
     }
     Err("Too many yt-dlp release redirects".into())
+}
+
+fn sanitize_curl_error(code: Option<i32>, raw_stderr: &str) -> String {
+    let category = match code {
+        Some(5) => "proxy resolution failed",
+        Some(6) => "could not resolve host (check internet/DNS)",
+        Some(7) => "connection failed (network or firewall)",
+        Some(28) => "connection timed out",
+        Some(35 | 51 | 58 | 60 | 77 | 83) => "TLS/certificate verification failed",
+        _ => "",
+    };
+    let line = raw_stderr.lines().next().unwrap_or("").trim();
+    // Redact any embedded credentials in URLs (e.g. `https://user:pass@proxy`).
+    let redacted = if let Some(at_pos) = line.find('@') {
+        if let Some(scheme_end) = line[..at_pos].find("://") {
+            format!("{}***@{}", &line[..scheme_end + 3], &line[at_pos + 1..])
+        } else {
+            line.to_owned()
+        }
+    } else {
+        line.to_owned()
+    };
+    let clipped: String = redacted.chars().take(160).collect();
+    match (category.is_empty(), clipped.is_empty()) {
+        (false, false) => format!("{category} ({clipped})"),
+        (false, true) => category.to_owned(),
+        (true, false) => clipped,
+        (true, true) => format!("curl exit {:?}", code),
+    }
 }
 
 pub fn fetch_ytdlp_checksums(url: &str) -> Result<String, InstallError> {

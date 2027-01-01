@@ -16,12 +16,63 @@ pub const DEV_MUTEX_NAME: &str = "WinBar_V3_Dev_Mutex";
 /// Isolated development data directory name under the user profile.
 pub use ib_core::service::DEV_DATA_DIR_NAME;
 
-/// Resolves the isolated development data directory (`%USERPROFILE%\.winbar-v3-dev`).
+/// Centralized production & development data directory resolution.
+/// - Debug builds stay isolated in `%USERPROFILE%\.winbar-v3-dev`.
+/// - Production builds use `%LOCALAPPDATA%\InfinityBar` and non-destructively migrate
+///   existing files from `%USERPROFILE%\.winbar-v3-dev` on first launch.
 pub fn resolve_dev_data_dir() -> PathBuf {
-    if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+    let legacy = if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
         PathBuf::from(home).join(DEV_DATA_DIR_NAME)
     } else {
         std::env::temp_dir().join(DEV_DATA_DIR_NAME)
+    };
+    let exe_l = std::env::current_exe()
+        .map(|p| p.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let is_dev_build = cfg!(debug_assertions)
+        || exe_l.contains("\\target\\debug\\")
+        || exe_l.contains("\\target\\release\\");
+    if is_dev_build {
+        return legacy;
+    }
+    let prod = std::env::var_os("LOCALAPPDATA")
+        .map(|base| PathBuf::from(base).join("InfinityBar"))
+        .unwrap_or_else(|| legacy.clone());
+    if prod != legacy {
+        migrate_legacy_data_dir(&legacy, &prod);
+    }
+    prod
+}
+
+/// Non-destructively copies top-level user data files (`config.json`, `todos.json`,
+/// `music_history.json`, notes, clipboard pins, `update_state.json`, etc.) from `legacy`
+/// to `prod` without overwriting any files that already exist in `prod`.
+fn migrate_legacy_data_dir(legacy: &Path, prod: &Path) {
+    if !legacy.is_dir() {
+        return;
+    }
+    if std::fs::create_dir_all(prod).is_err() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(legacy) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let src = entry.path();
+        let name = entry.file_name();
+        let name_s = name.to_string_lossy();
+        if src.is_dir()
+            && (name_s.eq_ignore_ascii_case("logs") || name_s.eq_ignore_ascii_case("bin"))
+        {
+            continue;
+        }
+        let dst = prod.join(&name);
+        if dst.exists() {
+            continue;
+        }
+        if src.is_file() {
+            let _ = std::fs::copy(&src, &dst);
+        }
     }
 }
 

@@ -497,7 +497,12 @@ pub fn run_winbar(data_dir: std::path::PathBuf, opts: WinBarOptions) -> Result<i
         st.open_settings_window(SettingsPage::parse(page_raw));
     }
 
-    if !opts.safe_mode && !opts.disable_tray && st.runtime.config().auto_check_updates {
+    static AUTO_UPDATE_STARTED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    if !opts.safe_mode
+        && opts.smoke_close_ms.is_none()
+        && !AUTO_UPDATE_STARTED.swap(true, std::sync::atomic::Ordering::AcqRel)
+    {
         let state_path = st.runtime.data_dir.join("update_state.json");
         let cfg_path = st.runtime.data_dir.join("config.json");
         let u_tx = st.bar_update_tx.clone();
@@ -510,7 +515,7 @@ pub fn run_winbar(data_dir: std::path::PathBuf, opts: WinBarOptions) -> Result<i
                 let interval =
                     std::time::Duration::from_secs_f64(crate::updater::AUTO_CHECK_INTERVAL_SEC);
                 let slice = std::time::Duration::from_secs(10);
-                let mut first_run = true;
+                let mut last_attempt: Option<std::time::Instant> = None;
                 loop {
                     if !unsafe {
                         windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(HWND(
@@ -521,34 +526,18 @@ pub fn run_winbar(data_dir: std::path::PathBuf, opts: WinBarOptions) -> Result<i
                     {
                         break;
                     }
-                    // Honor live Settings toggle on subsequent hourly checks.
-                    if !first_run {
-                        let enabled = std::fs::read_to_string(&cfg_path)
-                            .ok()
-                            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-                            .and_then(|v| v.get("auto_check_updates").and_then(|b| b.as_bool()))
-                            .unwrap_or(true);
-                        if !enabled {
-                            tracing::debug!("Auto-update check skipped (disabled in settings)");
-                            let mut waited = std::time::Duration::ZERO;
-                            while waited < interval {
-                                if !unsafe {
-                                    windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(HWND(
-                                        u_hwnd as *mut _,
-                                    )))
-                                }
-                                .as_bool()
-                                {
-                                    return;
-                                }
-                                let step = slice.min(interval - waited);
-                                thread::sleep(step);
-                                waited += step;
-                            }
-                            continue;
-                        }
+                    // Honor live Settings toggle immediately without restarting.
+                    let enabled = std::fs::read_to_string(&cfg_path)
+                        .ok()
+                        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                        .and_then(|v| v.get("auto_check_updates").and_then(|b| b.as_bool()))
+                        .unwrap_or(true);
+                    let due = last_attempt.is_none_or(|t| t.elapsed() >= interval);
+                    if !enabled || !due {
+                        thread::sleep(slice);
+                        continue;
                     }
-                    first_run = false;
+                    last_attempt = Some(std::time::Instant::now());
 
                     let mut u_state = crate::updater::UpdateCheckState::load(&state_path);
                     let out =
@@ -632,8 +621,9 @@ pub fn run_winbar(data_dir: std::path::PathBuf, opts: WinBarOptions) -> Result<i
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(st) as isize);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        // Signal explicit UI health to `--update-handover` so the updater keeps this version.
+        // Signal explicit UI health to `--update-handover` and only then clean up `.bak`.
         crate::updater::apply::acknowledge_update_health();
+        crate::updater::apply::cleanup_handover_backup();
         // Kick off yt-dlp background initialization only after the bar window is visible.
         crate::media::ytdlp::start_ytdlp_init();
         let _ = SetWindowPos(

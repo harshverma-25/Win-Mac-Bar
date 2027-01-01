@@ -115,6 +115,10 @@ if ($PortablePath -and (Test-Path $PortablePath)) {
     $portSha = (Get-FileHash -Path $PortablePath -Algorithm SHA256).Hash.ToLowerInvariant()
 }
 
+$signedTextV2 = "infinity-bar-v2`n$cleanVer`n$size`n$sha256`n$($Url.Trim())`n$portSize`n$portSha`n$($PortableUrl.Trim())"
+$sigBytesV2 = $ec.SignData([System.Text.Encoding]::UTF8.GetBytes($signedTextV2), [System.Security.Cryptography.HashAlgorithmName]::SHA256)
+$sigB64V2 = [Convert]::ToBase64String($sigBytesV2)
+
 $manifest = [ordered]@{
     version         = $cleanVer
     url             = $Url.Trim()
@@ -125,6 +129,7 @@ $manifest = [ordered]@{
     portable_sha256 = $portSha
     notes           = $Notes
     signature       = $sigB64
+    signature_v2    = $sigB64V2
 }
 $manifest | ConvertTo-Json -Depth 4 | Set-Content -Path $OutJson -Encoding UTF8
 Write-Output "Signed update.json written to: $OutJson"

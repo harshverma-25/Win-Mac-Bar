@@ -175,6 +175,7 @@ jobs:
               portable_sha256 = $appSha
               notes           = "Infinity Bar $tag"
               signature       = ""
+              signature_v2    = ""
             }
             $manifest | ConvertTo-Json -Depth 4 | Set-Content -Path dist\update.json -Encoding UTF8
           }
@@ -190,7 +191,7 @@ jobs:
           name: "Infinity Bar ${{ github.ref_name }}"
           generate_release_notes: true
           draft: false
-          prerelease: false
+          prerelease: ${{ contains(github.ref_name, '-') }}
           files: |
             dist/InfinityBar.exe
             dist/InfinityBar-Setup-*.exe

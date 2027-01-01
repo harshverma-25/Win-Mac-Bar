@@ -68,6 +68,8 @@ pub struct UpdateManifest {
     pub notes: String,
     #[serde(default)]
     pub signature: String,
+    #[serde(default)]
+    pub signature_v2: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

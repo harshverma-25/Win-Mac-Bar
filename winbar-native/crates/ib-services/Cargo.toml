@@ -1,6 +1,6 @@
 [package]
 name = "ib-services"
-version = "3.0.11"
+version = "3.0.12"
 edition = "2024"
 license = "MIT"
 description = "Infinity Bar Windows services: WiFi, Bluetooth, audio, brightness, battery, privacy, perf counters, stats, active app, theme probe"

@@ -328,24 +328,72 @@ fn wait_for_pid_exit(pid: u32, timeout_ms: u32) {
 
 /// Replaces `dst` with `src`, falling back to copy + remove across volumes (`%TEMP%` → install dir).
 fn move_file_replacing(src: &Path, dst: &Path) -> std::io::Result<()> {
+    // Prefer atomic same-volume rename first so we never delete `dst` before `src` is ready.
+    if fs::rename(src, dst).is_ok() {
+        return Ok(());
+    }
+    let staged = dst.with_extension("rollback.tmp");
+    let _ = fs::remove_file(&staged);
+    fs::copy(src, &staged)?;
     let _ = fs::remove_file(dst);
-    match fs::rename(src, dst) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            fs::copy(src, dst)?;
+    match fs::rename(&staged, dst) {
+        Ok(()) => {
             let _ = fs::remove_file(src);
             Ok(())
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&staged);
+            Err(err)
         }
     }
 }
 
 /// Removes any leftover `.bak` file created by a previous portable self-update.
+/// Only call AFTER the main bar window is shown and health is acknowledged.
+/// During an active handover launch, spawns a non-blocking background thread that waits
+/// for the `.bak` handover watcher PID to exit and then deletes `.bak` with bounded retries.
 pub fn cleanup_handover_backup() {
-    if let Ok(cur_exe) = std::env::current_exe() {
-        let bak = PathBuf::from(format!("{}.bak", cur_exe.display()));
-        if bak.exists() {
-            let _ = fs::remove_file(bak);
-        }
+    let Ok(cur_exe) = std::env::current_exe() else {
+        return;
+    };
+    let bak = PathBuf::from(format!("{}.bak", cur_exe.display()));
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--update-health-file") {
+        let watcher_pid: u32 = args
+            .iter()
+            .position(|a| a == "--update-handover-pid")
+            .and_then(|i| args.get(i + 1))
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let _ = std::thread::Builder::new()
+            .name("update-bak-cleanup".to_owned())
+            .spawn(move || {
+                if watcher_pid > 0 {
+                    wait_for_pid_exit(watcher_pid, 15_000);
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                }
+                for attempt in 0..20 {
+                    if !bak.exists() {
+                        return;
+                    }
+                    if fs::remove_file(&bak).is_ok() {
+                        tracing::info!(backup = %bak.display(), "Removed update backup after handover exit");
+                        return;
+                    }
+                    if attempt == 19 {
+                        tracing::warn!(backup = %bak.display(), "Could not remove update backup yet; will retry next launch");
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                }
+            });
+        return;
+    }
+    if bak.exists()
+        && let Err(err) = fs::remove_file(&bak)
+    {
+        tracing::warn!(error = %err, backup = %bak.display(), "Could not remove old update backup yet");
     }
 }
 
@@ -398,8 +446,14 @@ pub fn handle_update_handover(args: &[String]) -> Option<i32> {
             let health_file =
                 std::env::temp_dir().join(format!("infinitybar-health-{}.ack", std::process::id()));
             let _ = fs::remove_file(&health_file);
+            let watcher_pid = std::process::id().to_string();
             let started = std::process::Command::new(&target)
-                .args(["--update-health-file", &health_file.to_string_lossy()])
+                .args([
+                    "--update-health-file",
+                    &health_file.to_string_lossy(),
+                    "--update-handover-pid",
+                    &watcher_pid,
+                ])
                 .creation_flags(DETACHED_SILENT_FLAGS)
                 .spawn();
             let ok = match started {
@@ -433,10 +487,25 @@ pub fn handle_update_handover(args: &[String]) -> Option<i32> {
             };
             let _ = fs::remove_file(&health_file);
             if !ok && me != target && me.exists() {
-                let _ = move_file_replacing(&me, &target);
-                let _ = std::process::Command::new(&target)
+                if let Err(err) = move_file_replacing(&me, &target) {
+                    tracing::error!(
+                        error = %err,
+                        backup = %me.display(),
+                        target = %target.display(),
+                        "CRITICAL: failed to roll back executable from backup"
+                    );
+                    return Some(2);
+                }
+                if let Err(err) = std::process::Command::new(&target)
                     .creation_flags(DETACHED_SILENT_FLAGS)
-                    .spawn();
+                    .spawn()
+                {
+                    tracing::error!(
+                        error = %err,
+                        target = %target.display(),
+                        "CRITICAL: restored backup executable but failed to relaunch it"
+                    );
+                }
                 return Some(1);
             }
             Some(0)

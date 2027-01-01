@@ -90,7 +90,6 @@ fn run() -> Result<i32> {
         );
         return Ok(0);
     };
-    updater::apply::cleanup_handover_backup();
 
     enable_per_monitor_v2();
     render::cache::register_dc_drop_hook(media::art::clear_art_cache_for_dc);
