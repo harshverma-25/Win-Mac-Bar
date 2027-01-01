@@ -1,95 +1,139 @@
 <div align="center">
-  <img src="assets/infinity-bar-obsidian.png" alt="Infinity Bar Logo" width="96" height="96" />
+  <img src="assets/infinity-bar-obsidian.png" alt="Infinity Bar Logo" width="92" height="92" />
+
   <h1>Infinity Bar</h1>
-  <p><strong>A clean, smooth macOS-style top menu bar for Windows 11.</strong></p>
+
+  <!-- Animated tagline (lightweight SVG typing banner) -->
+  <a href="https://github.com/harshverma-25/infinity-bar/releases/latest">
+    <img src="https://readme-typing-svg.demolab.com?font=Inter&weight=600&size=20&duration=2800&pause=1100&color=60A5FA&center=true&vCenter=true&width=620&lines=Native+Rust+%2B+Direct2D+menu+bar+for+Windows+11;Liquid+glass%2C+spring+animations+%26+0%25+idle+CPU;~5.3+MB+standalone+exe+%E2%80%94+no+installer+needed" alt="Infinity Bar — Native Rust + Direct2D menu bar for Windows 11" />
+  </a>
+
   <p>
     <a href="https://github.com/harshverma-25/infinity-bar/releases/latest">
-      <img src="https://img.shields.io/github/v/release/harshverma-25/infinity-bar?style=flat-square&color=007AFF" alt="Latest Release" />
+      <img src="https://img.shields.io/github/v/release/harshverma-25/infinity-bar?style=for-the-badge&color=3B82F6&label=Release" alt="Latest Release" />
+    </a>
+    <a href="https://github.com/harshverma-25/infinity-bar/releases/latest/download/InfinityBar.exe">
+      <img src="https://img.shields.io/github/downloads/harshverma-25/infinity-bar/total?style=for-the-badge&color=10B981&label=Downloads" alt="Downloads" />
     </a>
     <a href="LICENSE">
-      <img src="https://img.shields.io/badge/license-MIT-green?style=flat-square" alt="MIT License" />
+      <img src="https://img.shields.io/badge/License-MIT-A78BFA?style=for-the-badge" alt="MIT License" />
     </a>
-    <img src="https://img.shields.io/badge/platform-Windows%2011-0078D4?style=flat-square" alt="Windows 11" />
+    <img src="https://img.shields.io/badge/Windows-11-0078D4?style=for-the-badge&logo=windows11&logoColor=white" alt="Windows 11" />
   </p>
+
+  <br />
+
+  <!-- Primary 1-Click Direct Download CTA -->
+  <p>
+    <a href="https://github.com/harshverma-25/infinity-bar/releases/latest/download/InfinityBar.exe">
+      <img src="https://img.shields.io/badge/%E2%AC%87%EF%B8%8F_Download_InfinityBar.exe_(Latest)-~5.3_MB_Standalone-2563EB?style=for-the-badge" alt="Download Latest InfinityBar.exe" />
+    </a>
+    &nbsp;
+    <a href="https://github.com/harshverma-25/infinity-bar/releases/latest">
+      <img src="https://img.shields.io/badge/Optional_Setup_Installer-Releases-1F2937?style=for-the-badge" alt="Download Setup Installer" />
+    </a>
+  </p>
+
+  <sub>No Python, no admin prompt, no wizard — just double-click <code>InfinityBar.exe</code>. Automatically updates in-place with signed ECDSA P-256 manifests.</sub>
 </div>
 
----
+<br />
 
-## Screenshots
+<p align="center">
+  <img src="assets/Screenshots/Desktop.png" alt="Infinity Bar on Windows 11 Desktop" width="100%" />
+</p>
 
-| Full Desktop (Top Menu Bar + Floating Taskbar) |
-| :---: |
-| ![WinBar Desktop](assets/ss/ss.png) |
-
-| Menu Bar Close-Up | Settings Window |
-| :---: | :---: |
-| ![Menu Bar](assets/ss/winbar.png) | ![WinBar Settings](assets/ss/menubar.png) |
+<p align="center">
+  <img src="assets/Screenshots/top-bar.png" alt="Infinity Bar Top Menu Bar" width="100%" />
+</p>
 
 ---
 
-## Download (Latest Release — v2.0.3)
+## ✨ Gallery
 
-No Python installation required. Pick either option below:
-
-| Edition | Best For | Direct Download |
-| :--- | :--- | :--- |
-| **Windows Installer** | Most users (Start Menu shortcut, optional auto-start, uninstaller, in-app auto-updates) | [**Download InfinityBar-Setup.exe**](https://github.com/harshverma-25/infinity-bar/releases/latest) |
-| **Portable `.exe`** | Running without installing (single executable) | [**Download InfinityBar-Portable.exe**](https://github.com/harshverma-25/infinity-bar/releases/latest) |
-| **All Releases** | Release notes & older versions | [**GitHub Releases**](https://github.com/harshverma-25/infinity-bar/releases/latest) |
-
-> **Built-in Auto-Updater:** WinBar checks GitHub Releases on launch and shows a macOS-style **Software Update** popup (plus a blue dot badge in **Settings → General**) so you can update in-place without uninstalling.
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <b>Control Center</b><br />
+      <img src="assets/Screenshots/control-center.png" alt="Control Center" width="100%" />
+    </td>
+    <td width="50%" align="center">
+      <b>Music Player</b><br />
+      <img src="assets/Screenshots/Music-player.png" alt="Music Player" width="100%" />
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <b>Home &amp; Profile Panel</b><br />
+      <img src="assets/Screenshots/Profile-bar.png" alt="Profile Panel" width="100%" />
+    </td>
+    <td width="50%" align="center">
+      <b>Weather</b><br />
+      <img src="assets/Screenshots/weather.png" alt="Weather Widget" width="100%" />
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <b>System Stats</b><br />
+      <img src="assets/Screenshots/sys-main.png" alt="System Stats" width="100%" />
+    </td>
+    <td width="50%" align="center">
+      <b>Settings</b><br />
+      <img src="assets/Screenshots/setting.png" alt="Settings Window" width="100%" />
+    </td>
+  </tr>
+</table>
 
 ---
 
-## What's Included
+## 📥 Download
 
-- **macOS Look & Feel:** 7 frosted glass presets (`Adaptive Glass`, `Liquid Obsidian`, `Aurora Frost`, `Midnight Indigo`, `Warm Graphite`, `Daylight Pearl`, `Sakura Glass`), Windows 11 DWM Acrylic blur, `Docked`, `Floating`, and `Split Islands` bar styles, and automatic light/dark contrast.
-- **12 Customizable Widgets** across **Left**, **Right** (with Date & Time always dead-center), and **Off**, plus 5 layout presets (`Win11 Tray`, `Compact`, `Minimal`, `Work`, `Media`):
-  - **System & Status:** Active App menu, Control Center (unified Wi-Fi, Bluetooth, Battery, Display/Brightness, Sound & per-app mixer, Focus/DND, Keep Awake, Night Light, Project, and Now Playing card), System Stats (CPU / RAM / Disk).
-  - **Daily Utilities:** Date & Time + Calendar, Spotlight Search (`Alt+Space` / `Ctrl+Space`), User Profile & Power menu, Now Playing media player, Screenshot, Clipboard History, Timer / Pomodoro, Quick Notes, Weather.
-- **Built-in Music Player:** Controls Spotify, browsers, local music, and YouTube playback directly from the menu bar with 4 compact/full display modes, album art, queue, and Bluetooth audio switching.
-- **Spotlight Launcher (`Alt+Space`):** Fast app launcher, inline math/unit/currency converter, file search, clipboard search, and quick commands (`lock`, `sleep`, `play <song>`).
-- **Windows 11 Taskbar Controls:** Center/Left alignment, Small/Normal size, Auto-hide, Hide right-side tray, or Floating Pill mode via UI Automation — with a one-click **Restore Windows Defaults** button.
+| Option | Size | Link |
+| :--- | :---: | :--- |
+| **Standalone `InfinityBar.exe`** *(recommended — always downloads latest)* | **~5.3 MB** | [**Direct Download**](https://github.com/harshverma-25/infinity-bar/releases/latest/download/InfinityBar.exe) |
+| **Windows Setup Installer** *(Start Menu, optional auto-start, uninstaller)* | **~3.8 MB** | [**Latest Release**](https://github.com/harshverma-25/infinity-bar/releases/latest) |
+| **Release Notes & Checksums** | — | [**All Releases**](https://github.com/harshverma-25/infinity-bar/releases) |
 
----
-
-## RAM & Resource Usage
-
-WinBar is built with **Python + PyQt6** and tuned to stay light in the background:
-
-- **Memory (RAM):** **~77–105 MB** at idle *(Windows 11, Python 3.14 + PyQt6, idle desktop with popups closed, measured via Settings → General and Task Manager)*. Popups, Spotlight, and the Settings window are lazy-loaded only when opened, and Pillow is not used.
-- **CPU:** **~0% at idle** — background polling uses coalesced timers and worker threads, and UIA taskbar clipping only updates when taskbar bounds change.
+> **Zero-bloat Music setup:** `yt-dlp.exe` is **not** bundled into the download. Infinity Bar fetches it once in the background (with official SHA-256 + PE verification) into `%LOCALAPPDATA%\InfinityBar\components\`.
 
 ---
 
-## Keyboard Shortcuts
+## 🚀 Highlights
+
+- **Native Rust + Direct2D Engine:** Ultra-fast startup, GPU-accelerated liquid glass (`Live` / `Wallpaper` / `Solid` + tint slider), and smooth Windows Composition spring animations.
+- **Music Player:** Controls Spotify, browsers (SMTC), and built-in YouTube Music search/radio with live album art, visualizer, queue, and seamless preloading.
+- **Control Center:** Wi-Fi, Bluetooth, Battery, Brightness, Volume & per-app audio mixer, Focus/DND, Night Light, and Keep Awake.
+- **Home Panel:** Greeting & avatar, Focus timer, Clipboard history with drag-out & live preview, and To-do list.
+- **More Widgets:** Date & Time + Calendar, Weather, System Stats (CPU / RAM / Disk), Quick Notes, Screenshot, Timer, Active App, and Spotlight (`Alt + Space`).
+- **Drag & Rearrange:** Reorder widgets directly across Left, Right, or Off, or switch presets anytime.
+- **Signed Silent Auto-Updater:** Pure-Rust handover updater (zero PowerShell flashes), ECDSA P-256 manifest signatures (`signature_v2`), SHA-256 verification, and automatic health-check rollback.
+
+---
+
+## ⌨️ Shortcuts
 
 | Shortcut | Action |
 | :--- | :--- |
-| `Alt + Space` | Open Spotlight Search *(customizable in Settings → Widgets)* |
-| `Scroll` on Volume / Brightness | Adjust volume or screen brightness directly on the bar |
-| `Middle-click` on Volume | Mute / unmute audio |
-| `Right-click` on Bar or Tray Icon | Open Settings, Check for Updates, Restart, or Quit |
+| `Alt + Space` | Open Spotlight Search |
+| `Scroll` on Volume / Brightness | Adjust levels directly from the bar |
+| `Middle-click` on Volume | Mute / unmute |
+| `Right-click` on Bar or Tray | Settings, Check for Updates, Restart, or Quit |
 
 ---
 
-## Run from Source (Developers)
+## 🛠️ Build from Source
 
 ```powershell
 git clone https://github.com/harshverma-25/infinity-bar.git
-cd infinity-bar
-python -m venv .venv
-.venv\Scripts\python.exe -m pip install -r requirements.txt
-.venv\Scripts\pythonw.exe winbar.py
+cd infinity-bar/winbar-native
+cargo build --locked --release
 ```
 
-Or double-click `run_winbar.bat`.
-
-> **Tip:** Drop `SF Pro` `.ttf`/`.otf` files into `assets/fonts/` and WinBar will automatically load them on startup.  
-> User settings and logs are stored in `~/.winbar/`.
+Output: `winbar-native/target/release/winbar-native.exe`  
+User data is stored in `%LOCALAPPDATA%\InfinityBar` *(dev/target builds stay isolated in `~/.winbar-v3-dev`)*.
 
 ---
 
-## License
+## 📄 License
 
 Released under the [MIT License](LICENSE).
