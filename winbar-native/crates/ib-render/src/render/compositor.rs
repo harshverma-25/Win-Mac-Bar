@@ -74,6 +74,9 @@ pub struct CompositionHost {
     backdrop_brush: Option<CompositionBrush>,
     backdrop_is_dark: Option<bool>,
     last_glass: Option<ResolvedGlass>,
+    media_wave: Vec<(SpriteVisual, CompositionRoundedRectangleGeometry)>,
+    media_wave_frame: Option<((f32, f32, f32, f32, Rgba), [f32; 5])>,
+    media_wave_brush: Option<windows::UI::Composition::CompositionColorBrush>,
     width_px: f32,
     height_px: f32,
     buf_w: u32,
@@ -275,6 +278,9 @@ impl CompositionHost {
             backdrop_brush,
             backdrop_is_dark,
             last_glass: None,
+            media_wave: Vec::new(),
+            media_wave_frame: None,
+            media_wave_brush: None,
             width_px: init_w as f32,
             height_px: init_h as f32,
             buf_w: init_w,
@@ -342,6 +348,58 @@ impl CompositionHost {
             self.buf_w = w_u;
             self.buf_h = h_u;
         }
+        Ok(())
+    }
+
+    /// Updates the retained media indicator without presenting the bar swap chain.
+    pub fn update_media_wave(
+        &mut self,
+        placement: Option<(f32, f32, f32, f32, Rgba)>,
+        levels: [f32; 5],
+    ) -> Result<()> {
+        let frame = placement.map(|placement| (placement, levels));
+        if self.media_wave_frame == frame {
+            return Ok(());
+        }
+        let Some((x, center_y, scale, visibility, color)) = placement else {
+            for (visual, _) in &self.media_wave {
+                visual.SetIsVisible(false).map_err(comp_err("media wave hide"))?;
+            }
+            self.media_wave_frame = None;
+            return Ok(());
+        };
+        if self.media_wave_brush.is_none() {
+            self.media_wave_brush = Some(self.compositor
+                .CreateColorBrushWithColor(to_winrt_color(color))
+                .map_err(comp_err("media wave brush"))?);
+        }
+        let Some(brush) = &self.media_wave_brush else { return Ok(()) };
+        let color = to_winrt_color(color);
+        if brush.Color().ok() != Some(color) {
+            brush.SetColor(color).map_err(comp_err("media wave color"))?;
+        }
+        while self.media_wave.len() < levels.len() {
+            let visual = self.compositor.CreateSpriteVisual().map_err(comp_err("media wave visual"))?;
+            let geometry = self.compositor.CreateRoundedRectangleGeometry().map_err(comp_err("media wave geometry"))?;
+            let clip = self.compositor.CreateGeometricClipWithGeometry(&geometry).map_err(comp_err("media wave clip"))?;
+            visual.SetClip(&clip).map_err(comp_err("media wave set clip"))?;
+            visual.SetBrush(brush).map_err(comp_err("media wave set brush"))?;
+            self.root.Children().map_err(comp_err("media wave children"))?
+                .InsertAtTop(&visual).map_err(comp_err("media wave insert"))?;
+            self.media_wave.push((visual, geometry));
+        }
+        for (i, ((visual, geometry), level)) in self.media_wave.iter().zip(levels).enumerate() {
+            let height = (13.0 * level * (0.65 + 0.35 * visibility)).max(2.6) * scale;
+            let size = Vector2 { X: 2.4 * scale, Y: height };
+            let radius = 1.2 * scale;
+            geometry.SetSize(size).map_err(comp_err("media wave geometry size"))?;
+            geometry.SetCornerRadius(Vector2 { X: radius, Y: radius }).map_err(comp_err("media wave radius"))?;
+            visual.SetSize(size).map_err(comp_err("media wave size"))?;
+            visual.SetOffset(Vector3 { X: (x + i as f32 * 4.0) * scale, Y: center_y * scale - height * 0.5, Z: 0.0 })
+                .map_err(comp_err("media wave offset"))?;
+            visual.SetIsVisible(true).map_err(comp_err("media wave show"))?;
+        }
+        self.media_wave_frame = frame;
         Ok(())
     }
 

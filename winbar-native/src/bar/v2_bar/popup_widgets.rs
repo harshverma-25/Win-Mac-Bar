@@ -59,6 +59,7 @@ impl UnifiedBarState {
                 CompositionHost::new_with_options(self.bar_hwnd, &self.gpu, w_px, h_px, 0.0, true)
             {
                 self.host = new_host;
+                self.backdrop_key = None;
                 return true;
             }
         }
@@ -204,8 +205,8 @@ impl UnifiedBarState {
 
     pub(super) fn has_weather_widget(&self) -> bool {
         let cfg = self.runtime.config();
-        cfg.layout.left.iter().any(|w| w == "weather")
-            || cfg.layout.right.iter().any(|w| w == "weather")
+        cfg.layout.left.iter().chain(&cfg.layout.center).chain(&cfg.layout.right)
+            .any(|w| w == "weather")
     }
 
     /// Single unified animation frame scheduler (Phase 2 of WINBAR_UI_AUDIT.md).
@@ -214,7 +215,7 @@ impl UnifiedBarState {
     pub(super) fn sync_master_anim_timer(&mut self) {
         let any_fast = self.bar_anim_active
             || self.cc_anim_active
-            || self.media_spin_active
+            || (self.media_spin_active && self.media_interactive_animation())
             || self.spot_anim_active
             || self.sys_stats_anim_active
             || self.clip_anim_active
@@ -227,6 +228,8 @@ impl UnifiedBarState {
             || (self.weather_anim_active && self.weather_anim_fast);
         let desired_ms: u32 = if any_fast {
             16
+        } else if self.media_spin_active {
+            34
         } else if self.weather_anim_active {
             80
         } else {
@@ -252,14 +255,17 @@ impl UnifiedBarState {
     pub(super) fn sync_weather_anim_timer(&mut self) {
         let mode = self.effective_motion_mode();
         let popup_open = self.popups.active_widget() == Some("weather");
-        let has_w = self.has_weather_widget() || popup_open;
-        let want = self.weather_ui.anim.needs_tick(
+        let has_widget = self.has_weather_widget();
+        let hovered = has_widget && self.hovered == Some("weather");
+        let anim = &self.weather_ui.anim;
+        let layout_moving = has_widget && (anim.bar_width_tgt - anim.bar_width_cur).abs() > 0.25;
+        let want = layout_moving || ((popup_open || hovered) && anim.needs_tick(
             mode,
-            self.weather_ui.is_refreshing,
-            self.weather_ui.search_open,
-            has_w,
-        );
-        let want_fast = popup_open || self.weather_ui.is_refreshing || self.weather_ui.search_open;
+            popup_open && self.weather_ui.is_refreshing,
+            popup_open && self.weather_ui.search_open,
+            true,
+        ));
+        let want_fast = popup_open;
         if want && (!self.weather_anim_active || self.weather_anim_fast != want_fast) {
             self.weather_anim_active = true;
             self.weather_anim_fast = want_fast;
@@ -517,6 +523,10 @@ impl UnifiedBarState {
         self.cc_suspend_dismiss = false;
         self.popup_opened_at = None;
         self.popup_anchor_px = None;
+        if self.popups.active_widget() == Some("search") {
+            self.spot_state.results = Vec::new();
+            self.spot_state.preview_meta = None;
+        }
         self.popups.close();
         self.popup_host = None;
         if let Some(ph) = self.popup_hwnd.take() {
@@ -2252,9 +2262,7 @@ impl UnifiedBarState {
                 if !self.runtime.media.local_active {
                     self.spawn_smtc_refresh();
                 }
-                if self.runtime.media.local_tracks.is_empty() {
-                    self.spawn_local_library_scan(false);
-                }
+                self.prepare_media_popup_resources();
                 if let Some(audio) = self.runtime.audio.ok_ref()
                     && !self.runtime.media.local_active
                 {
@@ -2364,6 +2372,9 @@ impl UnifiedBarState {
         let has_widget = groups.left.contains(&"sys_stats")
             || groups.center_items.contains(&"sys_stats")
             || groups.right.contains(&"sys_stats");
+        if !bar_hov && !popup_open {
+            self.sys_stats_ui.anim.update_idle_values(tc, tr, tg, td);
+        }
         let want = (popup_open || has_widget)
             && !self
                 .sys_stats_ui

@@ -184,7 +184,7 @@ impl SysStatsAnimState {
         let mut bar_dirty = dc || dr || dh || do_;
         let mut pop_dirty = dc || dr || dg || dd;
 
-        if matches!(motion, MotionMode::Expressive) {
+        if matches!(motion, MotionMode::Expressive) && (bar_hovered || popup_open) {
             self.wave_phase = (self.wave_phase + dt * 2.15) % std::f32::consts::TAU;
             bar_dirty = true;
             if popup_open {
@@ -218,7 +218,16 @@ impl SysStatsAnimState {
         if !converged {
             return false;
         }
-        !matches!(motion, MotionMode::Expressive)
+        !matches!(motion, MotionMode::Expressive) || !(bar_hovered || popup_open)
+    }
+
+    /// Update the static bar at the telemetry cadence while keeping the hover transition independent.
+    pub fn update_idle_values(&mut self, cpu: f32, ram: f32, gpu: f32, disk: f32) {
+        self.disp_cpu = cpu;
+        self.disp_ram = ram;
+        self.disp_gpu = gpu;
+        self.disp_disk = disk;
+        self.scroll_phase = 1.0;
     }
 
     /// Breathing pulse factor (`0.0..=1.0`) for the live emerald dot & sparkline endpoint.
@@ -247,7 +256,8 @@ mod tests {
                 false,
             );
         }
-        assert!(!a.is_idle(MotionMode::Expressive, 42.0, 60.0, 15.0, 8.0, false, false));
+        assert!(a.is_idle(MotionMode::Expressive, 42.0, 60.0, 15.0, 8.0, false, false));
+        assert_eq!(a.wave_phase, 0.0);
         assert!(a.is_idle(MotionMode::Crisp, 42.0, 60.0, 15.0, 8.0, false, false));
         assert!((a.disp_cpu - 42.0).abs() < 0.2);
     }

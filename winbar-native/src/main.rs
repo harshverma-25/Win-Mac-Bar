@@ -94,18 +94,9 @@ fn run() -> Result<i32> {
 
     enable_per_monitor_v2();
     render::cache::register_dc_drop_hook(media::art::clear_art_cache_for_dc);
-    media::ytdlp::register_ytdlp_text_fetcher(updater::http::fetch_https_text_public);
-    media::ytdlp::register_ytdlp_downloader(|url, tag, expected_sha256| {
-        updater::apply::download_and_verify_update(
-            url,
-            tag,
-            0,
-            expected_sha256,
-            media::ytdlp::ytdlp_cancel_flag(),
-            |_, _| {},
-        )
-        .map_err(|e| e.to_string())
-    });
+    media::ytdlp::register_ytdlp_text_fetcher(updater::component::fetch_ytdlp_checksums);
+    media::ytdlp::register_ytdlp_hasher(updater::verify::sha256_file);
+    media::ytdlp::register_ytdlp_downloader(updater::component::download_ytdlp);
     let _apartment = ApartmentGuard::init_sta("ui-main")?;
     let _dispatcher = DispatcherQueueGuard::create_on_current_thread()?;
 

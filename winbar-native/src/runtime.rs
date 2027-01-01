@@ -310,11 +310,8 @@ impl AppRuntime {
                                 LPARAM(0),
                             );
                         }
-                        for _ in 0..10 {
-                            if cancel.load(Ordering::Acquire) {
-                                return;
-                            }
-                            thread::sleep(Duration::from_millis(50));
+                        if !cancel.load(Ordering::Acquire) {
+                            thread::park_timeout(Duration::from_millis(500));
                         }
                     }
                 }) {
@@ -403,11 +400,8 @@ impl AppRuntime {
                                 LPARAM(0),
                             );
                         }
-                        for _ in 0..80 {
-                            if cancel.load(Ordering::Acquire) {
-                                return;
-                            }
-                            thread::sleep(Duration::from_millis(50));
+                        if !cancel.load(Ordering::Acquire) {
+                            thread::park_timeout(Duration::from_millis(4000));
                         }
                     }
                 }) {
@@ -571,6 +565,9 @@ impl AppRuntime {
         }
         self.shutdown_called = true;
         self.cancel.store(true, Ordering::Release);
+        for worker in [&self.fast_worker, &self.slow_worker].into_iter().flatten() {
+            worker.thread().unpark();
+        }
         Self::join_bounded(&mut self.fast_worker, &self.fast_done, "fast-telemetry");
         Self::join_bounded(&mut self.slow_worker, &self.slow_done, "slow-services");
         if let Ok(mut bw) = self.brightness_worker.lock() {

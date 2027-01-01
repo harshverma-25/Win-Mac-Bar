@@ -44,8 +44,11 @@ impl<V> BoundedCache<V> {
         }
     }
 
-    fn get(&self, key: &str) -> Option<&V> {
-        self.map.get(key)
+    fn get(&mut self, key: &str) -> Option<&V> {
+        let value = self.map.get(key)?;
+        self.order.retain(|entry| entry != key);
+        self.order.push_back(key.to_owned());
+        Some(value)
     }
 
     fn remove(&mut self, key: &str) {
@@ -54,14 +57,13 @@ impl<V> BoundedCache<V> {
     }
 
     fn insert(&mut self, key: String, val: V) {
-        if !self.map.contains_key(&key) {
-            if self.map.len() >= self.cap
-                && let Some(oldest) = self.order.pop_front()
-            {
-                self.map.remove(&oldest);
-            }
-            self.order.push_back(key.clone());
+        self.remove(&key);
+        if self.map.len() >= self.cap
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.map.remove(&oldest);
         }
+        self.order.push_back(key.clone());
         self.map.insert(key, val);
     }
 }
@@ -71,19 +73,35 @@ fn search_cache() -> &'static Mutex<BoundedCache<Vec<TrackInfo>>> {
     C.get_or_init(|| Mutex::new(BoundedCache::new(MAX_SEARCH_CACHE)))
 }
 
-fn stream_cache() -> &'static Mutex<BoundedCache<(ResolvedStream, Instant)>> {
-    static C: OnceLock<Mutex<BoundedCache<(ResolvedStream, Instant)>>> = OnceLock::new();
+fn stream_cache() -> &'static Mutex<BoundedCache<(ResolvedStream, Instant, Instant)>> {
+    static C: OnceLock<Mutex<BoundedCache<(ResolvedStream, Instant, Instant)>>> = OnceLock::new();
     C.get_or_init(|| Mutex::new(BoundedCache::new(MAX_STREAM_CACHE)))
 }
 
-fn thumb_cache() -> &'static Mutex<BoundedCache<Vec<u8>>> {
-    static C: OnceLock<Mutex<BoundedCache<Vec<u8>>>> = OnceLock::new();
-    C.get_or_init(|| Mutex::new(BoundedCache::new(MAX_THUMB_CACHE)))
+fn thumb_cache() -> &'static Mutex<crate::media::art::ThumbByteCache> {
+    static C: OnceLock<Mutex<crate::media::art::ThumbByteCache>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(crate::media::art::ThumbByteCache::new(MAX_THUMB_CACHE)))
 }
 
-fn inflight_preloads() -> &'static Mutex<HashSet<String>> {
-    static S: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-    S.get_or_init(|| Mutex::new(HashSet::new()))
+fn inflight_preloads() -> &'static Mutex<HashMap<String, Arc<AtomicBool>>> {
+    static JOBS: OnceLock<Mutex<HashMap<String, Arc<AtomicBool>>>> = OnceLock::new();
+    JOBS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn cancel_preloads_except(video_url: &str) {
+    let identity = stream_identity(video_url);
+    if let Ok(jobs) = inflight_preloads().lock() {
+        for (url, cancel) in jobs.iter() {
+            if url != &identity {
+                cancel.store(true, Ordering::Release);
+            }
+        }
+        if let Ok(mut slot) = PREPARED.lock()
+            && slot.as_ref().is_some_and(|(key, _, _, _)| key != &identity)
+        {
+            slot.take();
+        }
+    }
 }
 
 fn inflight_thumbs() -> &'static Mutex<HashSet<String>> {
@@ -133,31 +151,55 @@ pub fn extract_video_id(url: &str) -> Option<String> {
     None
 }
 
-/// Checks if a fresh stream cache entry exists (0 ms playback hit!).
-pub fn get_cached_stream(video_url: &str) -> Option<ResolvedStream> {
-    let c = stream_cache().lock().ok()?;
-    let (res, ts) = c.get(video_url)?;
-    if ts.elapsed() < STREAM_TTL {
-        Some(res.clone())
+pub fn stream_identity(url: &str) -> String {
+    let youtube_host = crate::media::stream_proxy::parse_url_parts(url)
+        .is_some_and(|(_, host, _, _)| matches!(host.to_ascii_lowercase().as_str(),
+            "youtube.com" | "www.youtube.com" | "m.youtube.com" | "music.youtube.com" | "youtu.be"));
+    if youtube_host && let Some(id) = extract_video_id(url) {
+        return format!("https://www.youtube.com/watch?v={id}");
+    }
+    url.to_owned()
+}
+
+fn cache_key(url: &str, tier: u8) -> String {
+    format!("{tier}:{}", stream_identity(url))
+}
+
+fn cached_stream(key: &str) -> Option<(ResolvedStream, Instant)> {
+    let mut cache = stream_cache().lock().ok()?;
+    let (stream, expires, resolved) = cache.get(key)?;
+    if Instant::now() < *expires {
+        Some((stream.clone(), *resolved))
     } else {
+        cache.remove(key);
         None
     }
 }
 
-/// Drops any cached stream URL for `video_url` (used before `Retry` or reconnect).
-pub fn invalidate_stream_cache(video_url: &str) {
-    if let Ok(mut c) = stream_cache().lock() {
-        c.remove(video_url);
-    }
+fn stream_lifetime(url: &str, now: std::time::SystemTime) -> Duration {
+    let epoch = now
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let expiry = url.split_once('?').and_then(|(_, query)| {
+        query
+            .split('&')
+            .find_map(|part| part.strip_prefix("expire=")?.parse::<u64>().ok())
+    });
+    expiry.map_or(STREAM_TTL, |seconds| {
+        Duration::from_secs(seconds)
+            .saturating_sub(epoch)
+            .saturating_sub(Duration::from_secs(30))
+            .min(STREAM_TTL)
+    })
 }
 
 /// Reads cached thumbnail bytes if already downloaded.
-pub fn get_cached_thumb(url: &str) -> Option<Vec<u8>> {
-    thumb_cache().lock().ok()?.get(url).cloned()
+pub fn get_cached_thumb(url: &str) -> Option<Arc<[u8]>> {
+    thumb_cache().lock().ok()?.get_and_touch(url)
 }
 
 /// Stores thumbnail bytes in the bounded memory cache.
-pub fn store_cached_thumb(url: String, bytes: Vec<u8>) {
+pub fn store_cached_thumb(url: String, bytes: Arc<[u8]>) {
     if let Ok(mut c) = thumb_cache().lock() {
         c.insert(url, bytes);
     }
@@ -188,42 +230,6 @@ pub fn managed_ytdlp_path() -> Option<PathBuf> {
             .join("components")
             .join("yt-dlp.exe"),
     )
-}
-
-/// Legacy v3.0.x managed `yt-dlp.exe` path used for automatic one-time migration in production.
-fn legacy_ytdlp_path() -> Option<PathBuf> {
-    let profile = std::env::var_os("USERPROFILE")?;
-    Some(
-        PathBuf::from(profile)
-            .join(crate::app::DEV_DATA_DIR_NAME)
-            .join("bin")
-            .join("yt-dlp.exe"),
-    )
-}
-
-/// Migrates an existing legacy `~/.winbar-v3-dev/bin/yt-dlp.exe` into
-/// `%LOCALAPPDATA%\InfinityBar\components\yt-dlp.exe` on production builds (safe, idempotent).
-pub fn migrate_legacy_ytdlp() -> Option<PathBuf> {
-    if cfg!(debug_assertions) {
-        return None;
-    }
-    let dst = managed_ytdlp_path()?;
-    if dst.is_file() {
-        return Some(dst);
-    }
-    let src = legacy_ytdlp_path()?;
-    if !src.is_file() || src == dst {
-        return None;
-    }
-    if let Some(parent) = dst.parent() {
-        std::fs::create_dir_all(parent).ok()?;
-    }
-    if std::fs::rename(&src, &dst).is_err() {
-        std::fs::copy(&src, &dst).ok()?;
-        let _ = std::fs::remove_file(&src);
-    }
-    tracing::info!(from = %src.display(), to = %dst.display(), "Migrated legacy yt-dlp.exe to components directory");
-    Some(dst)
 }
 
 /// Parses an official yt-dlp `SHA2-256SUMS` text body and returns the 64-hex SHA-256 for `yt-dlp.exe`.
@@ -268,111 +274,12 @@ pub fn register_ytdlp_text_fetcher(f: YtdlpTextFetcher) {
     let _ = YTDLP_TEXT_FETCHER.set(f);
 }
 
-/// Locates `yt-dlp.exe` without spawning a shell: checks `PATH`, executable siblings,
-/// parent `.venv\Scripts\yt-dlp.exe`, managed user dir, WinGet packages, Python `Scripts`,
-/// and common per-user install directories.
-pub fn find_ytdlp_exe() -> Option<PathBuf> {
-    if let Some(paths) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&paths) {
-            let cand = dir.join("yt-dlp.exe");
-            if cand.is_file() {
-                return Some(cand);
-            }
-            let cand_no_ext = dir.join("yt-dlp");
-            if cand_no_ext.is_file() {
-                return Some(cand_no_ext);
-            }
-        }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        let mut dir_opt = exe.parent();
-        for depth in 0..5 {
-            let Some(dir) = dir_opt else { break };
-            if depth == 0 {
-                for rel in ["yt-dlp.exe", "tools\\yt-dlp.exe"] {
-                    let cand = dir.join(rel);
-                    if cand.is_file() {
-                        return Some(cand);
-                    }
-                }
-            }
-            let venv_cand = dir.join(".venv").join("Scripts").join("yt-dlp.exe");
-            if venv_cand.is_file() {
-                return Some(venv_cand);
-            }
-            dir_opt = dir.parent();
-        }
-    }
-    if let Some(migrated) = migrate_legacy_ytdlp() {
-        return Some(migrated);
-    }
-    if let Some(managed) = managed_ytdlp_path()
-        && managed.is_file()
-    {
-        return Some(managed);
-    }
-    if let Some(legacy) = legacy_ytdlp_path()
-        && legacy.is_file()
-    {
-        return Some(legacy);
-    }
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        let local_path = PathBuf::from(local);
-        for rel in [
-            "Programs\\yt-dlp\\yt-dlp.exe",
-            "Programs\\Infinity Bar\\tools\\yt-dlp.exe",
-            "Programs\\WinBar\\tools\\yt-dlp.exe",
-        ] {
-            let cand = local_path.join(rel);
-            if cand.is_file() {
-                return Some(cand);
-            }
-        }
-        // Check WinGet portable package folder (present even before a shell restarts).
-        let winget_pkgs = local_path.join("Microsoft").join("WinGet").join("Packages");
-        if let Ok(entries) = std::fs::read_dir(&winget_pkgs) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-                if name.starts_with("yt-dlp.") {
-                    let cand = entry.path().join("yt-dlp.exe");
-                    if cand.is_file() {
-                        return Some(cand);
-                    }
-                }
-            }
-        }
-        // Check per-user Python Scripts directories.
-        let py_root = local_path.join("Programs").join("Python");
-        if let Ok(entries) = std::fs::read_dir(&py_root) {
-            for entry in entries.flatten() {
-                let cand = entry.path().join("Scripts").join("yt-dlp.exe");
-                if cand.is_file() {
-                    return Some(cand);
-                }
-            }
-        }
-    }
-    if let Some(appdata) = std::env::var_os("APPDATA") {
-        let py_root = PathBuf::from(appdata).join("Python");
-        if let Ok(entries) = std::fs::read_dir(&py_root) {
-            for entry in entries.flatten() {
-                let cand = entry.path().join("Scripts").join("yt-dlp.exe");
-                if cand.is_file() {
-                    return Some(cand);
-                }
-            }
-        }
-    }
-    if let Some(profile) = std::env::var_os("USERPROFILE") {
-        let cand = PathBuf::from(profile)
-            .join(".local")
-            .join("bin")
-            .join("yt-dlp.exe");
-        if cand.is_file() {
-            return Some(cand);
-        }
-    }
-    None
+type YtdlpHasher = fn(&Path) -> Result<String, String>;
+static YTDLP_HASHER: OnceLock<YtdlpHasher> = OnceLock::new();
+static READY_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+pub fn register_ytdlp_hasher(hash: YtdlpHasher) {
+    let _ = YTDLP_HASHER.set(hash);
 }
 
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -393,7 +300,13 @@ static YTDLP_CANCEL: AtomicBool = AtomicBool::new(false);
 pub fn ytdlp_status() -> YtdlpStatus {
     match YTDLP_STATUS.load(Ordering::Acquire) {
         1 => YtdlpStatus::Downloading,
-        2 => YtdlpStatus::Ready,
+        2 if READY_PATH
+            .lock()
+            .is_ok_and(|p| p.as_ref().is_some_and(|p| p.is_file())) =>
+        {
+            YtdlpStatus::Ready
+        }
+        2 => YtdlpStatus::Failed,
         3 => YtdlpStatus::Failed,
         _ => YtdlpStatus::Idle,
     }
@@ -401,7 +314,7 @@ pub fn ytdlp_status() -> YtdlpStatus {
 
 /// Returns `true` when `yt-dlp.exe` is ready for use.
 pub fn is_ytdlp_ready() -> bool {
-    ytdlp_status() == YtdlpStatus::Ready || find_ytdlp_exe().is_some()
+    ytdlp_status() == YtdlpStatus::Ready
 }
 
 /// Returns the shared cancellation flag for the in-flight `yt-dlp.exe` download stream.
@@ -423,105 +336,196 @@ pub fn retry_ytdlp_init() {
 }
 
 fn verify_ytdlp_pe(path: &Path) -> Result<(), String> {
-    let mut file = std::fs::File::open(path)
-        .map_err(|e| format!("Could not open downloaded yt-dlp.exe: {e}"))?;
-    let mut hdr = [0u8; 64];
-    let n = file
-        .read(&mut hdr)
-        .map_err(|e| format!("Could not read downloaded yt-dlp.exe header: {e}"))?;
-    if n < 2 || hdr[0] != b'M' || hdr[1] != b'Z' {
-        return Err("Downloaded yt-dlp.exe is not a valid Windows executable".to_owned());
+    use std::io::{Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).map_err(|e| format!("Open yt-dlp PE: {e}"))?;
+    let mut header = [0; 64];
+    file.read_exact(&mut header)
+        .map_err(|e| format!("Read yt-dlp DOS header: {e}"))?;
+    let offset = u64::from(u32::from_le_bytes([
+        header[60], header[61], header[62], header[63],
+    ]));
+    if &header[..2] != b"MZ" || offset < 64 {
+        return Err("Invalid yt-dlp DOS header".to_owned());
+    }
+    let mut signature = [0; 4];
+    file.seek(SeekFrom::Start(offset))
+        .and_then(|_| file.read_exact(&mut signature))
+        .map_err(|e| format!("Read yt-dlp PE signature: {e}"))?;
+    if &signature != b"PE\0\0" {
+        return Err("Invalid yt-dlp PE signature".to_owned());
     }
     Ok(())
 }
 
-/// Ensures standalone `yt-dlp.exe` is available, downloading it once from official GitHub
-/// Releases into `~/.winbar-v3-dev/bin/yt-dlp.exe` if missing (serialized across threads).
-pub fn ensure_ytdlp_exe() -> Result<PathBuf, String> {
-    if let Some(p) = find_ytdlp_exe() {
-        YTDLP_STATUS.store(YtdlpStatus::Ready as u8, Ordering::Release);
-        return Ok(p);
+fn verify_install(path: &Path, expected: &str) -> Result<(), String> {
+    let hash = YTDLP_HASHER
+        .get()
+        .ok_or("yt-dlp SHA-256 verifier is unavailable")?;
+    if hash(path)? != expected {
+        return Err("yt-dlp SHA-256 mismatch".to_owned());
     }
-    if YTDLP_CANCEL.load(Ordering::Acquire) {
-        return Err("yt-dlp download cancelled".to_owned());
-    }
-    static DOWNLOAD_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    let _guard = DOWNLOAD_LOCK
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .map_err(|_| "yt-dlp download lock poisoned".to_owned())?;
-    // Re-check after acquiring lock in case another thread finished downloading it.
-    if let Some(p) = find_ytdlp_exe() {
-        YTDLP_STATUS.store(YtdlpStatus::Ready as u8, Ordering::Release);
-        return Ok(p);
-    }
-    YTDLP_STATUS.store(YtdlpStatus::Downloading as u8, Ordering::Release);
-    let dest = match managed_ytdlp_path() {
-        Some(p) => p,
-        None => {
-            YTDLP_STATUS.store(YtdlpStatus::Failed as u8, Ordering::Release);
-            return Err("Could not resolve user profile directory for yt-dlp.exe".to_owned());
+    verify_ytdlp_pe(path)?;
+    tracing::info!(path = %path.display(), "yt-dlp SHA-256 and PE verified");
+    match run_ytdlp_bounded(
+        path,
+        &["--ignore-config", "--version"],
+        Duration::from_secs(15),
+    ) {
+        ServiceOutcome::Success(version) if !version.trim().is_empty() => {
+            tracing::info!(version = version.trim(), "yt-dlp execution verified");
+            Ok(())
         }
-    };
-    if let Some(parent) = dest.parent()
-        && let Err(e) = std::fs::create_dir_all(parent)
-    {
-        YTDLP_STATUS.store(YtdlpStatus::Failed as u8, Ordering::Release);
-        return Err(format!("Could not create bin folder for yt-dlp: {e}"));
+        outcome => Err(format!(
+            "yt-dlp version check failed: {}",
+            outcome.user_message()
+        )),
     }
+}
+
+fn check_cancelled() -> Result<(), String> {
+    if YTDLP_CANCEL.load(Ordering::Acquire) {
+        Err("yt-dlp download cancelled".to_owned())
+    } else {
+        Ok(())
+    }
+}
+
+fn install_ytdlp(dest: &Path, receipt: &Path) -> Result<(), String> {
+    check_cancelled()?;
+    tracing::info!(
+        url = YTDLP_SHA256SUMS_URL,
+        "Fetching official yt-dlp SHA2-256SUMS"
+    );
+    let expected = fetch_official_ytdlp_sha256()?;
+    tracing::info!(sha256 = %expected, "Parsed official yt-dlp checksum");
+    check_cancelled()?;
+    let downloader = YTDLP_DOWNLOADER
+        .get()
+        .ok_or("yt-dlp downloader is unavailable")?;
     tracing::info!(
         url = YTDLP_DOWNLOAD_URL,
-        dest = %dest.display(),
-        "yt-dlp not found locally; downloading standalone yt-dlp.exe"
+        "Downloading official yt-dlp executable"
     );
-    let Some(downloader) = YTDLP_DOWNLOADER.get() else {
-        YTDLP_STATUS.store(YtdlpStatus::Failed as u8, Ordering::Release);
-        return Err("yt-dlp not found and no downloader is registered.".to_owned());
-    };
-    let expected_sha256 = match fetch_official_ytdlp_sha256() {
-        Ok(h) => h,
-        Err(e) => {
-            YTDLP_STATUS.store(YtdlpStatus::Failed as u8, Ordering::Release);
-            return Err(e);
+    let downloaded = downloader(YTDLP_DOWNLOAD_URL, "ytdlp", Some(&expected))?;
+    // Stage on the destination volume so replacement never exposes a partial executable.
+    let stage = dest.with_file_name(format!("yt-dlp-stage-{}.exe", std::process::id()));
+    let stage_receipt = stage.with_extension("sha256");
+    let result = (|| {
+        check_cancelled()?;
+        std::fs::copy(&downloaded, &stage).map_err(|e| format!("Stage yt-dlp executable: {e}"))?;
+        verify_install(&stage, &expected)?;
+        check_cancelled()?;
+        std::fs::write(&stage_receipt, &expected)
+            .map_err(|e| format!("Stage yt-dlp checksum: {e}"))?;
+        std::fs::rename(&stage, dest).map_err(|e| format!("Replace yt-dlp executable: {e}"))?;
+        std::fs::rename(&stage_receipt, receipt)
+            .map_err(|e| format!("Replace yt-dlp checksum: {e}"))?;
+        if !dest.is_file() {
+            return Err("Verified yt-dlp executable is missing after replacement".to_owned());
         }
-    };
-    let tmp = match downloader(YTDLP_DOWNLOAD_URL, "ytdlp", Some(&expected_sha256)) {
-        Ok(p) => p,
-        Err(e) => {
-            YTDLP_STATUS.store(YtdlpStatus::Failed as u8, Ordering::Release);
-            return Err(format!("yt-dlp not found & auto-download failed: {e}"));
+        tracing::info!(path = %dest.display(), "Installed verified yt-dlp atomically");
+        Ok(())
+    })();
+    for file in [&downloaded, &stage, &stage_receipt] {
+        let _ = std::fs::remove_file(file);
+    }
+    result
+}
+
+fn init_ytdlp() -> Result<PathBuf, String> {
+    let dest = managed_ytdlp_path().ok_or("Could not resolve managed yt-dlp location")?;
+    let parent = dest
+        .parent()
+        .ok_or("Managed yt-dlp location has no parent")?;
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("Create yt-dlp components directory: {e}"))?;
+    tracing::info!(path = %dest.display(), "Resolved managed yt-dlp path");
+    let receipt = dest.with_extension("sha256");
+    if let Ok(expected) = std::fs::read_to_string(&receipt) {
+        match verify_install(&dest, expected.trim()) {
+            Ok(()) => {
+                tracing::info!(path = %dest.display(), "Reusing verified yt-dlp installation");
+                return Ok(dest);
+            }
+            Err(error) => tracing::warn!(%error, "Managed yt-dlp needs repair"),
         }
-    };
-    if YTDLP_CANCEL.load(Ordering::Acquire) {
-        let _ = std::fs::remove_file(&tmp);
-        YTDLP_STATUS.store(YtdlpStatus::Failed as u8, Ordering::Release);
-        return Err("yt-dlp download cancelled".to_owned());
     }
-    if let Err(e) = verify_ytdlp_pe(&tmp) {
-        let _ = std::fs::remove_file(&tmp);
-        YTDLP_STATUS.store(YtdlpStatus::Failed as u8, Ordering::Release);
-        return Err(e);
-    }
-    let _ = std::fs::remove_file(&dest);
-    if std::fs::rename(&tmp, &dest).is_err() {
-        // Cross-volume fallback (e.g. %TEMP% on another drive from %USERPROFILE%).
-        if let Err(e) = std::fs::copy(&tmp, &dest) {
-            let _ = std::fs::remove_file(&tmp);
-            YTDLP_STATUS.store(YtdlpStatus::Failed as u8, Ordering::Release);
-            return Err(format!("Failed to install yt-dlp.exe: {e}"));
+    for attempt in 1..=3 {
+        check_cancelled()?;
+        match install_ytdlp(&dest, &receipt) {
+            Ok(()) => return Ok(dest),
+            Err(error) => {
+                tracing::warn!(attempt, %error, "yt-dlp initialization attempt failed");
+                if attempt == 3 {
+                    return Err(error);
+                }
+                for _ in 0..attempt * 10 {
+                    check_cancelled()?;
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
         }
-        let _ = std::fs::remove_file(&tmp);
     }
-    if !dest.is_file() {
+    unreachable!()
+}
+
+/// Shared by startup, playback, and the Music popup retry.
+pub fn ensure_ytdlp_exe() -> Result<PathBuf, String> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    let _guard = LOCK
+        .lock()
+        .map_err(|_| "yt-dlp initialization lock poisoned")?;
+    if is_ytdlp_ready() {
+        return READY_PATH
+            .lock()
+            .map_err(|_| "yt-dlp readiness lock poisoned")?
+            .clone()
+            .ok_or_else(|| "yt-dlp readiness path missing".to_owned());
+    }
+    if ytdlp_status() == YtdlpStatus::Failed {
+        return Err("Music setup failed. Choose Retry music setup in the Music popup.".to_owned());
+    }
+    YTDLP_STATUS.store(YtdlpStatus::Downloading as u8, Ordering::Release);
+    let result = init_ytdlp();
+    if let Ok(path) = &result {
+        *READY_PATH
+            .lock()
+            .map_err(|_| "yt-dlp readiness lock poisoned")? = Some(path.clone());
+        YTDLP_STATUS.store(YtdlpStatus::Ready as u8, Ordering::Release);
+    } else {
         YTDLP_STATUS.store(YtdlpStatus::Failed as u8, Ordering::Release);
-        return Err("yt-dlp.exe missing after install".to_owned());
     }
-    YTDLP_STATUS.store(YtdlpStatus::Ready as u8, Ordering::Release);
-    tracing::info!(path = %dest.display(), "Standalone yt-dlp.exe downloaded and verified");
-    Ok(dest)
+    result
+}
+
+pub fn start_ytdlp_init() {
+    if let Err(error) = std::thread::Builder::new()
+        .name("ytdlp-prefetch".into())
+        .spawn(|| {
+            tracing::info!("yt-dlp initialization worker started");
+            if let Err(error) = ensure_ytdlp_exe() {
+                tracing::warn!(%error, "yt-dlp initialization worker failed");
+            }
+        })
+    {
+        YTDLP_STATUS.store(YtdlpStatus::Failed as u8, Ordering::Release);
+        tracing::error!(%error, "Could not start yt-dlp initialization worker");
+    }
 }
 
 fn run_ytdlp_bounded(exe: &Path, args: &[&str], timeout: Duration) -> ServiceOutcome<String> {
+    run_ytdlp_cancellable(exe, args, timeout, &AtomicBool::new(false))
+}
+
+fn run_ytdlp_cancellable(
+    exe: &Path,
+    args: &[&str],
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> ServiceOutcome<String> {
+    if cancel.load(Ordering::Acquire) {
+        return ServiceOutcome::Unavailable("Track selection changed".to_owned());
+    }
     let mut child = match Command::new(exe)
         .args(args)
         .stdin(Stdio::null())
@@ -561,11 +565,14 @@ fn run_ytdlp_bounded(exe: &Path, args: &[&str], timeout: Duration) -> ServiceOut
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) => {
-                if Instant::now() >= deadline {
+                if cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
                     let _ = out_handle.join();
                     let _ = err_handle.join();
+                    if cancel.load(Ordering::Acquire) {
+                        return ServiceOutcome::Unavailable("Track selection changed".to_owned());
+                    }
                     return ServiceOutcome::Failure {
                         code: None,
                         message: "yt-dlp timed out. Check your connection.".to_owned(),
@@ -685,7 +692,7 @@ pub fn search_youtube(query: &str, limit: usize) -> ServiceOutcome<Vec<TrackInfo
     }
     let lim = limit.clamp(1, 10);
     let cache_key = format!("{}:{lim}", q.to_ascii_lowercase());
-    if let Ok(c) = search_cache().lock()
+    if let Ok(mut c) = search_cache().lock()
         && let Some(hit) = c.get(&cache_key)
     {
         return ServiceOutcome::Success(hit.clone());
@@ -741,11 +748,22 @@ pub fn resolve_audio_stream_tier(
     tier: u8,
     force_refresh: bool,
 ) -> ServiceOutcome<ResolvedStream> {
+    resolve_audio_stream_cancellable(video_url, tier, force_refresh, &AtomicBool::new(false))
+}
+
+pub fn resolve_audio_stream_cancellable(
+    video_url: &str,
+    tier: u8,
+    force_refresh: bool,
+    cancel: &AtomicBool,
+) -> ServiceOutcome<ResolvedStream> {
+    let started = Instant::now();
     if !is_valid_http_url(video_url) {
         return ServiceOutcome::Unavailable("Invalid video URL.".to_owned());
     }
     // A click can arrive while the first search result is still resolving.
     // Serialize only work for that URL and check the cache after taking the gate.
+    let key = cache_key(video_url, tier);
     type Gates = std::collections::HashMap<String, Weak<Mutex<()>>>;
     static GATES: OnceLock<Mutex<Gates>> = OnceLock::new();
     let gate = {
@@ -754,18 +772,29 @@ pub fn resolve_audio_stream_tier(
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         gates.retain(|_, gate| gate.strong_count() > 0);
-        if let Some(existing) = gates.get(video_url).and_then(Weak::upgrade) {
+        if let Some(existing) = gates.get(&key).and_then(Weak::upgrade) {
             existing
         } else {
             let gate = Arc::new(Mutex::new(()));
-            gates.insert(video_url.to_owned(), Arc::downgrade(&gate));
+            gates.insert(key.clone(), Arc::downgrade(&gate));
             gate
         }
     };
-    let _resolve_guard = gate.lock().unwrap_or_else(|e| e.into_inner());
-    if force_refresh {
-        invalidate_stream_cache(video_url);
-    } else if let Some(hit) = get_cached_stream(video_url) {
+    let _resolve_guard = loop {
+        if cancel.load(Ordering::Acquire) {
+            return ServiceOutcome::Unavailable("Track selection changed".to_owned());
+        }
+        match gate.try_lock() {
+            Ok(guard) => break guard,
+            Err(std::sync::TryLockError::Poisoned(error)) => break error.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                std::thread::sleep(Duration::from_millis(15))
+            }
+        }
+    };
+    if let Some((hit, resolved)) = cached_stream(&key)
+        && (!force_refresh || resolved >= started)
+    {
         return ServiceOutcome::Success(hit);
     }
 
@@ -780,7 +809,7 @@ pub fn resolve_audio_stream_tier(
                 2 => AUDIO_FORMAT_T2,
                 _ => AUDIO_FORMAT_T0,
             };
-            match run_ytdlp_bounded(
+            match run_ytdlp_cancellable(
                 &exe,
                 &[
                     "-f",
@@ -792,23 +821,14 @@ pub fn resolve_audio_stream_tier(
                     "--skip-download",
                     "--socket-timeout",
                     "10",
-                    "-g",
+                    "--dump-json",
                     video_url,
                 ],
                 YTDLP_TIMEOUT,
+                cancel,
             ) {
-                ServiceOutcome::Success(out) => match parse_stream_url_output(&out) {
-                    Some(stream_url) => ServiceOutcome::Success(ResolvedStream {
-                        stream_url,
-                        thumb_url: String::new(),
-                        duration_sec: 0.0,
-                        content_length: None,
-                        mime_type: match tier {
-                            1 => "audio/webm".to_owned(),
-                            _ => "audio/mp4".to_owned(),
-                        },
-                        http_headers: Vec::new(),
-                    }),
+                ServiceOutcome::Success(out) => match parse_resolved_stream(&out) {
+                    Some(stream) => ServiceOutcome::Success(stream),
                     None => ServiceOutcome::Failure {
                         code: None,
                         message: "No playable audio stream URL returned.".to_owned(),
@@ -817,6 +837,7 @@ pub fn resolve_audio_stream_tier(
                 ServiceOutcome::Failure { code, message } => {
                     ServiceOutcome::Failure { code, message }
                 }
+                ServiceOutcome::Cancelled => ServiceOutcome::Cancelled,
                 other => ServiceOutcome::Failure {
                     code: None,
                     message: other.user_message(),
@@ -829,9 +850,57 @@ pub fn resolve_audio_stream_tier(
     if let ServiceOutcome::Success(ref res) = outcome
         && let Ok(mut c) = stream_cache().lock()
     {
-        c.insert(video_url.to_owned(), (res.clone(), Instant::now()));
+        let lifetime = stream_lifetime(&res.stream_url, std::time::SystemTime::now());
+        c.insert(
+            key,
+            (res.clone(), Instant::now() + lifetime, Instant::now()),
+        );
     }
+    tracing::info!(
+        elapsed_ms = started.elapsed().as_millis(),
+        ok = matches!(outcome, ServiceOutcome::Success(_)),
+        "YouTube stream extraction"
+    );
     outcome
+}
+
+fn parse_resolved_stream(body: &str) -> Option<ResolvedStream> {
+    let info: serde_json::Value = body
+        .lines()
+        .find_map(|line| serde_json::from_str(line).ok())?;
+    let stream_url = info.get("url")?.as_str()?;
+    if !is_valid_http_url(stream_url) {
+        return None;
+    }
+    let http_headers = info
+        .get("http_headers")
+        .and_then(|value| value.as_object())
+        .into_iter()
+        .flatten()
+        .filter_map(|(name, value)| Some((name.clone(), value.as_str()?.to_owned())))
+        .collect();
+    Some(ResolvedStream {
+        stream_url: stream_url.to_owned(),
+        thumb_url: info
+            .get("thumbnail")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_owned(),
+        duration_sec: info
+            .get("duration")
+            .and_then(|v| v.as_f64())
+            .unwrap_or_default(),
+        content_length: info
+            .get("filesize")
+            .and_then(|v| v.as_u64())
+            .filter(|n| *n > 0),
+        mime_type: if info.get("ext").and_then(|v| v.as_str()) == Some("webm") {
+            "audio/webm".to_owned()
+        } else {
+            "audio/mp4".to_owned()
+        },
+        http_headers,
+    })
 }
 
 /// Fetches similar YouTube tracks via `RD<VIDEO_ID>` Radio Mix (deduplicated against `exclude`).
@@ -846,7 +915,7 @@ pub fn fetch_related_youtube(
     let lim = limit.clamp(1, 15);
     match crate::media::ytdlp_worker::fetch_radio(video_url, exclude, lim) {
         ServiceOutcome::Unavailable(_) => {
-            let Some(exe) = find_ytdlp_exe() else {
+            let Ok(exe) = ensure_ytdlp_exe() else {
                 return ServiceOutcome::Success(Vec::new());
             };
             let mix_url = format!("https://www.youtube.com/watch?v={vid}&list=RD{vid}");
@@ -882,41 +951,72 @@ pub fn fetch_related_youtube(
 
 /// Background deduplicated stream + **first `768 KB` audio-head** preload so clicking Next
 /// starts playing in milliseconds instead of waiting for TLS + CDN + DASH init.
-pub fn preload_youtube_stream(video_url: String, preferred_tier: u8) {
-    if !is_valid_http_url(&video_url) {
-        return;
+type PreparedSource = (String, u8, String, windows::Media::Core::MediaSource);
+static PREPARED: Mutex<Option<PreparedSource>> = Mutex::new(None);
+static PREFETCH_RETRY: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+
+pub fn take_prepared_source(video_url: &str, tier: u8, stream: &ResolvedStream)
+    -> Option<windows::Media::Core::MediaSource>
+{
+    let identity = stream_identity(video_url);
+    let mut slot = PREPARED.lock().ok()?;
+    if slot.as_ref().is_some_and(|(key, saved_tier, url, _)| {
+        key == &identity && *saved_tier == tier && url == &stream.stream_url
+    }) {
+        return slot.take().map(|(_, _, _, source)| source);
     }
-    if crate::media::stream_proxy::is_head_cached(&video_url) {
-        return;
+    None
+}
+
+pub fn preload_youtube_stream(video_url: String, tier: u8) -> bool {
+    if !is_valid_http_url(&video_url) { return false; }
+    let video_url = stream_identity(&video_url);
+    let key = cache_key(&video_url, tier);
+    if let Ok(mut slot) = PREPARED.lock() {
+        if slot.as_ref().is_some_and(|(id, saved_tier, remote, _)| {
+            id == &video_url && *saved_tier == tier &&
+                cached_stream(&key).is_some_and(|(stream, _)| &stream.stream_url == remote)
+        }) { return true; }
+        slot.take();
     }
-    if let Ok(mut set) = inflight_preloads().lock() {
-        if !set.insert(video_url.clone()) {
-            return;
+    if PREFETCH_RETRY.lock().is_ok_and(|slot| slot.as_ref().is_some_and(|(id, until)|
+        id == &key && Instant::now() < *until)) { return false; }
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let Ok(mut jobs) = inflight_preloads().lock() else { return false };
+        if jobs.contains_key(&video_url) || jobs.len() >= 2 { return false; }
+        jobs.insert(video_url.clone(), cancel.clone());
+    }
+    let job_url = video_url.clone();
+    let result = std::thread::Builder::new().name("winbar-v3-ytdlp-preload".into()).spawn(move || {
+        let prepared = (|| {
+            let ServiceOutcome::Success(stream) =
+                resolve_audio_stream_cancellable(&job_url, tier, false, &cancel) else { return None };
+            let url = crate::media::stream_proxy::register_stream(&job_url, &stream)?;
+            if cancel.load(Ordering::Acquire) { return None; }
+            let ServiceOutcome::Success(source) =
+                crate::media::backend::MediaFoundationPlayer::open_stream_source(&url, &cancel)
+            else { return None };
+            let _ = crate::media::stream_proxy::preload_head_cancellable(&job_url, &stream, &cancel);
+            Some((job_url.clone(), tier, stream.stream_url, source))
+        })();
+        if let Ok(mut jobs) = inflight_preloads().lock() {
+            if !cancel.load(Ordering::Acquire) {
+                if let Some(prepared) = prepared {
+                    if let Ok(mut slot) = PREPARED.lock() {
+                        *slot = Some(prepared);
+                    }
+                } else if let Ok(mut retry) = PREFETCH_RETRY.lock() {
+                    *retry = Some((key, Instant::now() + Duration::from_secs(3)));
+                }
+            }
+            jobs.remove(&job_url);
         }
-    } else {
-        return;
+    });
+    if result.is_err() && let Ok(mut jobs) = inflight_preloads().lock() {
+        jobs.remove(&video_url);
     }
-    let _ = std::thread::Builder::new()
-        .name("winbar-v3-ytdlp-preload".to_owned())
-        .spawn(move || {
-            let resolved = match resolve_audio_stream_tier(&video_url, preferred_tier, false) {
-                ServiceOutcome::Success(r) => Some(r),
-                _ => match resolve_audio_stream_tier(
-                    &video_url,
-                    if preferred_tier == 1 { 0 } else { 1 },
-                    false,
-                ) {
-                    ServiceOutcome::Success(r) => Some(r),
-                    _ => None,
-                },
-            };
-            if let Some(res) = resolved {
-                let _ = crate::media::stream_proxy::preload_head_bytes(&video_url, &res);
-            }
-            if let Ok(mut set) = inflight_preloads().lock() {
-                set.remove(&video_url);
-            }
-        });
+    false
 }
 
 /// Fetches a small HTTP(S) asset (such as album/video thumbnails) directly over native
@@ -1034,7 +1134,7 @@ fn download_bytes_winhttp(url: &str, max_bytes: usize) -> Option<Vec<u8>> {
 
 /// Downloads thumbnail bytes directly via native WinHTTP (bypasses the `yt_dlp` worker mutex
 /// and works in installed builds without Python) with bounded cache + in-flight deduplication.
-pub fn download_thumb_cached(url: &str) -> Option<Vec<u8>> {
+pub fn download_thumb_cached(url: &str) -> Option<Arc<[u8]>> {
     if !is_valid_http_url(url) {
         return None;
     }
@@ -1053,6 +1153,7 @@ pub fn download_thumb_cached(url: &str) -> Option<Vec<u8>> {
     }
     let bytes = bytes?;
     if !bytes.is_empty() {
+        let bytes: Arc<[u8]> = bytes.into();
         store_cached_thumb(url.to_owned(), bytes.clone());
         Some(bytes)
     } else {
@@ -1063,6 +1164,29 @@ pub fn download_thumb_cached(url: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stream_cache_keeps_recent_hits_and_caps_signed_url_lifetime() {
+        let mut cache = BoundedCache::new(2);
+        cache.insert("a".into(), 1);
+        cache.insert("b".into(), 2);
+        assert_eq!(cache.get("a"), Some(&1));
+        cache.insert("c".into(), 3);
+        assert_eq!(cache.get("b"), None);
+        let now = std::time::UNIX_EPOCH + Duration::from_secs(1000);
+        assert_eq!(
+            stream_lifetime("https://example.test/?a=1&expire=1080", now),
+            Duration::from_secs(50)
+        );
+        assert_eq!(
+            stream_lifetime("https://example.test/?expire=1020", now),
+            Duration::ZERO
+        );
+        assert_eq!(
+            stream_lifetime("https://example.test/?expire=9000", now),
+            STREAM_TTL
+        );
+    }
 
     #[test]
     fn validates_http_urls_strictly() {
@@ -1117,6 +1241,19 @@ mod tests {
             "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"
         );
         assert_eq!(tracks[1].artist, "Channel B");
+    }
+
+    #[test]
+    fn resolved_metadata_uses_selected_format_and_exact_size() {
+        let raw = r#"{"url":"https://example.test/audio","ext":"m4a","duration":60,"filesize_approx":1234,"http_headers":{"User-Agent":"test"}}"#;
+        let stream = parse_resolved_stream(raw).unwrap();
+        assert_eq!(stream.mime_type, "audio/mp4");
+        assert_eq!(stream.duration_sec, 60.0);
+        assert_eq!(stream.content_length, None);
+        assert_eq!(
+            stream.http_headers,
+            vec![("User-Agent".into(), "test".into())]
+        );
     }
 
     #[test]

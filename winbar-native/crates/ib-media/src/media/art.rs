@@ -503,6 +503,7 @@ pub struct ThumbByteCache {
     map: HashMap<String, Arc<[u8]>>,
     order: VecDeque<String>,
     cap: usize,
+    bytes: usize,
 }
 
 impl ThumbByteCache {
@@ -511,6 +512,7 @@ impl ThumbByteCache {
             map: HashMap::new(),
             order: VecDeque::new(),
             cap: cap.max(1),
+            bytes: 0,
         }
     }
 
@@ -522,18 +524,25 @@ impl ThumbByteCache {
         self.map.contains_key(url)
     }
 
+    pub fn get_and_touch(&mut self, url: &str) -> Option<Arc<[u8]>> {
+        let bytes = self.map.get(url)?.clone();
+        self.order.retain(|key| key != url);
+        self.order.push_back(url.to_owned());
+        Some(bytes)
+    }
+
     pub fn insert(&mut self, url: String, bytes: Arc<[u8]>) {
-        if self.map.contains_key(&url) {
-            self.order.retain(|k| k != &url);
-            self.order.push_back(url.clone());
-            self.map.insert(url, bytes);
-            return;
+        const BYTE_BUDGET: usize = 4 * 1024 * 1024;
+        if bytes.len() > BYTE_BUDGET { return; }
+        if let Some(old) = self.map.remove(&url) {
+            self.bytes -= old.len();
+            self.order.retain(|key| key != &url);
         }
-        if self.map.len() >= self.cap
-            && let Some(old) = self.order.pop_front()
-        {
-            self.map.remove(&old);
+        while self.map.len() >= self.cap.max(1) || self.bytes + bytes.len() > BYTE_BUDGET {
+            let Some(old) = self.order.pop_front() else { break };
+            if let Some(removed) = self.map.remove(&old) { self.bytes -= removed.len(); }
         }
+        self.bytes += bytes.len();
         self.order.push_back(url.clone());
         self.map.insert(url, bytes);
     }

@@ -2,7 +2,7 @@ use super::*;
 
 impl UnifiedBarState {
     /// Loads persistent history, config keys (`media_volume`, `media_shuffle`, `media_repeat`),
-    /// binds `MediaPlayer` event callbacks, and prefetches output device name + recent thumbs.
+    /// and binds the player notification window.
     pub(super) fn init_media_from_config(&mut self) {
         self.local_player.set_notify_hwnd(self.bar_hwnd.0 as isize);
         let hist_path = self.runtime.data_dir.join("music_history.json");
@@ -26,6 +26,10 @@ impl UnifiedBarState {
         let _ = self.local_player.set_volume(vol);
         self.local_player.set_muted(vol == 0);
 
+    }
+
+    pub(super) fn prepare_media_popup_resources(&mut self) {
+        crate::media::ytdlp_worker::prewarm();
         let urls: Vec<String> = self
             .runtime
             .media
@@ -115,10 +119,9 @@ impl UnifiedBarState {
                     } else {
                         None
                     };
-                    let arc_bytes: std::sync::Arc<[u8]> = std::sync::Arc::from(bytes);
                     let _ = tx.try_send(MediaAsyncEvent::ThumbBytes {
                         url,
-                        bytes: arc_bytes,
+                        bytes,
                         ambient,
                         for_current_gen,
                     });
@@ -142,34 +145,57 @@ impl UnifiedBarState {
         )
     }
 
+    pub(super) fn media_bar_visible(&self) -> bool {
+        let layout = &self.runtime.config().layout;
+        layout.left.iter().chain(&layout.center).chain(&layout.right).any(|id| id == "media")
+            && unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(self.bar_hwnd).as_bool() }
+    }
+
+    pub(super) fn media_interactive_animation(&self) -> bool {
+        let popup_open = self.popups.active_widget() == Some("media");
+        let anim = &self.runtime.media.anim;
+        let seek_target = if self.runtime.media.seek_hover_ratio.is_some()
+            || self.media_hovered == Some(MediaAction::Seek) { 1.0 } else { 0.0 };
+        let menu_target = if self.runtime.media.more_menu_open { 1.0 } else { 0.0 };
+        // Disc inertia and the beat envelope are ambient, even while they settle.
+        (self.media_bar_visible() || popup_open)
+            && (anim.bar_hover_target && anim.bar_hover_t < 0.996
+                || !anim.bar_hover_target && anim.bar_hover_t > 0.004
+                || anim.bar_nudge_x.abs() > 0.05
+                || (anim.play_press_scale - 1.0).abs() > 0.004
+                || anim.dismiss_pop_t > 0.01
+                || anim.art_fade_t < 0.999
+                || anim.wheel_pulse > 0.01
+                || (anim.pill_width_target > 1.0 && (anim.pill_width - anim.pill_width_target).abs() > 0.35)
+                || (popup_open && ((anim.tab_indicator_target - anim.tab_indicator_pos).abs() > 0.002
+                    || anim.tab_indicator_vel.abs() > 0.01 || anim.tab_content_t < 0.999
+                    || (anim.seek_hover_t - seek_target).abs() > 0.008
+                    || (anim.menu_open_t - menu_target).abs() > 0.01)))
+    }
+
     pub(super) fn sync_media_spin_timer(&mut self) {
         let mode = self.effective_motion_mode();
         let popup_open = self.popups.active_widget() == Some("media");
-        let show_vis = self.runtime.config().show_visualizer;
-        let is_playing = self.runtime.media.snapshot.is_playing && (show_vis || popup_open);
-        let has_amber =
-            self.runtime.media.status_banner.is_some() && !self.runtime.media.status_is_error;
-        let seek_hovered = self.runtime.media.seek_hover_ratio.is_some()
-            || self.media_hovered == Some(MediaAction::Seek);
-        let should_anim = self.runtime.media.anim.needs_tick(
+        let bar_visible = self.media_bar_visible();
+        let media = &self.runtime.media;
+        let bar_motion = bar_visible && (self.media_bar_marquee.is_some()
+            || (self.runtime.config().show_visualizer && self.media_wave.is_some()));
+        let is_playing = media.snapshot.is_playing && (popup_open || bar_motion);
+        let loading = media.local_active && media.snapshot.is_loading;
+        let should_anim = (bar_visible || popup_open) && (media.anim.needs_tick(
             mode,
             is_playing,
-            self.runtime.media.online_searching
-                || (self.runtime.media.local_active && self.runtime.media.snapshot.is_loading),
-            has_amber,
-            seek_hovered,
-            self.runtime.media.more_menu_open,
+            popup_open && media.online_searching,
+            media.status_banner.is_some() && !media.status_is_error,
+            popup_open && (media.seek_hover_ratio.is_some() || self.media_hovered == Some(MediaAction::Seek)),
+            popup_open && media.more_menu_open,
             popup_open,
-        ) || self.runtime.media.pending_retry.is_some();
-        if should_anim && !self.media_spin_active {
-            self.media_spin_active = true;
-            self.media_spin_last = Some(Instant::now());
-            self.sync_master_anim_timer();
-        } else if !should_anim && self.media_spin_active {
-            self.media_spin_active = false;
-            self.media_spin_last = None;
-            self.sync_master_anim_timer();
+        ) || (loading && mode != crate::render::anim::MotionMode::Reduced));
+        if should_anim != self.media_spin_active {
+            self.media_spin_active = should_anim;
+            self.media_ambient_last = None;
         }
+        self.sync_master_anim_timer();
     }
 
     pub(super) fn spawn_smtc_refresh(&mut self) {
@@ -325,10 +351,11 @@ impl UnifiedBarState {
     }
 
     fn maybe_preload_next_and_radio(&mut self) {
-        if !self.runtime.media.local_active || self.runtime.media.online_searching {
+        if !self.runtime.media.local_active || self.runtime.media.online_searching || self.runtime.media.resolving_track {
             return;
         }
-        // Only preload once current track is stably playing (>= 4 s) or nearing the end.
+        self.media_last_prefetch_check = Some(Instant::now());
+        // Delay radio recommendations until the current stream is stable.
         let stable_4s = self
             .runtime
             .media
@@ -338,28 +365,17 @@ impl UnifiedBarState {
             && next_tr.source == TrackSource::YouTube
         {
             let next_url = next_tr.reference.clone();
+            crate::media::ytdlp::cancel_preloads_except(&next_url);
             self.runtime.media.next_ready_cached =
-                crate::media::stream_proxy::is_head_cached(&next_url);
-            if self.runtime.media.next_preloaded_for.as_deref() != Some(next_url.as_str()) {
-                let ratio = self.runtime.media.snapshot.progress_ratio();
-                let rem = (self.runtime.media.snapshot.duration_sec
-                    - self.runtime.media.snapshot.position_sec)
-                    .max(0.0);
-                if stable_4s
-                    || ratio >= 0.60
-                    || ratio >= PRELOAD_PROGRESS_RATIO
-                    || (self.runtime.media.snapshot.duration_sec > 0.0
-                        && rem <= PRELOAD_REMAINING_SEC)
-                {
-                    let pref_tier = self.runtime.media.preferred_tier;
-                    self.runtime.media.next_preloaded_for = Some(next_url.clone());
-                    crate::media::ytdlp::preload_youtube_stream(next_url, pref_tier);
-                }
-            }
+                crate::media::ytdlp::preload_youtube_stream(next_url, self.runtime.media.preferred_tier);
         } else {
             self.runtime.media.next_ready_cached = false;
+            crate::media::ytdlp::cancel_preloads_except("");
         }
         if stable_4s
+            && self.runtime.media.snapshot.is_playing
+            && !self.runtime.media.snapshot.is_loading
+            && self.runtime.media.snapshot.position_sec > 0.0
             && let Some(cur_ref) = self.runtime.media.current_track_ref.clone()
             && self.runtime.media.snapshot.source == TrackSource::YouTube
             && self.runtime.media.queue.remaining_after_current() <= RADIO_PREFETCH_THRESHOLD
@@ -397,10 +413,11 @@ impl UnifiedBarState {
             self.sync_media_spin_timer();
             return;
         }
-        self.local_player.stop();
+        self.local_player.detach_source();
         self.runtime.media.snapshot.is_playing = false;
         self.runtime.media.snapshot.is_loading = false;
 
+        let rejected = reason.contains("0x80070005") || reason.contains("403") || reason.contains("410");
         // V2 mid-song reconnect (up to 2 times after >= 20 s stable playback).
         let stable = self
             .runtime
@@ -419,8 +436,8 @@ impl UnifiedBarState {
             self.runtime.media.pending_retry = Some((
                 Instant::now() + std::time::Duration::from_millis(600),
                 cur_track,
-                0,
-                true,
+                self.runtime.media.preferred_tier,
+                rejected,
             ));
             self.sync_media_spin_timer();
             return;
@@ -430,7 +447,7 @@ impl UnifiedBarState {
         if self.runtime.media.retry_count < MAX_AUTO_RETRIES {
             self.runtime.media.retry_count += 1;
             let attempt = self.runtime.media.retry_count;
-            let tier = retry_tier_for_preferred(self.runtime.media.preferred_tier, attempt);
+            let tier = if rejected || attempt > 1 { retry_tier_for_preferred(self.runtime.media.preferred_tier, attempt) } else { self.runtime.media.preferred_tier };
             let is_403 = reason.contains("0x80070005");
             let delay_ms = if is_403 {
                 0
@@ -447,7 +464,7 @@ impl UnifiedBarState {
                 Instant::now() + std::time::Duration::from_millis(delay_ms),
                 cur_track,
                 tier,
-                true,
+                rejected,
             ));
             self.sync_media_spin_timer();
             return;
@@ -472,6 +489,7 @@ impl UnifiedBarState {
     pub(super) fn advance_next(&mut self, from_end: bool) {
         if from_end && self.runtime.media.sleep_end_of_track {
             self.runtime.media.sleep_end_of_track = false;
+            crate::media::ytdlp::cancel_preloads_except("");
             self.local_player.stop();
             self.runtime.media.snapshot.is_playing = false;
             self.runtime.media.snapshot.is_loading = false;
@@ -512,6 +530,9 @@ impl UnifiedBarState {
                 continue;
             }
             match bev {
+                MediaBackendEvent::StateChanged => {
+                    dirty |= self.sync_local_player_snapshot().0;
+                }
                 MediaBackendEvent::Ended => {
                     tracing::info!("MediaFoundation track ended; advancing queue");
                     self.advance_next(true);
@@ -655,18 +676,6 @@ impl UnifiedBarState {
                                 self.runtime.media.online_status = None;
                             }
                             self.runtime.media.online_results = tracks;
-                            // Warm the #1 search result immediately so clicking Play starts near-instantly.
-                            if let Some(first) = self
-                                .runtime
-                                .media
-                                .online_results
-                                .first()
-                                .filter(|t| t.source == TrackSource::YouTube)
-                            {
-                                let first_url = first.reference.clone();
-                                let pref_tier = self.runtime.media.preferred_tier;
-                                crate::media::ytdlp::preload_youtube_stream(first_url, pref_tier);
-                            }
                             self.spawn_thumbs_fetch(thumb_urls, None);
                         }
                         other => {
@@ -765,7 +774,12 @@ impl UnifiedBarState {
                         }
                         other => {
                             tracing::warn!(error = %other.user_message(), "YouTube stream open failed");
-                            self.handle_stream_failure(other.user_message());
+                            if crate::media::ytdlp::ytdlp_status() == crate::media::ytdlp::YtdlpStatus::Failed {
+                                self.runtime.media.status_banner = Some("Music setup failed".to_owned());
+                                self.runtime.media.status_is_error = true;
+                            } else {
+                                self.handle_stream_failure(other.user_message());
+                            }
                         }
                     }
                     dirty = true;
@@ -807,15 +821,7 @@ impl UnifiedBarState {
                             self.runtime.media.queue.enqueue(t);
                         }
                         self.spawn_thumbs_fetch(urls, None);
-                        // Immediately kick off head preload for `Up Next[0]` so Next is instant!
-                        if let Some(next_tr) = self.runtime.media.queue.peek_next()
-                            && next_tr.source == TrackSource::YouTube
-                        {
-                            let next_url = next_tr.reference.clone();
-                            let pref_tier = self.runtime.media.preferred_tier;
-                            self.runtime.media.next_preloaded_for = Some(next_url.clone());
-                            crate::media::ytdlp::preload_youtube_stream(next_url, pref_tier);
-                        }
+                        self.maybe_preload_next_and_radio();
                         if self.runtime.media.play_next_on_radio {
                             self.runtime.media.play_next_on_radio = false;
                             self.runtime.media.status_banner = None;
@@ -928,11 +934,14 @@ impl UnifiedBarState {
     }
 
     pub(super) fn play_track(&mut self, tr: crate::media::TrackInfo) {
+        crate::media::ytdlp::cancel_preloads_except(&tr.reference);
+        self.media_playback_started_at = None;
         let mode = self.effective_motion_mode();
         let prev_key = self.runtime.media.current_track_ref.clone();
         self.runtime.media.play_gen = self.runtime.media.play_gen.wrapping_add(1);
         self.runtime.media.pending_retry = None;
         self.runtime.media.retry_count = 0;
+        self.runtime.media.radio_fetching = false;
         self.runtime.media.midsong_retries = 0;
         self.runtime.media.resume_pos_sec = 0.0;
         // CRITICAL FIX: always clear `stream_ok_since` on new track so startup failures never
@@ -943,7 +952,6 @@ impl UnifiedBarState {
         self.runtime.media.next_ready_cached = false;
         self.runtime.media.status_banner = None;
         self.runtime.media.status_is_error = false;
-        self.runtime.media.next_preloaded_for = None;
         self.runtime.media.more_menu_open = false;
         self.runtime.media.ambient_color = None;
         self.runtime.media.anim.ambient_target = None;
@@ -967,6 +975,7 @@ impl UnifiedBarState {
             let pref_tier = self.runtime.media.preferred_tier;
             self.play_online_track_ex(tr, play_gen, pref_tier, false, 0.0);
         } else {
+            self.media_stream_cancel.store(true, std::sync::atomic::Ordering::Release);
             self.media_stream_req.cancel_all();
             self.runtime.media.resolving_track = false;
             self.play_local_track(tr);
@@ -981,8 +990,12 @@ impl UnifiedBarState {
         force_refresh: bool,
         resume_pos_sec: f64,
     ) {
+        self.media_stream_cancel.store(true, std::sync::atomic::Ordering::Release);
+        self.media_stream_cancel = Default::default();
+        let cancel = self.media_stream_cancel.clone();
+        self.media_playback_started_at = Some(Instant::now());
         let token = self.media_stream_req.begin();
-        self.local_player.stop();
+        self.local_player.detach_source();
         self.runtime.media.resolving_track = true;
         self.runtime.media.local_active = true;
         let mode = self.effective_motion_mode();
@@ -1013,9 +1026,15 @@ impl UnifiedBarState {
             .name("winbar-v3-ytdlp-stream".to_owned())
             .spawn(move || {
                 let outcome =
-                    match crate::media::ytdlp::resolve_audio_stream_tier(&url, tier, force_refresh)
+                    (|| match crate::media::ytdlp::resolve_audio_stream_cancellable(&url, tier, force_refresh, &cancel)
                     {
                         ServiceOutcome::Success(res) => {
+                            if cancel.load(std::sync::atomic::Ordering::Acquire) { return ServiceOutcome::Cancelled; }
+                            if let Some(source) = crate::media::ytdlp::take_prepared_source(&url, tier, &res) {
+                                return ServiceOutcome::Success((res, source));
+                            }
+                            let open_started = Instant::now();
+                            let buffered = crate::media::stream_proxy::is_head_cached(&url);
                             // Prefer local WinHTTP range-cache proxy (forwards exact yt_dlp headers,
                             // kills 0x80070005, and makes 5s->20s seeks < 1 ms on cached blocks!).
                             // Open immediately without blocking on a full 256 KB head block; the proxy
@@ -1023,13 +1042,14 @@ impl UnifiedBarState {
                             let target_url =
                                 crate::media::stream_proxy::register_stream(&url, &res)
                                     .unwrap_or_else(|| res.stream_url.clone());
-                            match MediaFoundationPlayer::open_stream_source(&target_url) {
+                            match MediaFoundationPlayer::open_stream_source(&target_url, &cancel) {
                                 ServiceOutcome::Success(source) => {
+                                    tracing::info!(buffered, elapsed_ms = open_started.elapsed().as_millis(), "YouTube media source opened");
                                     ServiceOutcome::Success((res, source))
                                 }
-                                _ if target_url != res.stream_url => {
+                                _ if target_url != res.stream_url && !cancel.load(std::sync::atomic::Ordering::Acquire) => {
                                     // Graceful fallback to direct HTTPS if loopback open fails.
-                                    match MediaFoundationPlayer::open_stream_source(&res.stream_url)
+                                    match MediaFoundationPlayer::open_stream_source(&res.stream_url, &cancel)
                                     {
                                         ServiceOutcome::Success(source) => {
                                             ServiceOutcome::Success((res, source))
@@ -1064,7 +1084,8 @@ impl UnifiedBarState {
                             code: None,
                             message: other.user_message(),
                         },
-                    };
+                    })();
+                if cancel.load(std::sync::atomic::Ordering::Acquire) { return; }
                 let _ = tx.try_send(MediaAsyncEvent::OnlineStream {
                     token,
                     play_gen,
@@ -1091,7 +1112,7 @@ impl UnifiedBarState {
         }
     }
 
-    pub(super) fn tick_media_timers(&mut self) -> bool {
+    pub(super) fn tick_media_timers(&mut self) -> (bool, bool) {
         let mut dirty = false;
         // 1. Check scheduled startup retry / mid-song reconnect deadline.
         if let Some((due, tr, tier, force)) = self.runtime.media.pending_retry.clone()
@@ -1119,18 +1140,33 @@ impl UnifiedBarState {
             dirty = true;
         }
 
-        if self.runtime.media.local_active && !self.runtime.media.resolving_track {
-            self.sync_local_player_snapshot();
-            dirty = true;
+        let popup_open = self.popups.active_widget() == Some("media");
+        let poll_interval = if popup_open { 500 } else { 1500 };
+        if self.runtime.media.local_active && !self.runtime.media.resolving_track
+            && self.media_last_poll.is_none_or(|last| last.elapsed().as_millis() >= poll_interval)
+        {
+            let (bar_dirty, popup_dirty) = self.sync_local_player_snapshot();
+            return (dirty || bar_dirty, dirty || popup_dirty);
         }
-        dirty
+        (dirty, dirty)
     }
 
-    pub(super) fn sync_local_player_snapshot(&mut self) {
+    fn sync_local_player_snapshot(&mut self) -> (bool, bool) {
         if !self.runtime.media.local_active || self.runtime.media.resolving_track {
-            return;
+            return (false, false);
         }
+        self.media_last_poll = Some(Instant::now());
+        let popup_open = self.popups.active_widget() == Some("media");
         let st = self.local_player.status();
+        let previous = &self.runtime.media.snapshot;
+        let mut bar_dirty = previous.is_playing != st.is_playing || previous.is_loading != st.is_buffering;
+        let mut popup_dirty = popup_open && ((previous.position_sec - st.position_sec).abs() >= 0.1
+            || (st.duration_sec > 0.0 && previous.duration_sec != st.duration_sec));
+        if st.is_playing && st.position_sec > self.runtime.media.resume_pos_sec
+            && let Some(started) = self.media_playback_started_at.take()
+        {
+            tracing::info!(elapsed_ms = started.elapsed().as_millis(), position_sec = st.position_sec, "YouTube playback advancing");
+        }
         self.runtime.media.snapshot.is_playing = st.is_playing;
         self.runtime.media.snapshot.is_loading = st.is_buffering;
         self.runtime.media.is_buffering = st.is_buffering;
@@ -1140,10 +1176,12 @@ impl UnifiedBarState {
         if st.duration_sec > 0.0 {
             self.runtime.media.snapshot.duration_sec = st.duration_sec;
         }
-        if let Some(ref cur_ref) = self.runtime.media.current_track_ref
+        if popup_open && let Some(ref cur_ref) = self.runtime.media.current_track_ref
             && self.runtime.media.snapshot.source == TrackSource::YouTube
         {
-            self.runtime.media.buffered_ratio = crate::media::stream_proxy::buffered_ratio(cur_ref);
+            let buffered = crate::media::stream_proxy::buffered_ratio(cur_ref);
+            popup_dirty |= (self.runtime.media.buffered_ratio - buffered).abs() > 0.005;
+            self.runtime.media.buffered_ratio = buffered;
         }
 
         // Track forward progress to reset consecutive skips & drive byte-aware stall watchdog.
@@ -1154,7 +1192,21 @@ impl UnifiedBarState {
                 self.runtime.media.consecutive_skips = 0;
             }
         }
-        self.maybe_preload_next_and_radio();
+        // Explicit track/queue changes can prefetch immediately. This tick only retries
+        // failures and allows radio to start once playback has stabilized.
+        let prefetch_interval = if self.runtime.media.next_ready_cached
+            && (self.runtime.media.radio_fetching
+                || self.runtime.media.queue.remaining_after_current() > RADIO_PREFETCH_THRESHOLD)
+        {
+            15
+        } else {
+            3
+        };
+        if self.media_last_prefetch_check.is_none_or(|last| last.elapsed().as_secs() >= prefetch_interval) {
+            let ready = self.runtime.media.next_ready_cached;
+            self.maybe_preload_next_and_radio();
+            popup_dirty |= popup_open && ready != self.runtime.media.next_ready_cached;
+        }
 
         let should_check_wd = self
             .media_last_watchdog_check
@@ -1184,10 +1236,12 @@ impl UnifiedBarState {
                     );
                     self.runtime.media.last_pos_change_at = Some(Instant::now());
                     self.handle_stream_failure("Stream stalled — reconnecting…".to_owned());
+                    bar_dirty = true;
                 }
             }
         }
         self.sync_media_spin_timer();
+        (bar_dirty, popup_dirty || bar_dirty)
     }
 
     pub(super) fn render_media_popup(&mut self) -> Result<()> {
@@ -1510,6 +1564,11 @@ impl UnifiedBarState {
                 };
                 let _ = self.render_media_popup();
             }
+            MediaAction::RetryYtdlp => {
+                crate::media::ytdlp::retry_ytdlp_init();
+                crate::media::ytdlp::start_ytdlp_init();
+                let _ = self.render_media_popup();
+            }
             MediaAction::RetryStream => {
                 if let Some(cur_ref) = self.runtime.media.current_track_ref.clone()
                     && let Some(tr) = self
@@ -1652,11 +1711,13 @@ impl UnifiedBarState {
             }
             MediaAction::ToggleShuffle => {
                 self.runtime.media.queue.shuffle = !self.runtime.media.queue.shuffle;
+                self.maybe_preload_next_and_radio();
                 self.persist_media_prefs();
                 let _ = self.render_media_popup();
             }
             MediaAction::CycleRepeat => {
                 self.runtime.media.queue.repeat = self.runtime.media.queue.repeat.cycle();
+                self.maybe_preload_next_and_radio();
                 self.persist_media_prefs();
                 let _ = self.render_media_popup();
             }
@@ -1692,7 +1753,8 @@ impl UnifiedBarState {
                         self.runtime.media.snapshot.app_id, self.runtime.media.snapshot.title
                     ));
                 }
-                self.media_stream_req.cancel_all();
+                self.media_stream_cancel.store(true, std::sync::atomic::Ordering::Release);
+            self.media_stream_req.cancel_all();
                 self.runtime.media.pending_retry = None;
                 self.runtime.media.resolving_track = false;
                 self.runtime.media.is_buffering = false;
@@ -1705,6 +1767,7 @@ impl UnifiedBarState {
                 self.runtime.media.ambient_color = None;
                 self.media_bar_sub_hover = None;
                 self.runtime.media.anim.bar_sub_hover = None;
+                crate::media::ytdlp::cancel_preloads_except("");
                 if self.runtime.media.local_active {
                     self.local_player.stop();
                     self.runtime.media.local_active = false;
@@ -1738,6 +1801,7 @@ impl UnifiedBarState {
             MediaAction::RemoveQueueIndex(idx) => {
                 if Some(idx) != self.runtime.media.queue.current_index() {
                     self.runtime.media.queue.remove(idx);
+                    self.maybe_preload_next_and_radio();
                     let _ = self.render_media_popup();
                 }
             }
@@ -1784,12 +1848,10 @@ impl UnifiedBarState {
             }
             MediaAction::QueueOnlineIndex(idx) => {
                 if let Some(tr) = self.runtime.media.online_results.get(idx).cloned() {
-                    let url = tr.reference.clone();
                     let tref = tr.reference.clone();
-                    let pref_tier = self.runtime.media.preferred_tier;
                     self.runtime.media.pinned_refs.insert(tref.clone());
                     self.runtime.media.queue.insert_next(tr);
-                    crate::media::ytdlp::preload_youtube_stream(url, pref_tier);
+                    self.maybe_preload_next_and_radio();
                     self.runtime.media.anim.mark_queued_flash(tref);
                     self.sync_media_spin_timer();
                     let _ = self.render_media_popup();
@@ -1811,19 +1873,12 @@ impl UnifiedBarState {
             }
             MediaAction::PlayHistoryIndex(idx) => {
                 if let Some(tr) = self.runtime.media.history.get(idx).cloned() {
-                    let seed_url = tr.reference.clone();
-                    let is_yt = tr.source == TrackSource::YouTube;
                     self.runtime.media.pinned_refs.clear();
                     self.runtime
                         .media
                         .queue
                         .set_items(vec![tr.clone()], Some(0));
                     self.play_track(tr);
-                    // Immediately populate related recommendations so Next plays a matching song!
-                    if is_yt {
-                        self.runtime.media.radio_fetching = false;
-                        self.spawn_radio_fetch(seed_url);
-                    }
                     let _ = self.render_bar();
                     let _ = self.render_media_popup();
                 }
@@ -1847,9 +1902,8 @@ impl UnifiedBarState {
             }
             MediaAction::PlayOnlineIndex(idx) => {
                 if let Some(tr) = self.runtime.media.online_results.get(idx).cloned() {
-                    let seed_url = tr.reference.clone();
                     self.runtime.media.pinned_refs.clear();
-                    // Set queue to ONLY the selected song and immediately build its Related Radio Mix!
+                    // Set queue to ONLY the selected song.
                     self.runtime
                         .media
                         .queue
@@ -1860,7 +1914,6 @@ impl UnifiedBarState {
                     self.runtime.media.online_status = None;
                     self.play_track(tr);
                     self.runtime.media.radio_fetching = false;
-                    self.spawn_radio_fetch(seed_url);
                     let _ = self.render_bar();
                     let _ = self.render_media_popup();
                 }

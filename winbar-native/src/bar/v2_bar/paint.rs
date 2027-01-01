@@ -304,51 +304,59 @@ impl UnifiedBarState {
         let blur_rgb = (glass.tint.r, glass.tint.g, glass.tint.b);
         // Vibrant Composition `HostBackdropBrush` + `DWMWA_USE_HOSTBACKDROPBRUSH` owns blur+saturation.
         // Do NOT call `clear_window_blur` here — `ACCENT_DISABLED` kills `HostBackdropBrush` on Win11 26H2!
-        match geom.style {
-            BarStyle::Docked => {
-                crate::render::win32_blur::apply_window_corner_preference(self.bar_hwnd, 4.0);
-                crate::render::win32_blur::apply_window_region_rects(self.bar_hwnd, &[]);
-                self.host.set_backdrop_regions(&[])?;
-            }
-            BarStyle::Floating => {
-                crate::render::win32_blur::apply_window_corner_preference(self.bar_hwnd, 0.0);
-                crate::render::win32_blur::apply_window_region_rects(self.bar_hwnd, &[]);
-                let r = Rect::new(
-                    geom.bar_bounds.x,
-                    geom.bar_bounds.y + top_pad,
-                    geom.bar_bounds.w,
-                    geom.bar_bounds.h,
-                );
-                let rad = pill_radius_for(r.h);
-                let regs = [(
-                    r.x * scale,
-                    r.y * scale,
-                    r.w * scale,
-                    r.h * scale,
-                    rad * scale,
-                )];
-                self.host.set_backdrop_regions(&regs)?;
-            }
-            BarStyle::Islands => {
-                crate::render::win32_blur::apply_window_corner_preference(self.bar_hwnd, 0.0);
-                crate::render::win32_blur::apply_window_region_rects(self.bar_hwnd, &[]);
-                let mut regions = Vec::with_capacity(3);
-                for isl in [geom.left_island, geom.center_island, geom.right_island]
-                    .into_iter()
-                    .flatten()
-                {
-                    let r = Rect::new(isl.x, isl.y + top_pad, isl.w, isl.h);
+        let backdrop_key = (style, [
+            self.screen_w.to_bits(), self.bar_height.to_bits(), left_w.to_bits(),
+            center_w.to_bits(), right_w.to_bits(), top_pad.to_bits(), dpi,
+            cfg_radius as u32, cfg_corner_style as u32,
+        ]);
+        if self.backdrop_key != Some(backdrop_key) {
+            match geom.style {
+                BarStyle::Docked => {
+                    crate::render::win32_blur::apply_window_corner_preference(self.bar_hwnd, 4.0);
+                    crate::render::win32_blur::apply_window_region_rects(self.bar_hwnd, &[]);
+                    self.host.set_backdrop_regions(&[])?;
+                }
+                BarStyle::Floating => {
+                    crate::render::win32_blur::apply_window_corner_preference(self.bar_hwnd, 0.0);
+                    crate::render::win32_blur::apply_window_region_rects(self.bar_hwnd, &[]);
+                    let r = Rect::new(
+                        geom.bar_bounds.x,
+                        geom.bar_bounds.y + top_pad,
+                        geom.bar_bounds.w,
+                        geom.bar_bounds.h,
+                    );
                     let rad = pill_radius_for(r.h);
-                    regions.push((
+                    let regs = [(
                         r.x * scale,
                         r.y * scale,
                         r.w * scale,
                         r.h * scale,
                         rad * scale,
-                    ));
+                    )];
+                    self.host.set_backdrop_regions(&regs)?;
                 }
-                self.host.set_backdrop_regions(&regions)?;
+                BarStyle::Islands => {
+                    crate::render::win32_blur::apply_window_corner_preference(self.bar_hwnd, 0.0);
+                    crate::render::win32_blur::apply_window_region_rects(self.bar_hwnd, &[]);
+                    let mut regions = Vec::with_capacity(3);
+                    for isl in [geom.left_island, geom.center_island, geom.right_island]
+                        .into_iter()
+                        .flatten()
+                    {
+                        let r = Rect::new(isl.x, isl.y + top_pad, isl.w, isl.h);
+                        let rad = pill_radius_for(r.h);
+                        regions.push((
+                            r.x * scale,
+                            r.y * scale,
+                            r.w * scale,
+                            r.h * scale,
+                            rad * scale,
+                        ));
+                    }
+                    self.host.set_backdrop_regions(&regions)?;
+                }
             }
+            self.backdrop_key = Some(backdrop_key);
         }
         let hovered = self.hovered;
         let active_wid = self.popups.active_widget().map(str::to_owned);
@@ -452,6 +460,8 @@ impl UnifiedBarState {
         let media_wheel_pulse = self.runtime.media.anim.wheel_pulse;
         let media_marquee_elapsed = self.runtime.media.anim.marquee_bar_elapsed;
         let media_scroll_title = self.runtime.config().media_scroll_title;
+        let mut media_wave = None;
+        let mut media_bar_marquee = None;
         let mut hits = Vec::new();
         let mut media_sub_hits: Vec<(MediaAction, Rect)> = Vec::new();
 
@@ -561,7 +571,7 @@ impl UnifiedBarState {
                 }
             }
 
-            let draw_item = |dc: &ID2D1DeviceContext,
+            let mut draw_item = |dc: &ID2D1DeviceContext,
                              text: &mut TextRenderer,
                              wid: &'static str,
                              rect: Rect,
@@ -1248,6 +1258,9 @@ impl UnifiedBarState {
                                     centered: false,
                                 };
                                 let full_w = text.measure_width(&media_title_owned, style_t);
+                                if media_scroll_title && full_w > avail_w + 4.0 && ht < 0.25 {
+                                    media_bar_marquee = Some(full_w - avail_w + 10.0);
+                                }
                                 let fade_stops = [
                                     windows::Win32::Graphics::Direct2D::Common::D2D1_GRADIENT_STOP {
                                         position: 0.0,
@@ -1385,16 +1398,8 @@ impl UnifiedBarState {
                                 let alpha = (wave_vis * if is_playing { 242.0 } else { 145.0 })
                                     .round()
                                     .clamp(0.0, 255.0) as u8;
-                                let wave_b = make_brush(
-                                    dc,
-                                    Rgba::new(tint.r, tint.g, tint.b, alpha),
-                                )?;
-                                for (i, &lv) in media_pill_waves.iter().enumerate() {
-                                    let bh = (13.0 * lv * (0.65 + 0.35 * wave_vis)).max(2.6);
-                                    let bx = wave_x0 + i as f32 * 4.0;
-                                    let by = cy - bh * 0.5;
-                                    fill_rr(dc, Rect::new(bx, by, 2.4, bh), 1.2, &wave_b);
-                                }
+                                media_wave = Some((wave_x0, cy, scale, wave_vis,
+                                    Rgba::new(tint.r, tint.g, tint.b, alpha)));
                             }
 
                             // ── Transport controls (Prev · Tinted Play/Pause · Next · ×) crossfade in on hover ──
@@ -3156,8 +3161,12 @@ impl UnifiedBarState {
             let _ = self.recover_gpu_if_lost(&err);
             return Err(err);
         }
+        self.media_wave = media_wave;
+        self.media_bar_marquee = media_bar_marquee;
+        self.host.update_media_wave(media_wave, media_pill_waves)?;
         self.hits = hits;
         self.media_bar_sub_hits = media_sub_hits;
+        self.sync_media_spin_timer();
         Ok(())
     }
 

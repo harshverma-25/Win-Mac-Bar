@@ -257,18 +257,26 @@ pub fn run_winbar(data_dir: std::path::PathBuf, opts: WinBarOptions) -> Result<i
         bg_pool: crate::services::executor::BoundedExecutor::new("winbar-v3-bg", 3, 32),
         media_hits: Vec::new(),
         media_hovered: None,
+        ytdlp_status: crate::media::ytdlp::YtdlpStatus::Idle,
         media_cursor: crate::ui::CursorKind::Arrow,
         media_dragging: None,
         media_bar_sub_hits: Vec::new(),
         media_bar_sub_hover: None,
         media_spin_active: false,
-        media_spin_last: None,
+        media_ambient_last: None,
+        media_wave: None,
+        media_bar_marquee: None,
+        media_last_poll: None,
+        media_last_prefetch_check: None,
+        backdrop_key: None,
         media_tx,
         media_rx,
         media_edit_hwnd: None,
         media_search_req: crate::services::RequestTracker::default(),
         media_suggest_req: crate::services::RequestTracker::default(),
         media_stream_req: crate::services::RequestTracker::default(),
+        media_playback_started_at: None,
+        media_stream_cancel: Default::default(),
         media_volume_save_pending: false,
         media_last_watchdog_check: None,
         local_player: MediaFoundationPlayer::new(),
@@ -349,7 +357,6 @@ pub fn run_winbar(data_dir: std::path::PathBuf, opts: WinBarOptions) -> Result<i
     });
     st.todos = crate::widgets::todos::TodosState::load(&st.runtime.data_dir.join("todos.json"));
     st.init_media_from_config();
-    st.spawn_spot_app_index();
     // Dedicated fast MTA SMTC poller (caches session manager once, detects Brave/YouTube Shorts in <=1.5s!).
     {
         let tx = st.media_tx.clone();
@@ -628,17 +635,8 @@ pub fn run_winbar(data_dir: std::path::PathBuf, opts: WinBarOptions) -> Result<i
         // Signal explicit UI health to `--update-handover` so the updater keeps this version.
         crate::updater::apply::acknowledge_update_health();
         // Kick off yt-dlp background initialization only after the bar window is visible.
-        if !opts.safe_mode
-            && opts.smoke_close_ms.is_none()
-            && crate::media::ytdlp::find_ytdlp_exe().is_none()
-        {
-            let _ = std::thread::Builder::new()
-                .name("ytdlp-prefetch".into())
-                .spawn(|| {
-                    if let Err(err) = crate::media::ytdlp::ensure_ytdlp_exe() {
-                        tracing::warn!(error = %err, "Background yt-dlp prefetch failed");
-                    }
-                });
+        if !opts.safe_mode && opts.smoke_close_ms.is_none() {
+            crate::media::ytdlp::start_ytdlp_init();
         }
         let _ = SetWindowPos(
             hwnd,
@@ -650,7 +648,6 @@ pub fn run_winbar(data_dir: std::path::PathBuf, opts: WinBarOptions) -> Result<i
             SWP_NOACTIVATE,
         );
         let _ = SetTimer(Some(hwnd), TIMER_CLOCK, 500, None);
-        let _ = SetTimer(Some(hwnd), TIMER_YTDLP_PREWARM, 2500, None);
         let _ = windows::Win32::System::DataExchange::AddClipboardFormatListener(hwnd);
         if let Some(ms) = opts.smoke_close_ms {
             let _ = SetTimer(Some(hwnd), TIMER_SMOKE_CLOSE, ms.max(10), None);

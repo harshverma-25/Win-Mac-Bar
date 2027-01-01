@@ -4,6 +4,7 @@
 //! Automated tests perform zero network downloads, installer launches, or file replacements.
 
 pub mod apply;
+pub mod component;
 pub mod http;
 pub mod verify;
 

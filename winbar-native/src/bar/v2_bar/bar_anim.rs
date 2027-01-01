@@ -303,7 +303,7 @@ impl BarIconAnimState {
                     (self.pulse_phase + dt * (std::f32::consts::TAU / 2.2)) % std::f32::consts::TAU;
                 dirty = true;
             }
-            if charging {
+            if charging && hovered == Some("control_center") {
                 self.charge_shimmer = (self.charge_shimmer + dt * 0.42) % 1.0;
                 dirty = true;
             }
@@ -338,7 +338,9 @@ impl BarIconAnimState {
             return false;
         }
         if matches!(motion, MotionMode::Expressive)
-            && (charging || timer_running || (!charging && target_bat_pct <= 12.0))
+            && ((charging && hovered == Some("control_center"))
+                || timer_running
+                || (!charging && target_bat_pct <= 12.0))
         {
             return false;
         }
@@ -349,6 +351,17 @@ impl BarIconAnimState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plugged_in_bar_idles_until_battery_controls_are_hovered() {
+        let mut anim = BarIconAnimState::default();
+        anim.seed_battery(80);
+        assert!(anim.is_idle(MotionMode::Expressive, None, 80.0, true, false, false));
+        assert!(!anim.step_dt(0.016, MotionMode::Expressive, None, 80.0, true, false, false));
+        assert_eq!(anim.charge_shimmer, 0.0);
+        assert!(anim.step_dt(0.016, MotionMode::Expressive, Some("control_center"), 80.0, true, false, false));
+        assert!(anim.charge_shimmer > 0.0);
+    }
 
     #[test]
     fn bar_icon_hover_and_volume_pop_settle_to_idle() {

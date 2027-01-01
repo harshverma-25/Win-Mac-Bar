@@ -7,12 +7,12 @@
 
 use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use windows::Foundation::{TimeSpan, TypedEventHandler, Uri};
 use windows::Media::Core::MediaSource;
-use windows::Media::Playback::{MediaPlaybackState, MediaPlayer, MediaPlayerFailedEventArgs};
+use windows::Media::Playback::{MediaPlaybackSession, MediaPlaybackState, MediaPlayer, MediaPlayerFailedEventArgs};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator, eMultimedia, eRender};
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
@@ -30,6 +30,7 @@ pub const WM_APP_MEDIA_BACKEND_EVENT: u32 = WM_APP + 108;
 /// Asynchronous backend events posted back to the UI thread.
 #[derive(Debug, Clone)]
 pub enum MediaBackendEvent {
+    StateChanged,
     Ended,
     Failed(String),
 }
@@ -57,6 +58,7 @@ pub struct MediaFoundationPlayer {
     player: Option<MediaPlayer>,
     ended_token: Option<i64>,
     failed_token: Option<i64>,
+    state_changed_token: Option<i64>,
     volume_pct: u8,
     muted: bool,
     playback_rate: f64,
@@ -77,6 +79,7 @@ impl MediaFoundationPlayer {
             player: None,
             ended_token: None,
             failed_token: None,
+            state_changed_token: None,
             volume_pct: 85,
             muted: false,
             playback_rate: 1.0,
@@ -189,6 +192,34 @@ impl MediaFoundationPlayer {
                     self.failed_token = Some(tok);
                 }
 
+                if let Ok(session) = p.PlaybackSession() {
+                    let events = Arc::clone(&self.events);
+                    let hwnd = Arc::clone(&self.notify_hwnd);
+                    let handler = TypedEventHandler::<MediaPlaybackSession, windows::core::IInspectable>::new(
+                        move |_, _| {
+                            if let Ok(mut queue) = events.lock()
+                                && queue.len() < 16
+                                && !queue.iter().any(|event| matches!(event, MediaBackendEvent::StateChanged))
+                            {
+                                queue.push_back(MediaBackendEvent::StateChanged);
+                                let raw = hwnd.load(Ordering::Acquire);
+                                if raw != 0 {
+                                    unsafe {
+                                        let _ = PostMessageW(
+                                            Some(HWND(raw as *mut _)),
+                                            WM_APP_MEDIA_BACKEND_EVENT,
+                                            WPARAM(0),
+                                            LPARAM(0),
+                                        );
+                                    }
+                                }
+                            }
+                            Ok(())
+                        },
+                    );
+                    self.state_changed_token = session.PlaybackStateChanged(&handler).ok();
+                }
+
                 self.player = Some(p.clone());
                 ServiceOutcome::Success(p)
             }
@@ -210,8 +241,22 @@ impl MediaFoundationPlayer {
         }
     }
 
+    pub fn detach_source(&mut self) {
+        if let Some(player) = &self.player {
+            let _ = player.Pause();
+            let _ = player.SetSource(None::<&windows::Media::Playback::IMediaPlaybackSource>);
+        }
+        if let Ok(mut events) = self.events.lock() { events.clear(); }
+        self.active_track = None;
+    }
+
     pub fn stop(&mut self) {
         if let Some(p) = self.player.take() {
+            if let Some(token) = self.state_changed_token.take()
+                && let Ok(session) = p.PlaybackSession()
+            {
+                let _ = session.RemovePlaybackStateChanged(token);
+            }
             if let Some(tok) = self.ended_token.take() {
                 let _ = p.RemoveMediaEnded(tok);
             }
@@ -230,7 +275,10 @@ impl MediaFoundationPlayer {
     /// Pre-opens an HTTPS audio stream off the UI thread so fragmented YouTube DASH `m4a`
     /// (`ftypdash` / `itag=140`) transitions straight to `Buffering -> Playing` instead of
     /// silently resetting to `None`.
-    pub fn open_stream_source(stream_url: &str) -> ServiceOutcome<MediaSource> {
+    pub fn open_stream_source(
+        stream_url: &str,
+        cancel: &AtomicBool,
+    ) -> ServiceOutcome<MediaSource> {
         if !crate::media::ytdlp::is_valid_http_url(stream_url) {
             return ServiceOutcome::Unavailable("Invalid audio stream URL".to_owned());
         }
@@ -261,7 +309,19 @@ impl MediaFoundationPlayer {
                 };
             }
         };
-        if let Err(err) = op.join() {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while op.Status().is_ok_and(|status| status.0 == 0) {
+            if cancel.load(Ordering::Acquire) {
+                let _ = op.Cancel();
+                return ServiceOutcome::Cancelled;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = op.Cancel();
+                return ServiceOutcome::Timeout;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(12));
+        }
+        if let Err(err) = op.GetResults() {
             return ServiceOutcome::Failure {
                 code: Some(err.code().0),
                 message: format!("Stream open failed: {}", format_hresult(err.code().0)),

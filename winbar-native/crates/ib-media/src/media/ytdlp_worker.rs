@@ -11,7 +11,7 @@ use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Mutex, OnceLock, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -203,6 +203,7 @@ struct WorkerConn {
     stdin: ChildStdin,
     stdout_rx: mpsc::Receiver<Option<String>>,
     next_id: u64,
+    last_used: Instant,
 }
 
 struct WorkerSlot {
@@ -247,6 +248,9 @@ pub fn find_python_exe() -> Option<PathBuf> {
 }
 
 fn spawn_worker() -> std::result::Result<WorkerConn, String> {
+    if !cfg!(debug_assertions) {
+        return Err("Production uses the managed standalone yt-dlp component".to_owned());
+    }
     let py = find_python_exe().ok_or_else(|| "Python with yt_dlp not found".to_owned())?;
     let mut child = Command::new(&py)
         .args(["-u", "-c", WORKER_SCRIPT])
@@ -311,6 +315,7 @@ fn spawn_worker() -> std::result::Result<WorkerConn, String> {
         stdin,
         stdout_rx,
         next_id: 1,
+        last_used: Instant::now(),
     })
 }
 
@@ -371,6 +376,7 @@ fn call_worker(mut payload: Value) -> ServiceOutcome<Value> {
             };
         }
     };
+    conn.last_used = Instant::now();
     let Ok(val) = serde_json::from_str::<Value>(resp_line.trim()) else {
         return ServiceOutcome::Failure {
             code: None,
@@ -549,6 +555,9 @@ pub fn fetch_thumb(url: &str) -> Option<Vec<u8>> {
 
 /// Pre-spawns the warm Python `yt_dlp` worker in the background so first search/play is fast.
 pub fn prewarm() {
+    if !cfg!(debug_assertions) {
+        return;
+    }
     let _ = std::thread::Builder::new()
         .name("winbar-v3-ytdlp-prewarm".to_owned())
         .spawn(|| {
@@ -569,6 +578,18 @@ pub fn prewarm() {
                 }
             }
         });
+}
+
+/// Retires the development worker between bursts of requests without waiting on the UI thread.
+pub fn retire_idle_worker() {
+    if !cfg!(debug_assertions) { return; }
+    let Ok(mut guard) = slot().try_lock() else { return; };
+    if guard.conn.as_ref().is_some_and(|conn| conn.last_used.elapsed() >= Duration::from_secs(60)) {
+        if let Some(mut conn) = guard.conn.take() {
+            let _ = conn.child.kill();
+            std::thread::spawn(move || { let _ = conn.child.wait(); });
+        }
+    }
 }
 
 /// Cleanly terminates the warm Python `yt_dlp` worker process on app shutdown.

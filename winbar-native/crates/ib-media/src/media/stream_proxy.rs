@@ -10,11 +10,11 @@
 //! - Preloads the actual **first `768 KB` (3 × `256 KB`)** of `Up Next[0]` so Next plays instantly.
 //! - Exposes `buffered_ratio(video_url)` and `is_head_cached(video_url)` directly to the UI!
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -45,6 +45,8 @@ fn chunk_retry_backoff_ms(attempt: usize) -> u64 {
 
 struct WinHttpHandle(*mut core::ffi::c_void);
 unsafe impl Send for WinHttpHandle {}
+// WinHTTP supports concurrent requests sharing one synchronous session.
+unsafe impl Sync for WinHttpHandle {}
 
 impl WinHttpHandle {
     fn is_valid(&self) -> bool {
@@ -127,11 +129,25 @@ impl BlockCache {
     }
 }
 
+#[derive(Default)]
+struct BlockFlight {
+    state: Mutex<BlockProgress>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct BlockProgress {
+    prefix: Vec<u8>,
+    total: Option<u64>,
+    result: Option<Arc<[u8]>>,
+    finished: bool,
+}
+
 struct ProxyState {
     streams: HashMap<u64, RegisteredStream>,
     by_video_url: HashMap<String, u64>,
     blocks: BlockCache,
-    in_flight: HashSet<(u64, u64)>,
+    in_flight: HashMap<(u64, u64), Arc<BlockFlight>>,
     shutdown: AtomicBool,
 }
 
@@ -161,7 +177,7 @@ fn ensure_proxy() -> Option<Arc<ProxyHandle>> {
         streams: HashMap::new(),
         by_video_url: HashMap::new(),
         blocks: BlockCache::new(MAX_CACHED_BLOCKS),
-        in_flight: HashSet::new(),
+        in_flight: HashMap::new(),
         shutdown: AtomicBool::new(false),
     }));
     let handle = Arc::new(ProxyHandle {
@@ -217,17 +233,12 @@ fn ensure_proxy() -> Option<Arc<ProxyHandle>> {
 pub fn register_stream(video_url: &str, res: &ResolvedStream) -> Option<String> {
     let proxy = ensure_proxy()?;
     let mut st = proxy.state.lock().ok()?;
-    if let Some(&existing_tok) = st.by_video_url.get(video_url)
+    if let Some(&existing_tok) = st.by_video_url.get(&crate::media::ytdlp::stream_identity(video_url))
         && let Some(entry) = st.streams.get_mut(&existing_tok)
+        && entry.remote_url == res.stream_url
         && entry.registered_at.elapsed() < Duration::from_secs(25 * 60)
     {
-        if entry.remote_url != res.stream_url {
-            entry.remote_url = res.stream_url.clone();
-            entry.headers = res.http_headers.clone();
-            entry.content_length = res.content_length;
-            entry.mime_type = res.mime_type.clone();
-            st.blocks.evict_token(existing_tok);
-        }
+        entry.last_bytes_at = Some(Instant::now());
         return Some(format!("http://127.0.0.1:{}/s/{existing_tok}", proxy.port));
     }
 
@@ -253,15 +264,17 @@ pub fn register_stream(video_url: &str, res: &ResolvedStream) -> Option<String> 
             .map(|(k, v)| (k, v.video_url.clone()))
     {
         st.streams.remove(&oldest_tok);
-        st.by_video_url.remove(&oldest_url);
+        if st.by_video_url.get(&oldest_url) == Some(&oldest_tok) {
+            st.by_video_url.remove(&oldest_url);
+        }
         st.blocks.evict_token(oldest_tok);
     }
 
-    st.by_video_url.insert(video_url.to_owned(), tok);
+    st.by_video_url.insert(crate::media::ytdlp::stream_identity(video_url), tok);
     st.streams.insert(
         tok,
         RegisteredStream {
-            video_url: video_url.to_owned(),
+            video_url: crate::media::ytdlp::stream_identity(video_url),
             remote_url: res.stream_url.clone(),
             headers: res.http_headers.clone(),
             content_length: res.content_length,
@@ -274,61 +287,20 @@ pub fn register_stream(video_url: &str, res: &ResolvedStream) -> Option<String> 
 }
 
 /// Preloads the **actual starting audio bytes** (`first 768 KB` = 3 × `256 KB`) into RAM cache.
-pub fn preload_head_bytes(video_url: &str, res: &ResolvedStream) -> bool {
-    let Some(proxy) = ensure_proxy() else {
-        return false;
-    };
-    let Some(_) = register_stream(video_url, res) else {
-        return false;
-    };
-    let tok = match proxy
-        .state
-        .lock()
-        .ok()
-        .and_then(|s| s.by_video_url.get(video_url).copied())
-    {
-        Some(t) => t,
-        None => return false,
-    };
-    let mut fetched_any = false;
-    for blk in 0..HEAD_PRELOAD_BLOCKS {
-        let already = proxy
-            .state
-            .lock()
-            .ok()
-            .is_some_and(|s| s.blocks.has_block(tok, blk));
-        if already {
-            fetched_any = true;
-            continue;
-        }
-        let Some((remote, headers, known_len)) = proxy.state.lock().ok().and_then(|s| {
-            let e = s.streams.get(&tok)?;
-            Some((e.remote_url.clone(), e.headers.clone(), e.content_length))
-        }) else {
-            break;
-        };
-        let start = blk * BLOCK_SIZE as u64;
-        if let Some(len) = known_len
-            && start >= len
-        {
-            break;
-        }
-        if let Some((data, total_opt)) = fetch_block_winhttp(&remote, &headers, start) {
-            if let Ok(mut s) = proxy.state.lock() {
-                if let Some(total) = total_opt
-                    && let Some(e) = s.streams.get_mut(&tok)
-                    && e.content_length.is_none()
-                {
-                    e.content_length = Some(total);
-                }
-                s.blocks.insert(tok, blk, Arc::from(data));
-            }
-            fetched_any = true;
-        } else {
-            break;
-        }
+pub fn preload_head_cancellable(video_url: &str, res: &ResolvedStream, cancel: &AtomicBool) -> bool {
+    if cancel.load(Ordering::Acquire) { return false; }
+    let Some(proxy) = ensure_proxy() else { return false };
+    if register_stream(video_url, res).is_none() { return false; }
+    let Some(token) = proxy.state.lock().ok().and_then(|state| state.by_video_url.get(&crate::media::ytdlp::stream_identity(video_url)).copied())
+    else { return false };
+    let mut ready = false;
+    for index in 0..HEAD_PRELOAD_BLOCKS {
+        if cancel.load(Ordering::Acquire) { break; }
+        let Some(block) = request_block(&proxy.state, token, index, false) else { break };
+        if block.complete(Some(cancel)).is_none() { break; }
+        ready = true;
     }
-    fetched_any
+    ready
 }
 
 /// Returns `true` when at least block 0 (`256 KB` header + start audio) is already cached in RAM.
@@ -342,64 +314,10 @@ pub fn is_head_cached(video_url: &str) -> bool {
     let Ok(s) = proxy.state.lock() else {
         return false;
     };
-    let Some(&tok) = s.by_video_url.get(video_url) else {
+    let Some(&tok) = s.by_video_url.get(&crate::media::ytdlp::stream_identity(video_url)) else {
         return false;
     };
     s.blocks.has_block(tok, 0)
-}
-
-/// Ensures block 0 (`256 KB`) of a registered stream is buffered in RAM before MF starts playing.
-#[allow(dead_code)]
-pub fn ensure_head_buffered(video_url: &str) -> bool {
-    let (proxy_state, tok, remote, headers, known_len) = {
-        let Ok(guard) = proxy_slot().lock() else {
-            return false;
-        };
-        let Some(ref proxy) = *guard else {
-            return false;
-        };
-        let Ok(s) = proxy.state.lock() else {
-            return false;
-        };
-        let Some(&tok) = s.by_video_url.get(video_url) else {
-            return false;
-        };
-        if s.blocks.has_block(tok, 0) {
-            return true;
-        }
-        let Some(e) = s.streams.get(&tok) else {
-            return false;
-        };
-        (
-            Arc::clone(&proxy.state),
-            tok,
-            e.remote_url.clone(),
-            e.headers.clone(),
-            e.content_length,
-        )
-    };
-    if let Some(len) = known_len
-        && len == 0
-    {
-        return false;
-    }
-    if let Some((data, total_opt)) = fetch_block_winhttp(&remote, &headers, 0) {
-        if let Ok(mut s) = proxy_state.lock() {
-            if let Some(total) = total_opt
-                && let Some(e) = s.streams.get_mut(&tok)
-                && e.content_length.is_none()
-            {
-                e.content_length = Some(total);
-            }
-            if let Some(e) = s.streams.get_mut(&tok) {
-                e.last_bytes_at = Some(Instant::now());
-            }
-            s.blocks.insert(tok, 0, Arc::from(data));
-        }
-        spawn_read_ahead(&proxy_state, tok, 1);
-        return true;
-    }
-    false
 }
 
 /// Returns how recently bytes were downloaded for `video_url` (used by the smart stall watchdog).
@@ -407,83 +325,90 @@ pub fn last_byte_activity(video_url: &str) -> Option<Instant> {
     let guard = proxy_slot().lock().ok()?;
     let proxy = guard.as_ref()?;
     let s = proxy.state.lock().ok()?;
-    let &tok = s.by_video_url.get(video_url)?;
+    let &tok = s.by_video_url.get(&crate::media::ytdlp::stream_identity(video_url))?;
     s.streams.get(&tok)?.last_bytes_at
 }
 
-type ReadAheadJob = (u64, String, Vec<(String, String)>);
+enum BlockRead {
+    Cached(Arc<[u8]>),
+    Pending(Arc<BlockFlight>),
+}
 
-/// Non-blocking background read-ahead for blocks `start_blk..start_blk + READ_AHEAD_BLOCKS`.
-fn spawn_read_ahead(state: &Arc<Mutex<ProxyState>>, tok: u64, start_blk: u64) {
-    let to_fetch: Vec<ReadAheadJob> = {
-        let Ok(mut s) = state.lock() else {
-            return;
-        };
-        if s.shutdown.load(Ordering::Acquire) {
-            return;
+impl BlockRead {
+    fn complete(self, cancel: Option<&AtomicBool>) -> Option<Arc<[u8]>> {
+        match self {
+            Self::Cached(bytes) => Some(bytes),
+            Self::Pending(flight) => {
+                let mut progress = flight.state.lock().ok()?;
+                while !progress.finished {
+                    if let Some(cancel) = cancel {
+                        if cancel.load(Ordering::Acquire) {
+                            return None;
+                        }
+                        progress = flight.changed.wait_timeout(progress, Duration::from_millis(50)).ok()?.0;
+                    } else {
+                        progress = flight.changed.wait(progress).ok()?;
+                    }
+                }
+                progress.result.clone()
+            }
         }
-        let Some((remote, headers, total_opt)) = s
-            .streams
-            .get(&tok)
-            .map(|e| (e.remote_url.clone(), e.headers.clone(), e.content_length))
-        else {
-            return;
-        };
-        let mut jobs = Vec::new();
-        for blk in start_blk..start_blk.saturating_add(READ_AHEAD_BLOCKS) {
-            if let Some(total) = total_opt
-                && blk * BLOCK_SIZE as u64 >= total
-            {
-                break;
-            }
-            if s.blocks.has_block(tok, blk) || s.in_flight.contains(&(tok, blk)) {
-                continue;
-            }
-            if s.in_flight.len() >= 6 {
-                break;
-            }
-            s.in_flight.insert((tok, blk));
-            jobs.push((blk, remote.clone(), headers.clone()));
-        }
-        jobs
-    };
-
-    if to_fetch.is_empty() {
-        return;
     }
-    let st_c = Arc::clone(state);
-    let _ = thread::Builder::new()
-        .name("winbar-v3-readahead".to_owned())
-        .spawn(move || {
-            for (blk, remote, headers) in to_fetch {
-                let stop = st_c
-                    .lock()
-                    .map(|s| s.shutdown.load(Ordering::Acquire))
-                    .unwrap_or(true);
-                if stop {
-                    if let Ok(mut s) = st_c.lock() {
-                        s.in_flight.remove(&(tok, blk));
-                    }
-                    continue;
-                }
-                let fetched = fetch_block_winhttp(&remote, &headers, blk * BLOCK_SIZE as u64);
-                if let Ok(mut s) = st_c.lock() {
-                    s.in_flight.remove(&(tok, blk));
-                    if let Some((data, total_opt)) = fetched {
-                        if let Some(total) = total_opt
-                            && let Some(e) = s.streams.get_mut(&tok)
-                            && e.content_length.is_none()
-                        {
-                            e.content_length = Some(total);
-                        }
-                        if let Some(e) = s.streams.get_mut(&tok) {
-                            e.last_bytes_at = Some(Instant::now());
-                        }
-                        s.blocks.insert(tok, blk, Arc::from(data));
-                    }
-                }
+}
+
+fn request_block(state: &Arc<Mutex<ProxyState>>, token: u64, index: u64, speculative: bool) -> Option<BlockRead> {
+    let mut slot = state.lock().ok()?;
+    if slot.shutdown.load(Ordering::Acquire) { return None; }
+    if let Some(bytes) = slot.blocks.get(token, index) { return Some(BlockRead::Cached(bytes)); }
+    let key = (token, index);
+    if let Some(flight) = slot.in_flight.get(&key) { return Some(BlockRead::Pending(flight.clone())); }
+    if speculative && slot.in_flight.len() >= 6 { return None; }
+
+    let stream = slot.streams.get(&token)?;
+    let start = index.checked_mul(BLOCK_SIZE as u64)?;
+    if stream.content_length.is_some_and(|total| start >= total) { return None; }
+    let remote = stream.remote_url.clone();
+    let headers = stream.headers.clone();
+    let flight = Arc::new(BlockFlight::default());
+    slot.in_flight.insert(key, flight.clone());
+    let worker_state = state.clone();
+    let progress = flight.clone();
+    let worker = thread::Builder::new().name("winbar-v3-stream-block".into()).spawn(move || {
+        let fetched = fetch_block_winhttp(&remote, &headers, start, |total, chunk| {
+            if index == 0 && let Ok(mut current) = progress.state.lock() {
+                current.total = total;
+                current.prefix.extend_from_slice(chunk);
+                progress.changed.notify_all();
             }
         });
+        let (result, total) = fetched.map_or((None, None), |(bytes, total)| (Some(Arc::<[u8]>::from(bytes)), total));
+        if let Ok(mut slot) = worker_state.lock() {
+            if let Some(stream) = slot.streams.get_mut(&token) {
+                if total.is_some() { stream.content_length = total; }
+                if result.is_some() { stream.last_bytes_at = Some(Instant::now()); }
+                if let Some(bytes) = &result { slot.blocks.insert(token, index, bytes.clone()); }
+            }
+            if let Ok(mut current) = progress.state.lock() {
+                current.total = total.or(current.total);
+                current.result = result;
+                current.prefix = Vec::new();
+                current.finished = true;
+                progress.changed.notify_all();
+            }
+            slot.in_flight.remove(&key);
+        }
+    });
+    if worker.is_err() {
+        slot.in_flight.remove(&key);
+        return None;
+    }
+    Some(BlockRead::Pending(flight))
+}
+
+fn spawn_read_ahead(state: &Arc<Mutex<ProxyState>>, token: u64, start: u64) {
+    for index in start..start.saturating_add(READ_AHEAD_BLOCKS) {
+        let _ = request_block(state, token, index, true);
+    }
 }
 
 /// Returns buffered ratio (`0.0..=1.0`) for the seek bar's cached-range indicator.
@@ -497,7 +422,7 @@ pub fn buffered_ratio(video_url: &str) -> f32 {
     let Ok(s) = proxy.state.lock() else {
         return 0.0;
     };
-    let Some(&tok) = s.by_video_url.get(video_url) else {
+    let Some(&tok) = s.by_video_url.get(&crate::media::ytdlp::stream_identity(video_url)) else {
         return 0.0;
     };
     let Some(entry) = s.streams.get(&tok) else {
@@ -508,6 +433,21 @@ pub fn buffered_ratio(video_url: &str) -> f32 {
     };
     let cached_bytes = (s.blocks.cached_block_count_for(tok) * BLOCK_SIZE) as f64;
     (cached_bytes / total as f64).clamp(0.0, 1.0) as f32
+}
+
+/// Keep recently warmed data available for quick replay, then release it after playback stops.
+pub fn release_idle_blocks() {
+    let Ok(slot) = proxy_slot().try_lock() else { return; };
+    let Some(proxy) = slot.as_ref() else { return; };
+    let Ok(mut state) = proxy.state.try_lock() else { return; };
+    if !state.blocks.map.is_empty() && state.in_flight.is_empty()
+        && state.streams.values().all(|stream| {
+            stream.last_bytes_at.unwrap_or(stream.registered_at).elapsed() >= Duration::from_secs(120)
+        })
+    {
+        state.blocks.map = HashMap::new();
+        state.blocks.order = VecDeque::new();
+    }
 }
 
 /// Cleanly shuts down the loopback proxy listener thread on application exit.
@@ -545,20 +485,12 @@ fn handle_client(mut conn: TcpStream, state: Arc<Mutex<ProxyState>>) {
         return;
     };
 
-    let (remote, headers, mut content_len, mime) = match state.lock().ok().and_then(|s| {
-        let e = s.streams.get(&tok)?;
-        Some((
-            e.remote_url.clone(),
-            e.headers.clone(),
-            e.content_length,
-            e.mime_type.clone(),
-        ))
-    }) {
-        Some(v) => v,
-        None => {
-            let _ = conn.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
-            return;
-        }
+    let Some((mut content_len, mime)) = state.lock().ok().and_then(|state| {
+        let stream = state.streams.get(&tok)?;
+        Some((stream.content_length, stream.mime_type.clone()))
+    }) else {
+        let _ = conn.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+        return;
     };
 
     let range_hdr = lines.find_map(|l| {
@@ -571,26 +503,18 @@ fn handle_client(mut conn: TcpStream, state: Arc<Mutex<ProxyState>>) {
     });
     let (req_start, req_end_opt) = parse_range_header(range_hdr.as_deref());
 
-    // Ensure block 0 is fetched if content_length is unknown so we can emit exact headers.
-    let mut first_block_opt = None;
-    if content_len.is_none() || req_start == 0 {
-        let cached = state.lock().ok().and_then(|mut s| s.blocks.get(tok, 0));
-        if let Some(b0) = cached {
-            first_block_opt = Some(b0);
-        } else if let Some((data, total_opt)) = fetch_block_winhttp(&remote, &headers, 0) {
-            if let Some(total) = total_opt {
-                content_len = Some(total);
-                if let Ok(mut s) = state.lock()
-                    && let Some(e) = s.streams.get_mut(&tok)
-                {
-                    e.content_length = Some(total);
-                }
-            }
-            let arc: Arc<[u8]> = Arc::from(data);
-            if let Ok(mut s) = state.lock() {
-                s.blocks.insert(tok, 0, Arc::clone(&arc));
-            }
-            first_block_opt = Some(arc);
+    let mut head = if content_len.is_none() || (!is_head && req_start < BLOCK_SIZE as u64) {
+        request_block(&state, tok, 0, false)
+    } else { None };
+    if content_len.is_none() {
+        if let Some(BlockRead::Pending(flight)) = &head
+            && let Ok(progress) = flight.state.lock()
+            && let Ok(progress) = flight.changed.wait_while(progress, |p| p.total.is_none() && !p.finished)
+        {
+            content_len = progress.total;
+        }
+        if content_len.is_none() {
+            content_len = state.lock().ok().and_then(|state| state.streams.get(&tok)?.content_length);
         }
     }
 
@@ -633,28 +557,33 @@ fn handle_client(mut conn: TcpStream, state: Arc<Mutex<ProxyState>>) {
         }
         let blk_idx = cursor / BLOCK_SIZE as u64;
         let blk_base = blk_idx * BLOCK_SIZE as u64;
-        let in_blk_off = (cursor - blk_base) as usize;
 
-        let blk_data = if blk_idx == 0 && first_block_opt.is_some() {
-            first_block_opt.clone().unwrap()
-        } else if let Some(hit) = state
-            .lock()
-            .ok()
-            .and_then(|mut s| s.blocks.get(tok, blk_idx))
-        {
-            hit
-        } else if let Some((fetched, _)) = fetch_block_winhttp(&remote, &headers, blk_base) {
-            let arc: Arc<[u8]> = Arc::from(fetched);
-            if let Ok(mut s) = state.lock() {
-                if let Some(e) = s.streams.get_mut(&tok) {
-                    e.last_bytes_at = Some(Instant::now());
-                }
-                s.blocks.insert(tok, blk_idx, Arc::clone(&arc));
-            }
-            arc
+        let block = if blk_idx == 0 {
+            head.take().or_else(|| request_block(&state, tok, blk_idx, false))
         } else {
-            break;
+            request_block(&state, tok, blk_idx, false)
         };
+        let Some(block) = block else { break };
+        if blk_idx == 0 && let BlockRead::Pending(flight) = &block {
+            // Publish validated bytes as they arrive while keeping the complete cache block aligned.
+            while cursor <= end && cursor < BLOCK_SIZE as u64 {
+                let offset = cursor as usize;
+                let Ok(progress) = flight.state.lock() else { return };
+                let Ok(progress) = flight.changed.wait_while(progress, |p| !p.finished && p.prefix.len() <= offset) else { return };
+                if progress.finished { break; }
+                let count = (progress.prefix.len() - offset).min((end - cursor + 1) as usize);
+                let chunk = progress.prefix[offset..offset + count].to_vec();
+                drop(progress);
+                if conn.write_all(&chunk).is_err() { return; }
+                cursor += count as u64;
+            }
+            if cursor > end || cursor >= BLOCK_SIZE as u64 {
+                spawn_read_ahead(&state, tok, 1);
+                continue;
+            }
+        }
+        let Some(blk_data) = block.complete(None) else { break };
+        let in_blk_off = (cursor - blk_base) as usize;
 
         // Proactively keep 3 blocks (768 KB) buffered ahead of the active playhead!
         spawn_read_ahead(&state, tok, blk_idx + 1);
@@ -751,6 +680,7 @@ fn fetch_block_winhttp(
     url: &str,
     headers: &[(String, String)],
     start: u64,
+    mut publish: impl FnMut(Option<u64>, &[u8]),
 ) -> Option<(Vec<u8>, Option<u64>)> {
     let (is_https, host, port, path) = parse_url_parts(url)?;
     let end = start + BLOCK_SIZE as u64 - 1;
@@ -758,35 +688,45 @@ fn fetch_block_winhttp(
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
         .map(|(_, v)| v.as_str())
+        .filter(|value| !value.contains(['\r', '\n']))
         .unwrap_or("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36");
 
-    for attempt in 0..=MAX_CHUNK_RETRIES {
+    // WinHTTP pools TCP/TLS connections at the session level.
+    static SESSION: std::sync::OnceLock<WinHttpHandle> = std::sync::OnceLock::new();
+    let session = SESSION.get_or_init(|| {
         let session = WinHttpHandle(unsafe {
             WinHttpOpen(
-                PCWSTR(HSTRING::from(ua).as_ptr()),
+                PCWSTR::null(),
                 WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                 PCWSTR::null(),
                 PCWSTR::null(),
                 0,
             )
         });
-        if !session.is_valid() {
-            return None;
+        if session.is_valid() {
+            unsafe {
+                let _ = WinHttpSetTimeouts(session.0, 7000, 10000, 10000, 18000);
+            }
         }
-        unsafe {
-            let _ = WinHttpSetTimeouts(session.0, 7000, 10000, 10000, 18000);
-        }
-        let connect = WinHttpHandle(unsafe {
-            WinHttpConnect(
-                session.0,
-                PCWSTR(HSTRING::from(host.as_str()).as_ptr()),
-                port,
-                0,
-            )
-        });
-        if !connect.is_valid() {
-            continue;
-        }
+        session
+    });
+    if !session.is_valid() {
+        return None;
+    }
+    let connect = WinHttpHandle(unsafe {
+        WinHttpConnect(
+            session.0,
+            PCWSTR(HSTRING::from(host.as_str()).as_ptr()),
+            port,
+            0,
+        )
+    });
+    if !connect.is_valid() {
+        return None;
+    }
+
+    for attempt in 0..=MAX_CHUNK_RETRIES {
+        let started = Instant::now();
         let flags = windows::Win32::Networking::WinHttp::WINHTTP_OPEN_REQUEST_FLAGS(
             if is_https { 0x0080_0000 } else { 0 }, // WINHTTP_FLAG_SECURE
         );
@@ -805,7 +745,7 @@ fn fetch_block_winhttp(
             continue;
         }
 
-        let mut hdr_block = format!("Range: bytes={start}-{end}\r\n");
+        let mut hdr_block = format!("Range: bytes={start}-{end}\r\nUser-Agent: {ua}\r\n");
         for (k, v) in headers {
             let kl = k.to_ascii_lowercase();
             if kl == "range" || kl == "host" || kl == "connection" || kl == "user-agent" {
@@ -830,6 +770,7 @@ fn fetch_block_winhttp(
             continue;
         }
 
+        let headers_ms = started.elapsed().as_millis();
         let mut status: u32 = 0;
         let mut status_len: u32 = std::mem::size_of::<u32>() as u32;
         let _ = unsafe {
@@ -863,7 +804,18 @@ fn fetch_block_winhttp(
         .is_ok()
         {
             let cr_s = String::from_utf16_lossy(&cr_buf[..(cr_len as usize / 2)]);
-            total_opt = parse_content_range_total(&cr_s);
+            let cr_s = cr_s.trim_end_matches('\0');
+            let (range, _) = cr_s.strip_prefix("bytes ")?.split_once('/')?;
+            let (first, last) = range.split_once('-')?;
+            let total = parse_content_range_total(cr_s)?;
+            if first.parse::<u64>().ok()? != start
+                || last.parse::<u64>().ok()? != end.min(total.checked_sub(1)?)
+            {
+                return None;
+            }
+            total_opt = Some(total);
+        } else if status == 206 {
+            return None;
         } else if status == 200 {
             let mut cl_buf = [0u16; 64];
             let mut cl_len = (cl_buf.len() * 2) as u32;
@@ -884,13 +836,20 @@ fn fetch_block_winhttp(
             }
         }
 
-        let mut data = Vec::with_capacity(BLOCK_SIZE);
+        let total = total_opt?;
+        let expected = total.checked_sub(start)?.min(BLOCK_SIZE as u64) as usize;
+        if expected == 0 { return None; }
+        publish(Some(total), &[]);
+        let mut data = Vec::with_capacity(expected);
         loop {
             let mut avail: u32 = 0;
             if unsafe { WinHttpQueryDataAvailable(req.0, &mut avail) }.is_err() || avail == 0 {
                 break;
             }
-            let to_read = (avail as usize).min(BLOCK_SIZE.saturating_sub(data.len()).max(1));
+            let to_read = (avail as usize).min(expected.saturating_sub(data.len()));
+            if to_read == 0 {
+                break;
+            }
             let mut chunk = vec![0u8; to_read];
             let mut read_n: u32 = 0;
             if unsafe {
@@ -907,13 +866,24 @@ fn fetch_block_winhttp(
                 break;
             }
             data.extend_from_slice(&chunk[..read_n as usize]);
-            if data.len() >= BLOCK_SIZE {
+            publish(Some(total), &chunk[..read_n as usize]);
+            if data.len() >= BLOCK_SIZE && (status != 206 || avail as usize > to_read) {
                 break;
             }
         }
-        if !data.is_empty() {
+        if data.len() == expected {
+            if start == 0 {
+                tracing::info!(
+                    headers_ms,
+                    buffer_ms = started.elapsed().as_millis() - headers_ms,
+                    bytes = data.len(),
+                    "YouTube upstream first block"
+                );
+            }
             return Some((data, total_opt));
         }
+        // A partial response may already have been sent to the client.
+        return None;
     }
     None
 }

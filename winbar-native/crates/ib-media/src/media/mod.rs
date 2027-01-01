@@ -294,18 +294,7 @@ impl PlaybackQueue {
     }
 
     pub fn peek_next(&self) -> Option<&TrackInfo> {
-        let len = self.items.len();
-        if len == 0 {
-            return None;
-        }
-        let cur = self.current.unwrap_or(0);
-        if cur + 1 < len {
-            self.items.get(cur + 1)
-        } else if self.repeat == RepeatMode::All {
-            self.items.first()
-        } else {
-            None
-        }
+        self.items.get(self.next_index()?)
     }
 
     fn shuffle_step(len: usize) -> usize {
@@ -330,10 +319,9 @@ impl PlaybackQueue {
         step
     }
 
-    pub fn next(&mut self) -> Option<&TrackInfo> {
+    fn next_index(&self) -> Option<usize> {
         let len = self.items.len();
         if len == 0 {
-            self.current = None;
             return None;
         }
         let cur = self.current.unwrap_or(0);
@@ -356,8 +344,13 @@ impl PlaybackQueue {
                 }
             }
         };
-        self.current = Some(next_idx);
-        self.items.get(next_idx)
+        Some(next_idx)
+    }
+
+    pub fn next(&mut self) -> Option<&TrackInfo> {
+        let index = self.next_index()?;
+        self.current = Some(index);
+        self.items.get(index)
     }
 
     pub fn prev(&mut self) -> Option<&TrackInfo> {
@@ -527,7 +520,6 @@ pub struct SharedMediaState {
     pub preferred_tier: u8,
     pub buffered_ratio: f32,
     pub next_ready_cached: bool,
-    pub next_preloaded_for: Option<String>,
     pub radio_fetching: bool,
     pub play_next_on_radio: bool,
     pub last_smtc_thumb_key: Option<String>,
@@ -590,7 +582,6 @@ impl Default for SharedMediaState {
             preferred_tier: 1,
             buffered_ratio: 0.0,
             next_ready_cached: false,
-            next_preloaded_for: None,
             radio_fetching: false,
             play_next_on_radio: false,
             last_smtc_thumb_key: None,

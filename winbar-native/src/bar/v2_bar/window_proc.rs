@@ -1152,6 +1152,7 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                     st.sync_media_spin_timer();
                     st.sync_clock_anim_timer();
                     st.sync_stats_anim_timer();
+                    st.sync_weather_anim_timer();
                     st.sync_cc_anim_timer();
                     st.sync_bar_anim_timer();
                     let _ = st.render_bar();
@@ -1172,6 +1173,7 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                     st.sync_media_spin_timer();
                     st.sync_clock_anim_timer();
                     st.sync_stats_anim_timer();
+                    st.sync_weather_anim_timer();
                     st.sync_cc_anim_timer();
                     st.sync_bar_anim_timer();
                     let _ = st.render_bar();
@@ -1281,15 +1283,34 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
 
                 if st.media_spin_active {
                     let popup_open = st.popups.active_widget() == Some("media");
-                    let is_playing = st.runtime.media.snapshot.is_playing;
+                    let bar_visible = st.media_bar_visible();
+                    let visualizer = st.runtime.config().show_visualizer;
+                    let playing = st.runtime.media.snapshot.is_playing;
+                    let is_playing = playing && (popup_open || (bar_visible && visualizer && st.media_wave.is_some()));
+                    let now = Instant::now();
+                    let interval = std::time::Duration::from_millis(34);
+                    let playback_dt = match st.media_ambient_last {
+                        Some(next) if now < next => 0.0,
+                        Some(next) => {
+                            st.media_ambient_last = Some(if now >= next + interval { now + interval } else { next + interval });
+                            interval.as_secs_f32()
+                        }
+                        None => {
+                            st.media_ambient_last = Some(now + interval);
+                            interval.as_secs_f32()
+                        }
+                    };
                     let has_amber = st.runtime.media.status_banner.is_some()
                         && !st.runtime.media.status_is_error;
                     let seek_hovered = st.runtime.media.seek_hover_ratio.is_some()
                         || st.media_hovered == Some(MediaAction::Seek);
                     let scroll_title = st.runtime.config().media_scroll_title;
-                    let marquee_bar_active = st.hovered != Some("media")
-                        && st.runtime.media.snapshot.title.chars().count() > 16;
-                    let marquee_hero_active = st.runtime.media.snapshot.title.chars().count() > 26;
+                    let marquee_bar = if playing && bar_visible && st.hovered != Some("media") {
+                        st.media_bar_marquee
+                    } else {
+                        None
+                    };
+                    let marquee_hero_active = playing && popup_open;
                     let (m_bar_dirty, popup_dirty) = st.runtime.media.anim.step(
                         mode,
                         is_playing,
@@ -1300,13 +1321,17 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                         seek_hovered,
                         st.runtime.media.more_menu_open,
                         popup_open,
-                        marquee_bar_active,
+                        marquee_bar,
                         marquee_hero_active,
                         scroll_title,
+                        playback_dt,
                     );
                     st.runtime.media.disc_angle_deg = st.runtime.media.anim.disc_angle_deg;
                     st.runtime.media.search_shimmer_phase = st.runtime.media.anim.shimmer_phase;
-                    bar_dirty |= m_bar_dirty;
+                    bar_dirty |= m_bar_dirty && bar_visible;
+                    if playback_dt > 0.0 && !bar_dirty && bar_visible && visualizer && st.media_wave.is_some() {
+                        let _ = st.host.update_media_wave(st.media_wave, st.runtime.media.anim.pill_wave_bars);
+                    }
                     if popup_dirty && popup_open {
                         let _ = st.render_media_popup();
                     }
@@ -1578,21 +1603,6 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                 }
                 return LRESULT(0);
             }
-            WM_TIMER if wparam.0 == TIMER_YTDLP_PREWARM => {
-                unsafe {
-                    let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(
-                        Some(hwnd),
-                        TIMER_YTDLP_PREWARM,
-                    );
-                }
-                let cfg = st.runtime.config();
-                let media_on = cfg.layout.left.iter().any(|w| w == "media")
-                    || cfg.layout.right.iter().any(|w| w == "media");
-                if media_on {
-                    crate::media::ytdlp_worker::prewarm();
-                }
-                return LRESULT(0);
-            }
             WM_TIMER if wparam.0 == TIMER_MEDIA_VOLUME_SAVE => {
                 unsafe {
                     let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(
@@ -1636,6 +1646,17 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
             }
 
             WM_TIMER if wparam.0 == TIMER_CLOCK => {
+                crate::media::ytdlp_worker::retire_idle_worker();
+                if !st.runtime.media.local_active && !st.runtime.media.resolving_track {
+                    crate::media::stream_proxy::release_idle_blocks();
+                }
+                let status = crate::media::ytdlp::ytdlp_status();
+                if st.ytdlp_status != status {
+                    st.ytdlp_status = status;
+                    if st.popups.active_widget() == Some("media") {
+                        let _ = st.render_media_popup();
+                    }
+                }
                 let cfg = st.runtime.config();
                 if !st.safe_mode && (cfg.taskbar_hide_tray || cfg.taskbar_hide_clock || cfg.taskbar_pill_mode) {
                     crate::taskbar::live::refresh_taskbar_layout(
@@ -1689,12 +1710,11 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                     bar_dirty = true;
                     clock_changed = true;
                 }
-                if st.tick_media_timers() {
-                    if st.popups.active_widget() == Some("media") {
-                        let _ = st.render_media_popup();
-                    }
-                    bar_dirty = true;
+                let (media_bar_dirty, media_popup_dirty) = st.tick_media_timers();
+                if media_popup_dirty && st.popups.active_widget() == Some("media") {
+                    let _ = st.render_media_popup();
                 }
+                bar_dirty |= media_bar_dirty;
                 // Dirty-gate bar and popup redraws in a single pass (WB-11):
                 // clock only when text changes, timer only while actively running.
                 // Advance timer on clock ticks so expiration fires cleanly even in Reduced motion.

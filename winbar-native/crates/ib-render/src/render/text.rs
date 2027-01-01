@@ -47,11 +47,15 @@ struct FormatKey {
     centered: bool,
 }
 
+type WidthStyle = (u32, FontWeight, bool);
+type WidthsByStyle = HashMap<WidthStyle, HashMap<String, f32>>;
+
 /// Bounded cache of DirectWrite text formats keyed by `(family, size, weight, align)`.
 pub struct TextRenderer {
     factory: IDWriteFactory,
     formats: HashMap<FormatKey, IDWriteTextFormat>,
-    widths: HashMap<(String, FormatKey), f32>,
+    widths: HashMap<String, WidthsByStyle>,
+    width_count: usize,
     utf16_scratch: Vec<u16>,
     format_order: VecDeque<FormatKey>,
     font_family_override: Option<String>,
@@ -73,6 +77,7 @@ impl TextRenderer {
             factory,
             formats: HashMap::new(),
             widths: HashMap::new(),
+            width_count: 0,
             utf16_scratch: Vec::new(),
             format_order: VecDeque::new(),
             font_family_override: None,
@@ -234,23 +239,23 @@ impl TextRenderer {
         if text.is_empty() {
             return 0.0;
         }
-        let (family, size) = self.resolve_family_and_size(style.family, style.size_dip);
-        let key = (
-            text.to_owned(),
-            FormatKey {
-                family,
-                size_tenths: (size * 10.0).round() as u32,
-                weight: if style.semibold {
-                    FontWeight::SemiBold
-                } else {
-                    FontWeight::Regular
-                },
-                centered: style.centered,
-            },
+        let family = if style.family == DEFAULT_FONT_FAMILY {
+            self.font_family_override.as_deref().unwrap_or(style.family)
+        } else {
+            style.family
+        };
+        let width_style = (
+            ((style.size_dip * self.font_scale).max(8.0) * 10.0).round() as u32,
+            if style.semibold { FontWeight::SemiBold } else { FontWeight::Regular },
+            style.centered,
         );
-        if let Some(width) = self.widths.get(&key) {
+        if let Some(width) = self.widths.get(family)
+            .and_then(|styles| styles.get(&width_style))
+            .and_then(|titles| titles.get(text))
+        {
             return *width;
         }
+        let family = family.to_owned();
         let Ok(fmt) = self.get_format(style) else {
             return text.chars().count() as f32 * style.size_dip * 0.56;
         };
@@ -262,10 +267,13 @@ impl TextRenderer {
         let mut metrics = windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
         if unsafe { layout.GetMetrics(&mut metrics) }.is_ok() {
             let width = metrics.widthIncludingTrailingWhitespace.max(0.0);
-            if self.widths.len() >= 512 {
+            if self.width_count >= 512 {
                 self.widths.clear();
+                self.width_count = 0;
             }
-            self.widths.insert(key, width);
+            self.widths.entry(family).or_default()
+                .entry(width_style).or_default().insert(text.to_owned(), width);
+            self.width_count += 1;
             width
         } else {
             text.chars().count() as f32 * style.size_dip * 0.56
@@ -275,6 +283,7 @@ impl TextRenderer {
     /// Clears cached DirectWrite formats (e.g. on device reset).
     pub fn clear(&mut self) {
         self.widths.clear();
+        self.width_count = 0;
         self.formats.clear();
         self.format_order.clear();
     }

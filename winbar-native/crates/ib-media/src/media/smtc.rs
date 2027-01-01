@@ -38,6 +38,7 @@ pub fn is_own_winbar_session(app_id: &str) -> bool {
         || low.contains("winbar.youtube")
         || low.contains("winbar.local")
         || low.ends_with("winbar.exe")
+        || low.rsplit(['\\', '/']).next() == Some("infinitybar.exe")
 }
 
 /// Pure priority selector for external SMTC sessions.
@@ -491,5 +492,8 @@ mod tests {
         assert_eq!(select_best_session_index(&pref_playing), Some(0));
         assert!(!is_own_winbar_session("Brave"));
         assert!(is_own_winbar_session("winbar-native.exe"));
+        assert!(is_own_winbar_session("InfinityBar.exe"));
+        assert!(is_own_winbar_session(r"C:\Apps\InfinityBar.exe"));
+        assert!(!is_own_winbar_session("OtherInfinityBar.exe"));
     }
 }

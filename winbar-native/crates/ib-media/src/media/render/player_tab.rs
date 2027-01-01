@@ -66,20 +66,14 @@ pub(super) fn draw_player_tab(
                 centered: true,
             },
         )?;
-        let ytdlp_dl =
-            crate::media::ytdlp::ytdlp_status() == crate::media::ytdlp::YtdlpStatus::Downloading;
-        let subtitle = if ytdlp_dl {
-            let phase = (std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| (d.as_millis() / 420) % 3)
-                .unwrap_or(0)) as usize;
-            match phase {
-                0 => "Preparing Music.",
-                1 => "Preparing Music..",
-                _ => "Preparing Music...",
-            }
-        } else {
-            "Play from a browser, or search YouTube Music"
+        use crate::media::ytdlp::YtdlpStatus;
+        let setup = crate::media::ytdlp::ytdlp_status();
+        let ytdlp_dl = setup == YtdlpStatus::Downloading;
+        let setup_failed = setup == YtdlpStatus::Failed;
+        let subtitle = match setup {
+            YtdlpStatus::Downloading => "Preparing Music…",
+            YtdlpStatus::Failed => "Music setup failed. Check your connection and retry.",
+            _ => "Play from a browser, or search YouTube Music",
         };
         text.draw_text(
             dc,
@@ -102,7 +96,12 @@ pub(super) fn draw_player_tab(
         // Primary v4 CTA button inside hero card (`Search YouTube Music`).
         let cta_w = 204.0;
         let cta_r = Rect::new(cx - cta_w * 0.5, card.bottom() - 44.0, cta_w, 34.0);
-        let cta_hov = hovered == Some(MediaAction::FocusSearch);
+        let cta_action = if setup_failed {
+            MediaAction::RetryYtdlp
+        } else {
+            MediaAction::FocusSearch
+        };
+        let cta_hov = hovered == Some(cta_action);
         let cta_col = if cta_hov {
             mix_rgba(tint, Rgba::new(255, 255, 255, 255), 0.14)
         } else {
@@ -114,7 +113,7 @@ pub(super) fn draw_player_tab(
         draw_catalog_icon(
             dc,
             factory,
-            "search",
+            if setup_failed { "music_note" } else { "search" },
             cta_r.x + 18.0,
             cta_r.y + 10.0,
             14.0,
@@ -122,7 +121,11 @@ pub(super) fn draw_player_tab(
         );
         text.draw_text(
             dc,
-            "Search YouTube Music",
+            if setup_failed {
+                "Retry music setup"
+            } else {
+                "Search YouTube Music"
+            },
             D2D_RECT_F {
                 left: cta_r.x + 34.0,
                 top: cta_r.y,
@@ -139,7 +142,7 @@ pub(super) fn draw_player_tab(
         )?;
         hits.push(MediaHit {
             rect: cta_r,
-            action: MediaAction::FocusSearch,
+            action: cta_action,
             cursor: CursorKind::Hand,
         });
 
@@ -615,10 +618,18 @@ pub(super) fn draw_player_tab(
     cur_y = card.bottom() + 10.0;
 
     // Amber reconnecting/retrying pill OR red terminal error card with Retry & Skip.
-    if let Some(banner) = state.status_banner.as_deref() {
-        let bh = if state.status_is_error { 34.0 } else { 26.0 };
+    let setup_failed =
+        crate::media::ytdlp::ytdlp_status() == crate::media::ytdlp::YtdlpStatus::Failed;
+    let banner = if setup_failed {
+        Some("Music setup failed")
+    } else {
+        state.status_banner.as_deref()
+    };
+    let is_error = setup_failed || state.status_is_error;
+    if let Some(banner) = banner {
+        let bh = if is_error { 34.0 } else { 26.0 };
         let br = Rect::new(pad, cur_y, content_w, bh);
-        let col = if state.status_is_error {
+        let col = if is_error {
             Rgba::new(0xFF, 0x45, 0x3A, 255)
         } else {
             Rgba::new(0xFF, 0x9F, 0x0A, 255)
@@ -627,8 +638,8 @@ pub(super) fn draw_player_tab(
         let bd = make_brush(dc, Rgba::new(col.r, col.g, col.b, 110))?;
         fill_rr(dc, br, 10.0, &bg);
         stroke_rr(dc, br, 10.0, &bd, 0.9);
-        let right_reserve = if state.status_is_error { 108.0 } else { 12.0 };
-        let txt_left = if !state.status_is_error {
+        let right_reserve = if is_error { 108.0 } else { 12.0 };
+        let txt_left = if !is_error {
             let pulse_a = (130.0 + 120.0 * (0.5 + 0.5 * state.anim.banner_pulse.sin()))
                 .round()
                 .clamp(90.0, 255.0) as u8;
@@ -668,11 +679,19 @@ pub(super) fn draw_player_tab(
                 centered: false,
             },
         )?;
-        if state.status_is_error {
+        if is_error {
             let skip_r = Rect::new(br.right() - 48.0, br.y + 6.0, 42.0, 22.0);
             let retry_r = Rect::new(skip_r.x - 50.0, br.y + 6.0, 46.0, 22.0);
             for (r, label, act) in [
-                (retry_r, "Retry", MediaAction::RetryStream),
+                (
+                    retry_r,
+                    "Retry",
+                    if setup_failed {
+                        MediaAction::RetryYtdlp
+                    } else {
+                        MediaAction::RetryStream
+                    },
+                ),
                 (skip_r, "Skip", MediaAction::SkipStream),
             ] {
                 let bb = make_brush(

@@ -37,6 +37,8 @@ pub struct MediaAnimState {
     pub marquee_bar_elapsed: f32,
     pub marquee_hero_elapsed: f32,
     pub marquee_key: String,
+    playback_frame_dt: Option<f32>,
+    marquee_bar_overflow: Option<f32>,
 
     // Sliding segmented tab indicator (`0.0 = Player`, `1.0 = Up Next`, `2.0 = Local`) with damped spring.
     pub tab_indicator_pos: f32,
@@ -111,6 +113,8 @@ impl Default for MediaAnimState {
             marquee_bar_elapsed: 0.0,
             marquee_hero_elapsed: 0.0,
             marquee_key: String::new(),
+            playback_frame_dt: None,
+            marquee_bar_overflow: None,
             tab_indicator_pos: 0.0,
             tab_indicator_target: 0.0,
             tab_indicator_vel: 0.0,
@@ -275,9 +279,10 @@ impl MediaAnimState {
         seek_hovered: bool,
         menu_open: bool,
         popup_open: bool,
-        marquee_bar_active: bool,
+        marquee_bar: Option<f32>,
         marquee_hero_active: bool,
         scroll_title: bool,
+        playback_frame_dt: f32,
     ) -> (bool, bool) {
         let now = Instant::now();
         let raw_dt = self
@@ -285,7 +290,9 @@ impl MediaAnimState {
             .map(|p| now.duration_since(p).as_secs_f32().clamp(0.001, 0.05))
             .unwrap_or(0.016);
         self.last_tick = Some(now);
-        self.step_dt(
+        self.playback_frame_dt = Some(playback_frame_dt);
+        self.marquee_bar_overflow = marquee_bar;
+        let dirty = self.step_dt(
             raw_dt,
             mode,
             is_playing,
@@ -294,10 +301,13 @@ impl MediaAnimState {
             seek_hovered,
             menu_open,
             popup_open,
-            marquee_bar_active,
+            marquee_bar.is_some(),
             marquee_hero_active,
             scroll_title,
-        )
+        );
+        self.playback_frame_dt = None;
+        self.marquee_bar_overflow = None;
+        dirty
     }
 
     /// Deterministic step using an explicit `raw_dt` in seconds (shared by runtime & tests).
@@ -326,100 +336,100 @@ impl MediaAnimState {
         let mut bar_dirty = false;
         let mut popup_dirty = false;
 
-        // 1. Disc rotation with smooth spin-up and coast-to-stop inertia.
-        let target_vel = if is_playing { 52.0 } else { 0.0 };
-        if mode == MotionMode::Reduced {
-            self.disc_velocity_dps = 0.0;
-        } else {
-            let dv = (target_vel - self.disc_velocity_dps) * (1.0 - (-7.5 * dt).exp());
-            self.disc_velocity_dps += dv;
-            if self.disc_velocity_dps.abs() < 0.6 && !is_playing {
+        let playback_dt = self.playback_frame_dt.unwrap_or(raw_dt);
+        if playback_dt > 0.0 {
+            let raw_dt = playback_dt;
+            let dt = raw_dt * speed_mul;
+            // 1. Disc rotation with smooth spin-up and coast-to-stop inertia.
+            let target_vel = if is_playing { 52.0 } else { 0.0 };
+            if mode == MotionMode::Reduced {
                 self.disc_velocity_dps = 0.0;
-            }
-            if self.disc_velocity_dps > 0.1 {
-                self.disc_angle_deg =
-                    (self.disc_angle_deg + self.disc_velocity_dps * raw_dt) % 360.0;
-                bar_dirty = true;
-            }
-        }
-
-        // 2. 4-bar equalizer with smooth spring attack/decay & collapse-on-pause.
-        if is_playing && mode != MotionMode::Reduced {
-            self.eq_phase += raw_dt * if mode == MotionMode::Crisp { 6.2 } else { 5.0 };
-            let targets = [
-                0.50 + 0.42 * (self.eq_phase * 1.45).sin().abs(),
-                0.58 + 0.40 * (self.eq_phase * 1.95 + 1.1).sin().abs(),
-                0.44 + 0.46 * (self.eq_phase * 1.25 + 2.3).sin().abs(),
-                0.38 + 0.42 * (self.eq_phase * 2.15 + 3.4).sin().abs(),
-            ];
-            let k = 1.0 - (-12.0 * dt).exp();
-            for i in 0..4 {
-                self.eq_bars[i] += (targets[i].clamp(0.18, 0.98) - self.eq_bars[i]) * k;
-            }
-            bar_dirty = true;
-            if popup_open {
-                popup_dirty = true;
-            }
-        } else {
-            let rest = [0.18, 0.24, 0.18, 0.16];
-            let k = 1.0 - (-10.0 * dt).exp();
-            let mut moved = false;
-            for i in 0..4 {
-                let diff = rest[i] - self.eq_bars[i];
-                if diff.abs() > 0.008 {
-                    self.eq_bars[i] += diff * k;
-                    moved = true;
-                } else {
-                    self.eq_bars[i] = rest[i];
-                }
-            }
-            if moved {
-                bar_dirty = true;
-                if popup_open {
-                    popup_dirty = true;
-                }
-            }
-        }
-
-        // 2b. 5-bar v4-style top-bar waveform capsule bars & gentle beat glow.
-        if is_playing && mode != MotionMode::Reduced {
-            let p = self.eq_phase;
-            let targets = [
-                0.28 + 0.62 * (p * 1.55 + 0.2).sin().abs(),
-                0.38 + 0.58 * (p * 2.15 + 1.0).sin().abs(),
-                0.46 + 0.52 * (p * 1.85 + 2.1).sin().abs(),
-                0.34 + 0.60 * (p * 2.35 + 3.0).sin().abs(),
-                0.26 + 0.56 * (p * 1.65 + 4.1).sin().abs(),
-            ];
-            let k = 1.0 - (-14.0 * dt).exp();
-            for i in 0..5 {
-                self.pill_wave_bars[i] +=
-                    (targets[i].clamp(0.20, 1.0) - self.pill_wave_bars[i]) * k;
-            }
-            self.beat_pulse = 0.5 + 0.5 * (p * 1.35).sin();
-            bar_dirty = true;
-        } else {
-            let rest = [0.22, 0.26, 0.22, 0.26, 0.22];
-            let k = 1.0 - (-10.0 * dt).exp();
-            let mut moved = false;
-            for i in 0..5 {
-                let d = rest[i] - self.pill_wave_bars[i];
-                if d.abs() > 0.008 {
-                    self.pill_wave_bars[i] += d * k;
-                    moved = true;
-                } else {
-                    self.pill_wave_bars[i] = rest[i];
-                }
-            }
-            if self.beat_pulse > 0.01 {
-                self.beat_pulse = (self.beat_pulse - raw_dt * 3.0).max(0.0);
-                moved = true;
             } else {
-                self.beat_pulse = 0.0;
+                let dv = (target_vel - self.disc_velocity_dps) * (1.0 - (-7.5 * dt).exp());
+                self.disc_velocity_dps += dv;
+                if self.disc_velocity_dps.abs() < 0.6 && !is_playing {
+                    self.disc_velocity_dps = 0.0;
+                }
+                if self.disc_velocity_dps > 0.1 {
+                    self.disc_angle_deg =
+                        (self.disc_angle_deg + self.disc_velocity_dps * raw_dt) % 360.0;
+                    popup_dirty |= popup_open;
+                }
             }
-            if moved {
-                bar_dirty = true;
+
+            // 2. 4-bar equalizer with smooth spring attack/decay & collapse-on-pause.
+            if is_playing && mode != MotionMode::Reduced {
+                self.eq_phase += raw_dt * if mode == MotionMode::Crisp { 6.2 } else { 5.0 };
+                let targets = [
+                    0.50 + 0.42 * (self.eq_phase * 1.45).sin().abs(),
+                    0.58 + 0.40 * (self.eq_phase * 1.95 + 1.1).sin().abs(),
+                    0.44 + 0.46 * (self.eq_phase * 1.25 + 2.3).sin().abs(),
+                    0.38 + 0.42 * (self.eq_phase * 2.15 + 3.4).sin().abs(),
+                ];
+                let k = 1.0 - (-12.0 * dt).exp();
+                for i in 0..4 {
+                    self.eq_bars[i] += (targets[i].clamp(0.18, 0.98) - self.eq_bars[i]) * k;
+                }
+                popup_dirty |= popup_open;
+            } else {
+                let rest = [0.18, 0.24, 0.18, 0.16];
+                let k = 1.0 - (-10.0 * dt).exp();
+                let mut moved = false;
+                for i in 0..4 {
+                    let diff = rest[i] - self.eq_bars[i];
+                    if diff.abs() > 0.008 {
+                        self.eq_bars[i] += diff * k;
+                        moved = true;
+                    } else {
+                        self.eq_bars[i] = rest[i];
+                    }
+                }
+                if moved {
+                    popup_dirty |= popup_open;
+                }
             }
+
+            // 2b. 5-bar v4-style top-bar waveform capsule bars & gentle beat glow.
+            if is_playing && mode != MotionMode::Reduced {
+                let p = self.eq_phase;
+                let targets = [
+                    0.28 + 0.62 * (p * 1.55 + 0.2).sin().abs(),
+                    0.38 + 0.58 * (p * 2.15 + 1.0).sin().abs(),
+                    0.46 + 0.52 * (p * 1.85 + 2.1).sin().abs(),
+                    0.34 + 0.60 * (p * 2.35 + 3.0).sin().abs(),
+                    0.26 + 0.56 * (p * 1.65 + 4.1).sin().abs(),
+                ];
+                let k = 1.0 - (-14.0 * dt).exp();
+                for i in 0..5 {
+                    self.pill_wave_bars[i] +=
+                        (targets[i].clamp(0.20, 1.0) - self.pill_wave_bars[i]) * k;
+                }
+                self.beat_pulse = 0.5 + 0.5 * (p * 1.35).sin();
+                popup_dirty |= popup_open;
+            } else {
+                let rest = [0.22, 0.26, 0.22, 0.26, 0.22];
+                let k = 1.0 - (-10.0 * dt).exp();
+                let mut moved = false;
+                for i in 0..5 {
+                    let d = rest[i] - self.pill_wave_bars[i];
+                    if d.abs() > 0.008 {
+                        self.pill_wave_bars[i] += d * k;
+                        moved = true;
+                    } else {
+                        self.pill_wave_bars[i] = rest[i];
+                    }
+                }
+                if self.beat_pulse > 0.01 {
+                    self.beat_pulse = (self.beat_pulse - raw_dt * 3.0).max(0.0);
+                    moved = true;
+                } else {
+                    self.beat_pulse = 0.0;
+                }
+                if moved {
+                    popup_dirty |= popup_open;
+                }
+            }
+
         }
 
         // 2c. Smooth bar music pill hover morph (`0.0` waveform <-> `1.0` transport controls).
@@ -482,8 +492,8 @@ impl MediaAnimState {
         }
 
         // 4c. Gentle breathing ambient glow on active Play/Pause button.
-        if is_playing && popup_open && mode != MotionMode::Reduced {
-            self.play_glow_phase = (self.play_glow_phase + raw_dt * 2.4) % std::f32::consts::TAU;
+        if playback_dt > 0.0 && is_playing && popup_open && mode != MotionMode::Reduced {
+            self.play_glow_phase = (self.play_glow_phase + playback_dt * 2.4) % std::f32::consts::TAU;
             popup_dirty = true;
         }
 
@@ -648,16 +658,21 @@ impl MediaAnimState {
         }
 
         // 14. Marquee title scrolling (only when `config.media_scroll_title` & not reduced motion).
-        if scroll_title && mode != MotionMode::Reduced && is_playing {
+        if scroll_title && mode != MotionMode::Reduced && (is_playing || marquee_bar_active || marquee_hero_active) {
             if marquee_bar_active {
-                self.marquee_bar_elapsed += raw_dt;
-                bar_dirty = true;
+                let previous = self.marquee_bar_elapsed;
+                self.marquee_bar_elapsed += playback_dt;
+                bar_dirty |= self.marquee_bar_overflow.map_or(
+                    playback_dt > 0.0,
+                    |overflow| Self::marquee_offset(previous, overflow, 22.0)
+                        != Self::marquee_offset(self.marquee_bar_elapsed, overflow, 22.0),
+                );
             } else {
                 self.marquee_bar_elapsed = 0.0;
             }
             if marquee_hero_active && popup_open {
-                self.marquee_hero_elapsed += raw_dt;
-                popup_dirty = true;
+                self.marquee_hero_elapsed += playback_dt;
+                popup_dirty |= playback_dt > 0.0 && self.marquee_hero_elapsed > 1.8;
             } else {
                 self.marquee_hero_elapsed = 0.0;
             }
@@ -696,17 +711,17 @@ impl MediaAnimState {
             || self.wheel_pulse > 0.01
             || self.dismiss_pop_t > 0.01
             || self.art_fade_t < 0.999
-            || (self.tab_indicator_target - self.tab_indicator_pos).abs() > 0.002
+            || (popup_open && ((self.tab_indicator_target - self.tab_indicator_pos).abs() > 0.002
             || self.tab_indicator_vel.abs() > 0.01
-            || self.tab_content_t < 0.999
+            || self.tab_content_t < 0.999))
             || ((if self.bar_hover_target { 1.0 } else { 0.0 }) - self.bar_hover_t).abs() > 0.004
             || self.beat_pulse > 0.01
             || (self.pill_width_target > 1.0
                 && (self.pill_width_target - self.pill_width).abs() > 0.35)
-            || ((if seek_hovered { 1.0 } else { 0.0 }) - self.seek_hover_t).abs() > 0.008
+            || (popup_open && (((if seek_hovered { 1.0 } else { 0.0 }) - self.seek_hover_t).abs() > 0.008
             || ((if menu_open { 1.0 } else { 0.0 }) - self.menu_open_t).abs() > 0.01
             || !self.queued_flash.is_empty()
-            || self.thumb_fades.values().any(|&v| v < 0.999)
+            || self.thumb_fades.values().any(|&v| v < 0.999)))
         {
             return true;
         }

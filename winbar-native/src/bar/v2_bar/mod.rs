@@ -53,8 +53,8 @@ use crate::media::smtc::{
 };
 use crate::media::{
     LOCAL_PAGE_SIZE, MAX_AUTO_RETRIES, MAX_CONSECUTIVE_SKIPS, MAX_MIDSONG_RECONNECTS,
-    MEDIA_POPUP_W_DIP, MIDSONG_STABLE_SEC, MediaSnapshot, MediaTab, PRELOAD_PROGRESS_RATIO,
-    PRELOAD_REMAINING_SEC, PREV_RESTART_SEC, RADIO_PREFETCH_THRESHOLD, RepeatMode,
+    MEDIA_POPUP_W_DIP, MIDSONG_STABLE_SEC, MediaSnapshot, MediaTab,
+    PREV_RESTART_SEC, RADIO_PREFETCH_THRESHOLD, RepeatMode,
     STALL_TIMEOUT_SEC, TrackSource, retry_delay_ms_for_attempt, retry_tier_for_preferred,
 };
 use crate::platform::com::ApartmentGuard;
@@ -118,7 +118,6 @@ const TIMER_SMOKE_CLOSE: usize = 102;
 const TIMER_SPOT_DEBOUNCE: usize = 104;
 const TIMER_MEDIA_SEARCH_DEBOUNCE: usize = 105;
 const TIMER_MEDIA_VOLUME_SAVE: usize = 106;
-const TIMER_YTDLP_PREWARM: usize = 107;
 const EDIT_SUBCLASS_ID: usize = 0x5742_0101;
 const HOTKEY_SPOTLIGHT_ID: i32 = 9001;
 const VK_ESCAPE: usize = 0x1B;
@@ -398,18 +397,26 @@ struct UnifiedBarState {
     bg_pool: crate::services::executor::BoundedExecutor,
     media_hits: Vec<MediaHit>,
     media_hovered: Option<MediaAction>,
+    ytdlp_status: crate::media::ytdlp::YtdlpStatus,
     media_cursor: crate::ui::CursorKind,
     media_dragging: Option<(MediaAction, Rect)>,
     media_bar_sub_hits: Vec<(MediaAction, Rect)>,
     media_bar_sub_hover: Option<MediaAction>,
     media_spin_active: bool,
-    media_spin_last: Option<Instant>,
+    media_ambient_last: Option<Instant>,
+    media_wave: Option<(f32, f32, f32, f32, Rgba)>,
+    media_bar_marquee: Option<f32>,
+    media_last_poll: Option<Instant>,
+    media_last_prefetch_check: Option<Instant>,
+    backdrop_key: Option<(BarStyle, [u32; 9])>,
     media_tx: mpsc::SyncSender<MediaAsyncEvent>,
     media_rx: mpsc::Receiver<MediaAsyncEvent>,
     media_edit_hwnd: Option<HWND>,
     media_search_req: crate::services::RequestTracker,
     media_suggest_req: crate::services::RequestTracker,
     media_stream_req: crate::services::RequestTracker,
+    media_playback_started_at: Option<std::time::Instant>,
+    media_stream_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     media_volume_save_pending: bool,
     media_last_watchdog_check: Option<Instant>,
     local_player: MediaFoundationPlayer,
