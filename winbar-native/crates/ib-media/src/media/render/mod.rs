@@ -423,6 +423,7 @@ pub fn compute_media_popup_height(state: &SharedMediaState) -> f32 {
 pub const MUSIC_SETUP_HEIGHT: f32 = 280.0;
 
 /// Renders the only available Music surface until the managed player is verified.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_music_setup(
     dc: &ID2D1DeviceContext,
     factory: &ID2D1Factory1,

@@ -7,8 +7,4 @@ pub(crate) mod services {
     pub use ib_core::service::ServiceOutcome;
 }
 
-pub(crate) mod app {
-    pub use ib_core::service::DEV_DATA_DIR_NAME;
-}
-
 pub mod media;
