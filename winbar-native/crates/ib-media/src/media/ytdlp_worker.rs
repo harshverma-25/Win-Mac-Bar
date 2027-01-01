@@ -592,13 +592,12 @@ pub fn retire_idle_worker() {
         .conn
         .as_ref()
         .is_some_and(|conn| conn.last_used.elapsed() >= Duration::from_secs(60))
+        && let Some(mut conn) = guard.conn.take()
     {
-        if let Some(mut conn) = guard.conn.take() {
-            let _ = conn.child.kill();
-            std::thread::spawn(move || {
-                let _ = conn.child.wait();
-            });
-        }
+        let _ = conn.child.kill();
+        std::thread::spawn(move || {
+            let _ = conn.child.wait();
+        });
     }
 }
 

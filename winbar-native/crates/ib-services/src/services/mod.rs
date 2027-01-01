@@ -114,10 +114,6 @@ pub fn run_readonly_probe() {
 /// Shared cancellation handle wrapper for future async services.
 pub type CancelFlag = Arc<AtomicBool>;
 
-/// Waits for a WinRT `IAsyncOperation<T>` with a bounded timeout, cancelling it on expiry.
-///
-/// Avoids unbounded `.join()` stalls on hung Bluetooth/radio/SMTC calls without spawning extra threads.
-
 #[cfg(test)]
 mod tests {
     use super::*;

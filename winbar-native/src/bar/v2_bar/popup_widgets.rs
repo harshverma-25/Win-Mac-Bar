@@ -1247,8 +1247,7 @@ impl UnifiedBarState {
                 let _ = crate::services::system_actions::set_dnd_state(true);
                 self.widget_timer = crate::widgets::timer::TimerState::new_seconds(25 * 60);
                 self.widget_timer.phase = crate::widgets::timer::TimerPhase::Focus;
-                let _ = self
-                    .widget_timer
+                self.widget_timer
                     .start(crate::widgets::timer::monotonic_now_ms());
                 self.sync_timer_anim_timer();
                 let _ = self.render_bar();
@@ -1256,8 +1255,7 @@ impl UnifiedBarState {
             }
             WidgetAction::HomeStartTimer(secs) => {
                 self.widget_timer = crate::widgets::timer::TimerState::new_seconds(secs);
-                let _ = self
-                    .widget_timer
+                self.widget_timer
                     .start(crate::widgets::timer::monotonic_now_ms());
                 self.sync_timer_anim_timer();
                 let _ = self.render_bar();

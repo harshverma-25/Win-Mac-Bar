@@ -347,6 +347,7 @@ impl PlaybackQueue {
         Some(next_idx)
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Option<&TrackInfo> {
         let index = self.next_index()?;
         self.current = Some(index);

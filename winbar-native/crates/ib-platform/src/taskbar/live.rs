@@ -406,12 +406,11 @@ pub fn apply_taskbar_from_config(
         || auto_hide;
     if any_custom {
         let (cap, current) = probe_taskbar_readonly(false);
-        if cap.shell_tray_found {
-            if let Ok(mut j) =
+        if cap.shell_tray_found
+            && let Ok(mut j) =
                 TaskbarJournal::begin_or_keep(journal_path, cap.explorer_pid, 0, current)
-            {
-                let _ = j.mark_persistent_modified(journal_path);
-            }
+        {
+            let _ = j.mark_persistent_modified(journal_path);
         }
     }
     if let Err(e) = write_hkcu_dword(

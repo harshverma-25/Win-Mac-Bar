@@ -75,6 +75,7 @@ pub struct CompositionHost {
     backdrop_is_dark: Option<bool>,
     last_glass: Option<ResolvedGlass>,
     media_wave: Vec<(SpriteVisual, CompositionRoundedRectangleGeometry)>,
+    #[allow(clippy::type_complexity)]
     media_wave_frame: Option<((f32, f32, f32, f32, Rgba), [f32; 5])>,
     media_wave_brush: Option<windows::UI::Composition::CompositionColorBrush>,
     width_px: f32,
@@ -536,11 +537,11 @@ impl CompositionHost {
             self.enable_backdrop && glass.use_host_backdrop && self.backdrop_supported;
         if want_backdrop {
             let theme_flipped = self.backdrop_is_dark != Some(glass.is_dark);
-            if theme_flipped {
-                if let Some(brush) = build_saturated_backdrop(&self.compositor, glass.is_dark) {
-                    self.backdrop_brush = Some(brush);
-                    self.backdrop_is_dark = Some(glass.is_dark);
-                }
+            if theme_flipped
+                && let Some(brush) = build_saturated_backdrop(&self.compositor, glass.is_dark)
+            {
+                self.backdrop_brush = Some(brush);
+                self.backdrop_is_dark = Some(glass.is_dark);
             }
             if let Some(brush) = self.backdrop_brush.as_ref()
                 && (!prev_use || self.last_glass.is_none() || theme_flipped)
@@ -887,6 +888,7 @@ impl CompositionHost {
     }
 
     /// Reverses the morph: collapses the glass panel smoothly back toward its bar pill on close.
+    #[allow(clippy::too_many_arguments)]
     pub fn play_collapse_to_anchor(
         &self,
         mode: MotionMode,

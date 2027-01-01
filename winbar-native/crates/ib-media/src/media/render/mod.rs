@@ -242,6 +242,7 @@ pub(super) fn draw_v4_wash(
 }
 
 /// Draws a soft tinted icon plate (matching v4's rounded art fallback tile).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn draw_icon_plate(
     dc: &ID2D1DeviceContext,
     factory: &ID2D1Factory1,
