@@ -103,40 +103,37 @@
 
 ## Download
 
-**Free. Open source. Ready to run in seconds.**
+**Free. Open source. Built for Windows 11.**
 
 <table width="100%">
   <tr>
-    <td width="50%" valign="top">
-      <h3>Standalone &nbsp;<code>Recommended</code></h3>
-      <p>
-        Single portable <code>InfinityBar.exe</code> (~5 MB).<br/>
-        Download and run immediately — zero installation required.
-      </p>
+    <td width="50%" valign="top" bgcolor="#201D3E">
+      <h3>🪟 &nbsp; Standalone <sub>· Recommended</sub></h3>
+      <p><sub>Windows 11 · x64 · v3.0.12</sub></p>
+      <p>Just download and run. No installation needed.</p>
       <a href="https://github.com/harshverma-25/infinity-bar/releases/latest/download/InfinityBar.exe">
-        <img src="https://img.shields.io/badge/Download_InfinityBar.exe-2563EB?style=for-the-badge&logo=windows11&logoColor=white" alt="Download Standalone EXE" />
+        <img src="https://img.shields.io/badge/Download%20EXE-%23B8ADFF?style=for-the-badge&logo=windows11&logoColor=16132C" alt="Download standalone InfinityBar.exe" />
       </a>
     </td>
-    <td width="50%" valign="top">
-      <h3>Windows Installer</h3>
-      <p>
-        Traditional setup wizard with Start Menu integration,<br/>
-        optional auto-start on login, and a clean uninstaller.
-      </p>
-      <a href="https://github.com/harshverma-25/infinity-bar/releases/latest">
-        <img src="https://img.shields.io/badge/Get_Setup_Installer-18181B?style=for-the-badge&logo=github&logoColor=white" alt="Download Windows Installer" />
+    <td width="50%" valign="top" bgcolor="#201D3E">
+      <h3>📦 &nbsp; Windows Installer</h3>
+      <p><sub>Windows 11 · x64 · v3.0.12</sub></p>
+      <p>Traditional setup with Start Menu integration and uninstaller.</p>
+      <a href="https://github.com/harshverma-25/infinity-bar/releases/download/v3.0.12/InfinityBar-Setup-v3.0.12.exe">
+        <img src="https://img.shields.io/badge/Download%20Setup-%2394DEF0?style=for-the-badge&logo=windows11&logoColor=16132C" alt="Download Infinity Bar Windows installer" />
       </a>
     </td>
   </tr>
 </table>
 
 <sub>
-  <b>Requirements:</b> Windows 11 (64-bit) &nbsp;·&nbsp; Both editions include built-in silent auto-updates &nbsp;·&nbsp; <a href="https://github.com/harshverma-25/infinity-bar/releases">All Releases, Changelogs &amp; Checksums →</a>
+  Both editions include automatic updates · <a href="https://github.com/harshverma-25/infinity-bar/releases/latest">Latest release</a> · <a href="https://github.com/harshverma-25/infinity-bar/releases">All releases &amp; checksums</a>
 </sub>
 
 <br/><br/>
 
 ---
+
 
 ## Music
 
