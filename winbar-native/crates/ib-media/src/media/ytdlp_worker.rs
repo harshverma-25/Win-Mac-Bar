@@ -582,12 +582,22 @@ pub fn prewarm() {
 
 /// Retires the development worker between bursts of requests without waiting on the UI thread.
 pub fn retire_idle_worker() {
-    if !cfg!(debug_assertions) { return; }
-    let Ok(mut guard) = slot().try_lock() else { return; };
-    if guard.conn.as_ref().is_some_and(|conn| conn.last_used.elapsed() >= Duration::from_secs(60)) {
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    let Ok(mut guard) = slot().try_lock() else {
+        return;
+    };
+    if guard
+        .conn
+        .as_ref()
+        .is_some_and(|conn| conn.last_used.elapsed() >= Duration::from_secs(60))
+    {
         if let Some(mut conn) = guard.conn.take() {
             let _ = conn.child.kill();
-            std::thread::spawn(move || { let _ = conn.child.wait(); });
+            std::thread::spawn(move || {
+                let _ = conn.child.wait();
+            });
         }
     }
 }

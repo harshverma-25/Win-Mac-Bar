@@ -429,7 +429,6 @@ impl MediaAnimState {
                     popup_dirty |= popup_open;
                 }
             }
-
         }
 
         // 2c. Smooth bar music pill hover morph (`0.0` waveform <-> `1.0` transport controls).
@@ -493,7 +492,8 @@ impl MediaAnimState {
 
         // 4c. Gentle breathing ambient glow on active Play/Pause button.
         if playback_dt > 0.0 && is_playing && popup_open && mode != MotionMode::Reduced {
-            self.play_glow_phase = (self.play_glow_phase + playback_dt * 2.4) % std::f32::consts::TAU;
+            self.play_glow_phase =
+                (self.play_glow_phase + playback_dt * 2.4) % std::f32::consts::TAU;
             popup_dirty = true;
         }
 
@@ -658,15 +658,19 @@ impl MediaAnimState {
         }
 
         // 14. Marquee title scrolling (only when `config.media_scroll_title` & not reduced motion).
-        if scroll_title && mode != MotionMode::Reduced && (is_playing || marquee_bar_active || marquee_hero_active) {
+        if scroll_title
+            && mode != MotionMode::Reduced
+            && (is_playing || marquee_bar_active || marquee_hero_active)
+        {
             if marquee_bar_active {
                 let previous = self.marquee_bar_elapsed;
                 self.marquee_bar_elapsed += playback_dt;
-                bar_dirty |= self.marquee_bar_overflow.map_or(
-                    playback_dt > 0.0,
-                    |overflow| Self::marquee_offset(previous, overflow, 22.0)
-                        != Self::marquee_offset(self.marquee_bar_elapsed, overflow, 22.0),
-                );
+                bar_dirty |= self
+                    .marquee_bar_overflow
+                    .map_or(playback_dt > 0.0, |overflow| {
+                        Self::marquee_offset(previous, overflow, 22.0)
+                            != Self::marquee_offset(self.marquee_bar_elapsed, overflow, 22.0)
+                    });
             } else {
                 self.marquee_bar_elapsed = 0.0;
             }
@@ -711,17 +715,19 @@ impl MediaAnimState {
             || self.wheel_pulse > 0.01
             || self.dismiss_pop_t > 0.01
             || self.art_fade_t < 0.999
-            || (popup_open && ((self.tab_indicator_target - self.tab_indicator_pos).abs() > 0.002
-            || self.tab_indicator_vel.abs() > 0.01
-            || self.tab_content_t < 0.999))
+            || (popup_open
+                && ((self.tab_indicator_target - self.tab_indicator_pos).abs() > 0.002
+                    || self.tab_indicator_vel.abs() > 0.01
+                    || self.tab_content_t < 0.999))
             || ((if self.bar_hover_target { 1.0 } else { 0.0 }) - self.bar_hover_t).abs() > 0.004
             || self.beat_pulse > 0.01
             || (self.pill_width_target > 1.0
                 && (self.pill_width_target - self.pill_width).abs() > 0.35)
-            || (popup_open && (((if seek_hovered { 1.0 } else { 0.0 }) - self.seek_hover_t).abs() > 0.008
-            || ((if menu_open { 1.0 } else { 0.0 }) - self.menu_open_t).abs() > 0.01
-            || !self.queued_flash.is_empty()
-            || self.thumb_fades.values().any(|&v| v < 0.999)))
+            || (popup_open
+                && (((if seek_hovered { 1.0 } else { 0.0 }) - self.seek_hover_t).abs() > 0.008
+                    || ((if menu_open { 1.0 } else { 0.0 }) - self.menu_open_t).abs() > 0.01
+                    || !self.queued_flash.is_empty()
+                    || self.thumb_fades.values().any(|&v| v < 0.999)))
         {
             return true;
         }

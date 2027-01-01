@@ -246,10 +246,16 @@ impl TextRenderer {
         };
         let width_style = (
             ((style.size_dip * self.font_scale).max(8.0) * 10.0).round() as u32,
-            if style.semibold { FontWeight::SemiBold } else { FontWeight::Regular },
+            if style.semibold {
+                FontWeight::SemiBold
+            } else {
+                FontWeight::Regular
+            },
             style.centered,
         );
-        if let Some(width) = self.widths.get(family)
+        if let Some(width) = self
+            .widths
+            .get(family)
             .and_then(|styles| styles.get(&width_style))
             .and_then(|titles| titles.get(text))
         {
@@ -271,8 +277,12 @@ impl TextRenderer {
                 self.widths.clear();
                 self.width_count = 0;
             }
-            self.widths.entry(family).or_default()
-                .entry(width_style).or_default().insert(text.to_owned(), width);
+            self.widths
+                .entry(family)
+                .or_default()
+                .entry(width_style)
+                .or_default()
+                .insert(text.to_owned(), width);
             self.width_count += 1;
             width
         } else {

@@ -12,7 +12,9 @@ use std::sync::{Arc, Mutex};
 
 use windows::Foundation::{TimeSpan, TypedEventHandler, Uri};
 use windows::Media::Core::MediaSource;
-use windows::Media::Playback::{MediaPlaybackSession, MediaPlaybackState, MediaPlayer, MediaPlayerFailedEventArgs};
+use windows::Media::Playback::{
+    MediaPlaybackSession, MediaPlaybackState, MediaPlayer, MediaPlayerFailedEventArgs,
+};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator, eMultimedia, eRender};
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
@@ -195,28 +197,31 @@ impl MediaFoundationPlayer {
                 if let Ok(session) = p.PlaybackSession() {
                     let events = Arc::clone(&self.events);
                     let hwnd = Arc::clone(&self.notify_hwnd);
-                    let handler = TypedEventHandler::<MediaPlaybackSession, windows::core::IInspectable>::new(
-                        move |_, _| {
-                            if let Ok(mut queue) = events.lock()
-                                && queue.len() < 16
-                                && !queue.iter().any(|event| matches!(event, MediaBackendEvent::StateChanged))
-                            {
-                                queue.push_back(MediaBackendEvent::StateChanged);
-                                let raw = hwnd.load(Ordering::Acquire);
-                                if raw != 0 {
-                                    unsafe {
-                                        let _ = PostMessageW(
-                                            Some(HWND(raw as *mut _)),
-                                            WM_APP_MEDIA_BACKEND_EVENT,
-                                            WPARAM(0),
-                                            LPARAM(0),
-                                        );
-                                    }
+                    let handler = TypedEventHandler::<
+                        MediaPlaybackSession,
+                        windows::core::IInspectable,
+                    >::new(move |_, _| {
+                        if let Ok(mut queue) = events.lock()
+                            && queue.len() < 16
+                            && !queue
+                                .iter()
+                                .any(|event| matches!(event, MediaBackendEvent::StateChanged))
+                        {
+                            queue.push_back(MediaBackendEvent::StateChanged);
+                            let raw = hwnd.load(Ordering::Acquire);
+                            if raw != 0 {
+                                unsafe {
+                                    let _ = PostMessageW(
+                                        Some(HWND(raw as *mut _)),
+                                        WM_APP_MEDIA_BACKEND_EVENT,
+                                        WPARAM(0),
+                                        LPARAM(0),
+                                    );
                                 }
                             }
-                            Ok(())
-                        },
-                    );
+                        }
+                        Ok(())
+                    });
                     self.state_changed_token = session.PlaybackStateChanged(&handler).ok();
                 }
 
@@ -246,7 +251,9 @@ impl MediaFoundationPlayer {
             let _ = player.Pause();
             let _ = player.SetSource(None::<&windows::Media::Playback::IMediaPlaybackSource>);
         }
-        if let Ok(mut events) = self.events.lock() { events.clear(); }
+        if let Ok(mut events) = self.events.lock() {
+            events.clear();
+        }
         self.active_track = None;
     }
 

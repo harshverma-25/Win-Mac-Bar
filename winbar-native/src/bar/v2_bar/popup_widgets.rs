@@ -205,7 +205,11 @@ impl UnifiedBarState {
 
     pub(super) fn has_weather_widget(&self) -> bool {
         let cfg = self.runtime.config();
-        cfg.layout.left.iter().chain(&cfg.layout.center).chain(&cfg.layout.right)
+        cfg.layout
+            .left
+            .iter()
+            .chain(&cfg.layout.center)
+            .chain(&cfg.layout.right)
             .any(|w| w == "weather")
     }
 
@@ -259,12 +263,14 @@ impl UnifiedBarState {
         let hovered = has_widget && self.hovered == Some("weather");
         let anim = &self.weather_ui.anim;
         let layout_moving = has_widget && (anim.bar_width_tgt - anim.bar_width_cur).abs() > 0.25;
-        let want = layout_moving || ((popup_open || hovered) && anim.needs_tick(
-            mode,
-            popup_open && self.weather_ui.is_refreshing,
-            popup_open && self.weather_ui.search_open,
-            true,
-        ));
+        let want = layout_moving
+            || ((popup_open || hovered)
+                && anim.needs_tick(
+                    mode,
+                    popup_open && self.weather_ui.is_refreshing,
+                    popup_open && self.weather_ui.search_open,
+                    true,
+                ));
         let want_fast = popup_open;
         if want && (!self.weather_anim_active || self.weather_anim_fast != want_fast) {
             self.weather_anim_active = true;

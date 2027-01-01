@@ -53,9 +53,9 @@ use crate::media::smtc::{
 };
 use crate::media::{
     LOCAL_PAGE_SIZE, MAX_AUTO_RETRIES, MAX_CONSECUTIVE_SKIPS, MAX_MIDSONG_RECONNECTS,
-    MEDIA_POPUP_W_DIP, MIDSONG_STABLE_SEC, MediaSnapshot, MediaTab,
-    PREV_RESTART_SEC, RADIO_PREFETCH_THRESHOLD, RepeatMode,
-    STALL_TIMEOUT_SEC, TrackSource, retry_delay_ms_for_attempt, retry_tier_for_preferred,
+    MEDIA_POPUP_W_DIP, MIDSONG_STABLE_SEC, MediaSnapshot, MediaTab, PREV_RESTART_SEC,
+    RADIO_PREFETCH_THRESHOLD, RepeatMode, STALL_TIMEOUT_SEC, TrackSource,
+    retry_delay_ms_for_attempt, retry_tier_for_preferred,
 };
 use crate::platform::com::ApartmentGuard;
 use crate::popups::PopupManager;

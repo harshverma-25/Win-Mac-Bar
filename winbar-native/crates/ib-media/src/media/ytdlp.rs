@@ -152,9 +152,17 @@ pub fn extract_video_id(url: &str) -> Option<String> {
 }
 
 pub fn stream_identity(url: &str) -> String {
-    let youtube_host = crate::media::stream_proxy::parse_url_parts(url)
-        .is_some_and(|(_, host, _, _)| matches!(host.to_ascii_lowercase().as_str(),
-            "youtube.com" | "www.youtube.com" | "m.youtube.com" | "music.youtube.com" | "youtu.be"));
+    let youtube_host =
+        crate::media::stream_proxy::parse_url_parts(url).is_some_and(|(_, host, _, _)| {
+            matches!(
+                host.to_ascii_lowercase().as_str(),
+                "youtube.com"
+                    | "www.youtube.com"
+                    | "m.youtube.com"
+                    | "music.youtube.com"
+                    | "youtu.be"
+            )
+        });
     if youtube_host && let Some(id) = extract_video_id(url) {
         return format!("https://www.youtube.com/watch?v={id}");
     }
@@ -955,9 +963,11 @@ type PreparedSource = (String, u8, String, windows::Media::Core::MediaSource);
 static PREPARED: Mutex<Option<PreparedSource>> = Mutex::new(None);
 static PREFETCH_RETRY: Mutex<Option<(String, Instant)>> = Mutex::new(None);
 
-pub fn take_prepared_source(video_url: &str, tier: u8, stream: &ResolvedStream)
-    -> Option<windows::Media::Core::MediaSource>
-{
+pub fn take_prepared_source(
+    video_url: &str,
+    tier: u8,
+    stream: &ResolvedStream,
+) -> Option<windows::Media::Core::MediaSource> {
     let identity = stream_identity(video_url);
     let mut slot = PREPARED.lock().ok()?;
     if slot.as_ref().is_some_and(|(key, saved_tier, url, _)| {
@@ -969,51 +979,77 @@ pub fn take_prepared_source(video_url: &str, tier: u8, stream: &ResolvedStream)
 }
 
 pub fn preload_youtube_stream(video_url: String, tier: u8) -> bool {
-    if !is_valid_http_url(&video_url) { return false; }
+    if !is_valid_http_url(&video_url) {
+        return false;
+    }
     let video_url = stream_identity(&video_url);
     let key = cache_key(&video_url, tier);
     if let Ok(mut slot) = PREPARED.lock() {
         if slot.as_ref().is_some_and(|(id, saved_tier, remote, _)| {
-            id == &video_url && *saved_tier == tier &&
-                cached_stream(&key).is_some_and(|(stream, _)| &stream.stream_url == remote)
-        }) { return true; }
+            id == &video_url
+                && *saved_tier == tier
+                && cached_stream(&key).is_some_and(|(stream, _)| &stream.stream_url == remote)
+        }) {
+            return true;
+        }
         slot.take();
     }
-    if PREFETCH_RETRY.lock().is_ok_and(|slot| slot.as_ref().is_some_and(|(id, until)|
-        id == &key && Instant::now() < *until)) { return false; }
+    if PREFETCH_RETRY.lock().is_ok_and(|slot| {
+        slot.as_ref()
+            .is_some_and(|(id, until)| id == &key && Instant::now() < *until)
+    }) {
+        return false;
+    }
     let cancel = Arc::new(AtomicBool::new(false));
     {
-        let Ok(mut jobs) = inflight_preloads().lock() else { return false };
-        if jobs.contains_key(&video_url) || jobs.len() >= 2 { return false; }
+        let Ok(mut jobs) = inflight_preloads().lock() else {
+            return false;
+        };
+        if jobs.contains_key(&video_url) || jobs.len() >= 2 {
+            return false;
+        }
         jobs.insert(video_url.clone(), cancel.clone());
     }
     let job_url = video_url.clone();
-    let result = std::thread::Builder::new().name("winbar-v3-ytdlp-preload".into()).spawn(move || {
-        let prepared = (|| {
-            let ServiceOutcome::Success(stream) =
-                resolve_audio_stream_cancellable(&job_url, tier, false, &cancel) else { return None };
-            let url = crate::media::stream_proxy::register_stream(&job_url, &stream)?;
-            if cancel.load(Ordering::Acquire) { return None; }
-            let ServiceOutcome::Success(source) =
-                crate::media::backend::MediaFoundationPlayer::open_stream_source(&url, &cancel)
-            else { return None };
-            let _ = crate::media::stream_proxy::preload_head_cancellable(&job_url, &stream, &cancel);
-            Some((job_url.clone(), tier, stream.stream_url, source))
-        })();
-        if let Ok(mut jobs) = inflight_preloads().lock() {
-            if !cancel.load(Ordering::Acquire) {
-                if let Some(prepared) = prepared {
-                    if let Ok(mut slot) = PREPARED.lock() {
-                        *slot = Some(prepared);
-                    }
-                } else if let Ok(mut retry) = PREFETCH_RETRY.lock() {
-                    *retry = Some((key, Instant::now() + Duration::from_secs(3)));
+    let result = std::thread::Builder::new()
+        .name("winbar-v3-ytdlp-preload".into())
+        .spawn(move || {
+            let prepared = (|| {
+                let ServiceOutcome::Success(stream) =
+                    resolve_audio_stream_cancellable(&job_url, tier, false, &cancel)
+                else {
+                    return None;
+                };
+                let url = crate::media::stream_proxy::register_stream(&job_url, &stream)?;
+                if cancel.load(Ordering::Acquire) {
+                    return None;
                 }
+                let ServiceOutcome::Success(source) =
+                    crate::media::backend::MediaFoundationPlayer::open_stream_source(&url, &cancel)
+                else {
+                    return None;
+                };
+                let _ = crate::media::stream_proxy::preload_head_cancellable(
+                    &job_url, &stream, &cancel,
+                );
+                Some((job_url.clone(), tier, stream.stream_url, source))
+            })();
+            if let Ok(mut jobs) = inflight_preloads().lock() {
+                if !cancel.load(Ordering::Acquire) {
+                    if let Some(prepared) = prepared {
+                        if let Ok(mut slot) = PREPARED.lock() {
+                            *slot = Some(prepared);
+                        }
+                    } else if let Ok(mut retry) = PREFETCH_RETRY.lock() {
+                        *retry = Some((key, Instant::now() + Duration::from_secs(3)));
+                    }
+                }
+                jobs.remove(&job_url);
             }
-            jobs.remove(&job_url);
-        }
-    });
-    if result.is_err() && let Ok(mut jobs) = inflight_preloads().lock() {
+        });
+    if result.is_err()
+        && let Ok(mut jobs) = inflight_preloads().lock()
+    {
         jobs.remove(&video_url);
     }
     false

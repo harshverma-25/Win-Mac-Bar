@@ -357,9 +357,25 @@ mod tests {
         let mut anim = BarIconAnimState::default();
         anim.seed_battery(80);
         assert!(anim.is_idle(MotionMode::Expressive, None, 80.0, true, false, false));
-        assert!(!anim.step_dt(0.016, MotionMode::Expressive, None, 80.0, true, false, false));
+        assert!(!anim.step_dt(
+            0.016,
+            MotionMode::Expressive,
+            None,
+            80.0,
+            true,
+            false,
+            false
+        ));
         assert_eq!(anim.charge_shimmer, 0.0);
-        assert!(anim.step_dt(0.016, MotionMode::Expressive, Some("control_center"), 80.0, true, false, false));
+        assert!(anim.step_dt(
+            0.016,
+            MotionMode::Expressive,
+            Some("control_center"),
+            80.0,
+            true,
+            false,
+            false
+        ));
         assert!(anim.charge_shimmer > 0.0);
     }
 

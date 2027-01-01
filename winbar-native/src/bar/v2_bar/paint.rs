@@ -304,11 +304,20 @@ impl UnifiedBarState {
         let blur_rgb = (glass.tint.r, glass.tint.g, glass.tint.b);
         // Vibrant Composition `HostBackdropBrush` + `DWMWA_USE_HOSTBACKDROPBRUSH` owns blur+saturation.
         // Do NOT call `clear_window_blur` here — `ACCENT_DISABLED` kills `HostBackdropBrush` on Win11 26H2!
-        let backdrop_key = (style, [
-            self.screen_w.to_bits(), self.bar_height.to_bits(), left_w.to_bits(),
-            center_w.to_bits(), right_w.to_bits(), top_pad.to_bits(), dpi,
-            cfg_radius as u32, cfg_corner_style as u32,
-        ]);
+        let backdrop_key = (
+            style,
+            [
+                self.screen_w.to_bits(),
+                self.bar_height.to_bits(),
+                left_w.to_bits(),
+                center_w.to_bits(),
+                right_w.to_bits(),
+                top_pad.to_bits(),
+                dpi,
+                cfg_radius as u32,
+                cfg_corner_style as u32,
+            ],
+        );
         if self.backdrop_key != Some(backdrop_key) {
             match geom.style {
                 BarStyle::Docked => {
