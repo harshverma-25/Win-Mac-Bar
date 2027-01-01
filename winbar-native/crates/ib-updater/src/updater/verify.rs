@@ -22,10 +22,13 @@ pub fn manifest_signed_text(version: &str, size: u64, sha256_hex: &str, url: &st
 }
 
 /// Extracts the base64 key line from `res/update-key.txt`, returning `None` if unconfigured.
+/// Strips any leading UTF-8 BOM (`\u{feff}`) written by Windows PowerShell `Set-Content -Encoding UTF8`.
 pub fn embedded_public_key_b64() -> Option<&'static str> {
     EMBEDDED_PUBLIC_KEY_RAW
+        .strip_prefix('\u{feff}')
+        .unwrap_or(EMBEDDED_PUBLIC_KEY_RAW)
         .lines()
-        .map(str::trim)
+        .map(|l| l.trim_start_matches('\u{feff}').trim())
         .find(|l| !l.is_empty() && !l.starts_with('#'))
 }
 
@@ -335,5 +338,12 @@ mod tests {
     #[test]
     fn verify_rejects_malformed_lengths() {
         assert!(verify_ecdsa_p256("AAAA", b"hi", "AAAA").is_err());
+    }
+
+    #[test]
+    fn embedded_public_key_decodes_to_64_bytes() {
+        let key = embedded_public_key_b64().expect("public key present");
+        let raw = crate::media::ytdlp_worker::decode_base64(key).expect("valid base64");
+        assert!(raw.len() == 64 || raw.len() == 65);
     }
 }

@@ -2,6 +2,12 @@
 
 All notable changes to **Infinity Bar** are documented in this file.
 
+## [3.0.10] - 2027-01-01
+
+### Fixed
+- Fixed `Update check failed: Invalid base64 public key` caused by a leading UTF-8 BOM in `winbar-native/res/update-key.txt` (both stripped the BOM in `embedded_public_key_b64()` and rewrote the key file without a BOM).
+- Added regression test `embedded_public_key_decodes_to_64_bytes`.
+
 ## [3.0.9] - 2027-01-01
 
 ### Changed & Optimized
@@ -24,3 +30,4 @@ All notable changes to **Infinity Bar** are documented in this file.
 ### Fixed
 - Retried late browser SMTC thumbnails, raised the thumbnail size cap to 2 MB, and stabilized bar bitmap cache keys.
 - Fixed Inno Setup `AppId` brace check in `.github/workflows/release.yml`.
+
