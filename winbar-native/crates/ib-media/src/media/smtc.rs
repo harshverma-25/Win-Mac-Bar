@@ -71,12 +71,7 @@ fn find_session(
     manager: &GlobalSystemMediaTransportControlsSessionManager,
     preferred_app_id: Option<&str>,
 ) -> Option<GlobalSystemMediaTransportControlsSession> {
-    let cur_id = manager
-        .GetCurrentSession()
-        .ok()
-        .and_then(|c| c.SourceAppUserModelId().ok())
-        .map(|s| s.to_string_lossy())
-        .filter(|id| !is_own_winbar_session(id));
+    let current = manager.GetCurrentSession().ok();
 
     let pref = preferred_app_id.filter(|s| !s.is_empty() && !is_own_winbar_session(s));
 
@@ -86,6 +81,9 @@ fn find_session(
         && let Ok(count) = list.Size()
     {
         for i in 0..count {
+            if crate::media::process::shutting_down() {
+                return None;
+            }
             let Ok(sess) = list.GetAt(i) else {
                 continue;
             };
@@ -107,9 +105,7 @@ fn find_session(
             let is_playing =
                 status == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
             let is_preferred = pref.is_some_and(|p| app_id.eq_ignore_ascii_case(p));
-            let is_current = cur_id
-                .as_deref()
-                .is_some_and(|c| app_id.eq_ignore_ascii_case(c));
+            let is_current = current.as_ref().is_some_and(|c| c == &sess);
             let has_title = sess
                 .TryGetMediaPropertiesAsync()
                 .ok()
@@ -229,6 +225,7 @@ pub fn query_smtc_snapshot_with_manager(
         .unwrap_or((0.0, 0.0));
 
     ServiceOutcome::Success(MediaSnapshot {
+        smtc_session: Some(current),
         has_session: true,
         app_id,
         app_name,
@@ -272,6 +269,9 @@ pub fn request_smtc_manager() -> Option<GlobalSystemMediaTransportControlsSessio
 
 /// Queries the preferred SMTC session (falling back to any Playing external session) without mutating playback.
 pub fn query_smtc_snapshot_for(preferred_app_id: Option<&str>) -> ServiceOutcome<MediaSnapshot> {
+    if crate::media::process::shutting_down() {
+        return ServiceOutcome::Cancelled;
+    }
     let manager = match request_manager() {
         Ok(m) => m,
         Err(ServiceOutcome::Unavailable(msg)) => return ServiceOutcome::Unavailable(msg),
@@ -282,6 +282,9 @@ pub fn query_smtc_snapshot_for(preferred_app_id: Option<&str>) -> ServiceOutcome
 
 /// Reads raw encoded thumbnail bytes (capped at 2 MB) from the active SMTC session.
 pub fn read_smtc_thumbnail_bytes(preferred_app_id: Option<&str>) -> Option<Vec<u8>> {
+    if crate::media::process::shutting_down() {
+        return None;
+    }
     let manager = request_manager().ok()?;
     let sess = find_session(&manager, preferred_app_id)?;
     let props_op = sess.TryGetMediaPropertiesAsync().ok()?;
@@ -304,36 +307,48 @@ pub fn read_smtc_thumbnail_bytes(preferred_app_id: Option<&str>) -> Option<Vec<u
     Some(buf)
 }
 
-/// Toggles Play/Pause on the active or preferred SMTC session (falls back to `VK_MEDIA_PLAY_PAUSE`).
-pub fn smtc_play_pause(preferred_app_id: Option<&str>) -> ServiceOutcome<bool> {
-    let fallback = || {
-        if crate::media::audio_fallback::send_media_play_pause() {
-            ServiceOutcome::Success(true)
-        } else {
-            ServiceOutcome::Unavailable("No active media session".to_owned())
+pub type ExternalSession = GlobalSystemMediaTransportControlsSession;
+
+#[derive(Clone, Copy)]
+pub enum ExternalCommand {
+    Play,
+    Pause,
+    Previous,
+    Next,
+    Seek(f64),
+}
+
+/// Operates on the same WinRT session that supplied the displayed snapshot.
+pub fn command_external(
+    session: &ExternalSession,
+    command: ExternalCommand,
+) -> ServiceOutcome<bool> {
+    let operation = match command {
+        ExternalCommand::Play => session.TryPlayAsync(),
+        ExternalCommand::Pause => session.TryPauseAsync(),
+        ExternalCommand::Previous => session.TrySkipPreviousAsync(),
+        ExternalCommand::Next => session.TrySkipNextAsync(),
+        ExternalCommand::Seek(position) if position.is_finite() && position >= 0.0 => {
+            session.TryChangePlaybackPositionAsync((position * 10_000_000.0).round() as i64)
+        }
+        ExternalCommand::Seek(_) => {
+            return ServiceOutcome::Unavailable("Invalid seek position".to_owned());
         }
     };
-    if preferred_app_id.is_some_and(|s| s.starts_with("audio-fallback:")) {
-        return fallback();
-    }
-    let manager = match request_manager() {
-        Ok(m) => m,
-        Err(_) => return fallback(),
-    };
-    let Some(sess) = find_session(&manager, preferred_app_id) else {
-        return fallback();
-    };
-    let op = match sess.TryTogglePlayPauseAsync() {
-        Ok(o) => o,
-        Err(err) => {
+    let operation = match operation {
+        Ok(operation) => operation,
+        Err(error) => {
             return ServiceOutcome::Failure {
-                code: Some(err.code().0),
-                message: format!("Play/Pause failed: {}", format_hresult(err.code().0)),
+                code: Some(error.code().0),
+                message: format!(
+                    "External media command failed: {}",
+                    format_hresult(error.code().0)
+                ),
             };
         }
     };
-    match await_winrt_op!(op, SMTC_TIMEOUT) {
-        Ok(ok) => ServiceOutcome::Success(ok),
+    match await_winrt_op!(operation, SMTC_TIMEOUT) {
+        Ok(accepted) => ServiceOutcome::Success(accepted),
         Err(ServiceOutcome::Timeout) => ServiceOutcome::Timeout,
         Err(ServiceOutcome::Cancelled) => ServiceOutcome::Cancelled,
         Err(ServiceOutcome::Failure { code, message }) => ServiceOutcome::Failure { code, message },
@@ -341,110 +356,52 @@ pub fn smtc_play_pause(preferred_app_id: Option<&str>) -> ServiceOutcome<bool> {
     }
 }
 
-/// Skips to the previous track on the active or preferred SMTC session (falls back to `VK_MEDIA_PREV_TRACK`).
-pub fn smtc_prev(preferred_app_id: Option<&str>) -> ServiceOutcome<bool> {
-    let fallback = || {
-        if crate::media::audio_fallback::send_media_prev() {
-            ServiceOutcome::Success(true)
-        } else {
-            ServiceOutcome::Unavailable("No active media session".to_owned())
-        }
-    };
-    if preferred_app_id.is_some_and(|s| s.starts_with("audio-fallback:")) {
-        return fallback();
+pub fn pause_for_internal_playback(
+    observed: &ExternalSession,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    let playing = GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
+    if cancel.load(Ordering::Acquire) {
+        return Err("Playback selection changed.".to_owned());
     }
-    let manager = match request_manager() {
-        Ok(m) => m,
-        Err(_) => return fallback(),
-    };
-    let Some(sess) = find_session(&manager, preferred_app_id) else {
-        return fallback();
-    };
-    let op = match sess.TrySkipPreviousAsync() {
-        Ok(o) => o,
-        Err(err) => {
-            return ServiceOutcome::Failure {
-                code: Some(err.code().0),
-                message: format!("Previous track failed: {}", format_hresult(err.code().0)),
-            };
-        }
-    };
-    match await_winrt_op!(op, SMTC_TIMEOUT) {
-        Ok(ok) => ServiceOutcome::Success(ok),
-        Err(ServiceOutcome::Timeout) => ServiceOutcome::Timeout,
-        Err(ServiceOutcome::Cancelled) => ServiceOutcome::Cancelled,
-        Err(ServiceOutcome::Failure { code, message }) => ServiceOutcome::Failure { code, message },
-        Err(other) => ServiceOutcome::Unavailable(other.user_message()),
-    }
-}
 
-/// Skips to the next track on the active or preferred SMTC session (falls back to `VK_MEDIA_NEXT_TRACK`).
-pub fn smtc_next(preferred_app_id: Option<&str>) -> ServiceOutcome<bool> {
-    let fallback = || {
-        if crate::media::audio_fallback::send_media_next() {
-            ServiceOutcome::Success(true)
-        } else {
-            ServiceOutcome::Unavailable("No active media session".to_owned())
+    if observed
+        .GetPlaybackInfo()
+        .and_then(|info| info.PlaybackStatus())
+        .ok()
+        == Some(playing)
+    {
+        let paused = command_external(observed, ExternalCommand::Pause);
+        if !matches!(paused, ServiceOutcome::Success(true)) {
+            return Err(
+                "Could not pause the external player. Pause it before starting Music.".to_owned(),
+            );
         }
-    };
-    if preferred_app_id.is_some_and(|s| s.starts_with("audio-fallback:")) {
-        return fallback();
     }
-    let manager = match request_manager() {
-        Ok(m) => m,
-        Err(_) => return fallback(),
-    };
-    let Some(sess) = find_session(&manager, preferred_app_id) else {
-        return fallback();
-    };
-    let op = match sess.TrySkipNextAsync() {
-        Ok(o) => o,
-        Err(err) => {
-            return ServiceOutcome::Failure {
-                code: Some(err.code().0),
-                message: format!("Next track failed: {}", format_hresult(err.code().0)),
-            };
+    if cancel.load(Ordering::Acquire) {
+        return Err("Playback selection changed.".to_owned());
+    }
+    let manager = request_manager().map_err(|error| error.user_message())?;
+    let sessions = manager.GetSessions().map_err(|error| error.to_string())?;
+    let count = sessions.Size().map_err(|error| error.to_string())?;
+    for index in 0..count {
+        let session = sessions.GetAt(index).map_err(|error| error.to_string())?;
+        let id = session
+            .SourceAppUserModelId()
+            .map_err(|error| error.to_string())?;
+        if !is_own_winbar_session(&id.to_string_lossy())
+            && session
+                .GetPlaybackInfo()
+                .and_then(|info| info.PlaybackStatus())
+                .is_ok_and(|status| status == playing)
+        {
+            return Err(
+                "External audio is still playing. Pause it before starting Music.".to_owned(),
+            );
         }
-    };
-    match await_winrt_op!(op, SMTC_TIMEOUT) {
-        Ok(ok) => ServiceOutcome::Success(ok),
-        Err(ServiceOutcome::Timeout) => ServiceOutcome::Timeout,
-        Err(ServiceOutcome::Cancelled) => ServiceOutcome::Cancelled,
-        Err(ServiceOutcome::Failure { code, message }) => ServiceOutcome::Failure { code, message },
-        Err(other) => ServiceOutcome::Unavailable(other.user_message()),
     }
-}
-
-/// Seeks the active or preferred SMTC session to `position_sec`.
-pub fn smtc_seek(preferred_app_id: Option<&str>, position_sec: f64) -> ServiceOutcome<bool> {
-    if !position_sec.is_finite() || position_sec < 0.0 {
-        return ServiceOutcome::Unavailable("Invalid seek position".to_owned());
-    }
-    let manager = match request_manager() {
-        Ok(m) => m,
-        Err(ServiceOutcome::Unavailable(msg)) => return ServiceOutcome::Unavailable(msg),
-        Err(other) => return ServiceOutcome::Unavailable(other.user_message()),
-    };
-    let Some(sess) = find_session(&manager, preferred_app_id) else {
-        return ServiceOutcome::Unavailable("No active media session".to_owned());
-    };
-    let ticks = (position_sec * 10_000_000.0).round() as i64;
-    let op = match sess.TryChangePlaybackPositionAsync(ticks) {
-        Ok(o) => o,
-        Err(err) => {
-            return ServiceOutcome::Failure {
-                code: Some(err.code().0),
-                message: format!("Seek failed: {}", format_hresult(err.code().0)),
-            };
-        }
-    };
-    match await_winrt_op!(op, SMTC_TIMEOUT) {
-        Ok(ok) => ServiceOutcome::Success(ok),
-        Err(ServiceOutcome::Timeout) => ServiceOutcome::Timeout,
-        Err(ServiceOutcome::Cancelled) => ServiceOutcome::Cancelled,
-        Err(ServiceOutcome::Failure { code, message }) => ServiceOutcome::Failure { code, message },
-        Err(other) => ServiceOutcome::Unavailable(other.user_message()),
-    }
+    Ok(())
 }
 
 /// Launches Spotify using the registered `spotify:` protocol URI (no shell text).

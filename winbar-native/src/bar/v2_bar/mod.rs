@@ -48,14 +48,13 @@ use crate::media::backend::{MediaBackendEvent, MediaFoundationPlayer, PlaybackBa
 use crate::media::library::{filter_tracks, scan_configured_folders_cached};
 use crate::media::render::{MediaAction, MediaHit, compute_media_popup_height, draw_media_popup};
 use crate::media::smtc::{
-    open_music_folder, open_spotify_app, query_smtc_snapshot_for, read_smtc_thumbnail_bytes,
-    smtc_next, smtc_play_pause, smtc_prev, smtc_seek,
+    ExternalCommand, ExternalSession, command_external, open_music_folder, open_spotify_app,
+    query_smtc_snapshot_for, read_smtc_thumbnail_bytes,
 };
 use crate::media::{
-    LOCAL_PAGE_SIZE, MAX_AUTO_RETRIES, MAX_CONSECUTIVE_SKIPS, MAX_MIDSONG_RECONNECTS,
-    MEDIA_POPUP_W_DIP, MIDSONG_STABLE_SEC, MediaSnapshot, MediaTab, PREV_RESTART_SEC,
-    RADIO_PREFETCH_THRESHOLD, RepeatMode, STALL_TIMEOUT_SEC, TrackSource,
-    retry_delay_ms_for_attempt, retry_tier_for_preferred,
+    LOCAL_PAGE_SIZE, MAX_AUTO_RETRIES, MAX_CONSECUTIVE_SKIPS, MEDIA_POPUP_W_DIP, MediaSnapshot,
+    MediaTab, PREV_RESTART_SEC, RADIO_PREFETCH_THRESHOLD, RepeatMode, STALL_TIMEOUT_SEC,
+    TrackSource, retry_delay_ms_for_attempt, retry_tier_for_preferred,
 };
 use crate::platform::com::ApartmentGuard;
 use crate::popups::PopupManager;
@@ -200,10 +199,11 @@ enum SpotlightAsyncEvent {
 
 /// Async results delivered off-thread for SMTC transport, local scans, art, radio & yt-dlp streaming.
 enum MediaAsyncEvent {
-    Snapshot(ServiceOutcome<MediaSnapshot>),
+    Snapshot(Instant, ServiceOutcome<MediaSnapshot>),
     LocalLibrary(Vec<crate::media::TrackInfo>),
     OnlineSearch {
         token: u64,
+        query: String,
         outcome: ServiceOutcome<Vec<crate::media::TrackInfo>>,
     },
     SearchSuggestions {
@@ -216,14 +216,12 @@ enum MediaAsyncEvent {
         tier: u8,
         track: crate::media::TrackInfo,
         resume_pos_sec: f64,
+        proxy_failure: Option<crate::media::stream_proxy::StreamFailure>,
+        loopback_route: Option<String>,
         outcome: ServiceOutcome<(
             crate::media::ytdlp_worker::ResolvedStream,
             windows::Media::Core::MediaSource,
         )>,
-    },
-    RadioTracks {
-        play_gen: u64,
-        tracks: Vec<crate::media::TrackInfo>,
     },
     ThumbBytes {
         url: String,
@@ -342,6 +340,47 @@ pub(super) enum BarUpdateEvent {
     InstallDevReady(String),
 }
 
+struct NativeCapturePeek {
+    id: u64,
+    landed: bool,
+    pending: Option<crate::widgets::user::ScreenshotPeekState>,
+}
+
+struct SuspendedInternal {
+    snapshot: MediaSnapshot,
+    ambient: Option<Rgba>,
+}
+
+type RadioResult = ServiceOutcome<Vec<crate::media::TrackInfo>>;
+
+struct RadioRequest {
+    play_gen: u64,
+    advance: bool,
+    cancel: crate::services::CancelFlag,
+    result: std::sync::Arc<std::sync::Mutex<Option<RadioResult>>>,
+}
+
+type HandoffOutcome = Option<(Instant, std::result::Result<(), String>)>;
+
+struct InternalHandoff {
+    track: crate::media::TrackInfo,
+    cancel: crate::services::CancelFlag,
+    result: std::sync::Arc<std::sync::Mutex<HandoffOutcome>>,
+}
+
+struct PendingMediaSeek {
+    target: f64,
+    confirmed: bool,
+    deadline: Instant,
+    next: Option<f64>,
+}
+
+#[derive(Default)]
+struct MediaHistoryWrites {
+    pending: Option<Vec<crate::media::TrackInfo>>,
+    running: bool,
+}
+
 struct UnifiedBarState {
     runtime: AppRuntime,
     gpu: GpuDevice,
@@ -407,12 +446,32 @@ struct UnifiedBarState {
     media_wave: Option<(f32, f32, f32, f32, Rgba)>,
     media_bar_marquee: Option<f32>,
     media_last_poll: Option<Instant>,
+    media_seek: Option<PendingMediaSeek>,
+    media_history_writes: std::sync::Arc<std::sync::Mutex<MediaHistoryWrites>>,
+    media_last_smtc_sample: Option<Instant>,
+    media_handoff: Option<InternalHandoff>,
+    media_external_cancel: crate::services::CancelFlag,
+    media_internal_track: Option<crate::media::TrackInfo>,
+    media_suspended: Option<SuspendedInternal>,
+    media_user_paused: bool,
+    media_reopen_on_play: bool,
+    media_retained_resume: bool,
+    media_attempt_tier: u8,
+    media_stream_expiry: Option<std::time::SystemTime>,
+    media_loopback_route: Option<String>,
+    media_recovery_deadline: Option<Instant>,
+    media_recovery_progress_since: Option<Instant>,
+    media_refresh_attempted: bool,
     media_last_prefetch_check: Option<Instant>,
     backdrop_key: Option<(BarStyle, [u32; 9])>,
     media_tx: mpsc::SyncSender<MediaAsyncEvent>,
     media_rx: mpsc::Receiver<MediaAsyncEvent>,
     media_edit_hwnd: Option<HWND>,
     media_search_req: crate::services::RequestTracker,
+    media_search_cancel: crate::services::CancelFlag,
+    media_radio_request: Option<RadioRequest>,
+    media_radio_retry_at: Option<Instant>,
+    media_radio_loaded: bool,
     media_suggest_req: crate::services::RequestTracker,
     media_stream_req: crate::services::RequestTracker,
     media_playback_started_at: Option<std::time::Instant>,
@@ -482,7 +541,10 @@ struct UnifiedBarState {
     shot_peek: Option<crate::widgets::user::ScreenshotPeekState>,
     shot_fly: Option<shot_fly::ShotFlyAnim>,
     focus_prev_dnd: Option<bool>,
-    suppress_shot_fly_until: Option<Instant>,
+    last_clipboard_sequence: Option<u32>,
+    self_copy_clipboard_sequence: Option<u32>,
+    recorded_capture_ids: std::collections::VecDeque<u64>,
+    native_capture_peek: Option<NativeCapturePeek>,
     pending_shelf_drag: Option<(u64, f32, f32)>,
     notes_edit_hwnd: Option<HWND>,
     widget_weather_cache: Option<crate::widgets::weather::WeatherCache>,

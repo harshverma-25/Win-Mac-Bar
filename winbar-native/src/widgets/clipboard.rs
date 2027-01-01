@@ -351,14 +351,14 @@ impl ClipboardHistory {
         image_bytes: Option<Arc<[u8]>>,
         file_paths: Vec<String>,
         source_app: Option<String>,
-    ) -> bool {
+    ) -> Option<u64> {
         if !self.capture_enabled {
-            return false;
+            return None;
         }
         if let Some(ref b) = image_bytes
             && (b.is_empty() || b.len() > MAX_CLIPBOARD_IMAGE_BYTES)
         {
-            return false;
+            return None;
         }
         if let Some(pos) = self.entries.iter().position(|e| {
             e.kind == kind
@@ -392,7 +392,7 @@ impl ClipboardHistory {
                     .unwrap_or(self.entries.len());
                 self.entries.insert(idx, entry);
             }
-            return true;
+            return Some(id);
         }
         let id = self.next_id;
         self.next_id += 1;
@@ -415,7 +415,7 @@ impl ClipboardHistory {
             },
         );
         self.enforce_unpinned_bound();
-        true
+        Some(id)
     }
 
     /// Filters entries by tab category and live search query (pinned items stay first).
@@ -757,8 +757,367 @@ pub fn read_os_clipboard_if_allowed(
     Some((text, formats, can_include_dword))
 }
 
+/// Starts a native OLE copy drag without creating a temporary file.
+pub use text_drag::start_text_drag_drop;
+
+mod text_drag {
+    use super::allocate_clipboard_bytes;
+    use windows::Win32::Foundation::{
+        DATA_S_SAMEFORMATETC, DV_E_DVASPECT, DV_E_DVTARGETDEVICE, DV_E_FORMATETC, DV_E_LINDEX,
+        DV_E_TYMED, E_NOTIMPL, E_POINTER, HWND, OLE_E_ADVISENOTSUPPORTED, S_OK,
+    };
+    use windows::Win32::System::Com::{
+        DATADIR_GET, DVASPECT_CONTENT, FORMATETC, IAdviseSink, IDataObject, IDataObject_Impl,
+        IEnumFORMATETC, IEnumSTATDATA, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
+    };
+    use windows::Win32::System::Ole::{
+        CF_UNICODETEXT, DROPEFFECT_COPY, OleInitialize, OleUninitialize,
+    };
+    use windows::Win32::UI::Shell::{SHCreateStdEnumFmtEtc, SHDoDragDrop};
+    use windows::core::{BOOL, Error, HRESULT, Ref, Result, implement};
+
+    fn unicode_format() -> FORMATETC {
+        FORMATETC {
+            cfFormat: CF_UNICODETEXT.0,
+            ptd: std::ptr::null_mut(),
+            dwAspect: DVASPECT_CONTENT.0,
+            lindex: -1,
+            tymed: TYMED_HGLOBAL.0 as u32,
+        }
+    }
+
+    #[implement(IDataObject)]
+    struct TextDataObject {
+        utf16_bytes: Vec<u8>,
+        preview: std::sync::Mutex<std::collections::HashMap<u16, Vec<u8>>>,
+    }
+
+    impl IDataObject_Impl for TextDataObject_Impl {
+        fn GetData(&self, format: *const FORMATETC) -> Result<STGMEDIUM> {
+            self.QueryGetData(format).ok()?;
+            let format = unsafe { &*format };
+            let memory = if format.cfFormat == CF_UNICODETEXT.0 {
+                allocate_clipboard_bytes(&self.utf16_bytes)?
+            } else {
+                let preview = self
+                    .preview
+                    .lock()
+                    .map_err(|_| Error::from_hresult(E_NOTIMPL))?;
+                allocate_clipboard_bytes(
+                    preview
+                        .get(&format.cfFormat)
+                        .ok_or_else(|| Error::from_hresult(DV_E_FORMATETC))?,
+                )?
+            };
+            Ok(STGMEDIUM {
+                tymed: TYMED_HGLOBAL.0 as u32,
+                u: STGMEDIUM_0 { hGlobal: memory },
+                pUnkForRelease: std::mem::ManuallyDrop::new(None),
+            })
+        }
+
+        fn GetDataHere(&self, _: *const FORMATETC, _: *mut STGMEDIUM) -> Result<()> {
+            Err(Error::from_hresult(E_NOTIMPL))
+        }
+
+        fn QueryGetData(&self, format: *const FORMATETC) -> HRESULT {
+            let Some(format) = (unsafe { format.as_ref() }) else {
+                return E_POINTER;
+            };
+            if format.cfFormat != CF_UNICODETEXT.0
+                && !self
+                    .preview
+                    .lock()
+                    .is_ok_and(|formats| formats.contains_key(&format.cfFormat))
+            {
+                DV_E_FORMATETC
+            } else if format.dwAspect != DVASPECT_CONTENT.0 {
+                DV_E_DVASPECT
+            } else if format.lindex != -1 {
+                DV_E_LINDEX
+            } else if !format.ptd.is_null() {
+                DV_E_DVTARGETDEVICE
+            } else if format.tymed & TYMED_HGLOBAL.0 as u32 == 0 {
+                DV_E_TYMED
+            } else {
+                S_OK
+            }
+        }
+
+        fn GetCanonicalFormatEtc(
+            &self,
+            input: *const FORMATETC,
+            output: *mut FORMATETC,
+        ) -> HRESULT {
+            let status = self.QueryGetData(input);
+            let Some(output) = (unsafe { output.as_mut() }) else {
+                return E_POINTER;
+            };
+            *output = FORMATETC::default();
+            if status.is_ok() {
+                DATA_S_SAMEFORMATETC
+            } else {
+                status
+            }
+        }
+
+        fn SetData(
+            &self,
+            format: *const FORMATETC,
+            medium: *const STGMEDIUM,
+            release: BOOL,
+        ) -> Result<()> {
+            use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
+            use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+            use windows::Win32::System::Ole::ReleaseStgMedium;
+
+            let format =
+                unsafe { format.as_ref() }.ok_or_else(|| Error::from_hresult(E_POINTER))?;
+            let storage =
+                unsafe { medium.as_ref() }.ok_or_else(|| Error::from_hresult(E_POINTER))?;
+            let names = [
+                windows::core::w!("DragImageBits"),
+                windows::core::w!("DragContext"),
+                windows::core::w!("IsShowingLayered"),
+                windows::core::w!("UsingDefaultDragImage"),
+                windows::core::w!("DragWindow"),
+                windows::core::w!("DropDescription"),
+            ];
+            if format.cfFormat < 0xC000
+                || storage.tymed != TYMED_HGLOBAL.0 as u32
+                || !names.into_iter().any(|name| unsafe {
+                    RegisterClipboardFormatW(name) == u32::from(format.cfFormat)
+                })
+            {
+                return Err(Error::from_hresult(DV_E_FORMATETC));
+            }
+            let memory = unsafe { storage.u.hGlobal };
+            let length = unsafe { GlobalSize(memory) };
+            if length == 0 || length > 64 * 1024 {
+                return Err(Error::from_hresult(DV_E_TYMED));
+            }
+            let mut preview = self
+                .preview
+                .lock()
+                .map_err(|_| Error::from_hresult(E_NOTIMPL))?;
+            let bytes = unsafe { GlobalLock(memory) }.cast::<u8>();
+            if bytes.is_null() {
+                return Err(Error::from_thread());
+            }
+            let copy = unsafe { std::slice::from_raw_parts(bytes, length) }.to_vec();
+            let _ = unsafe { GlobalUnlock(memory) };
+            preview.insert(format.cfFormat, copy);
+            drop(preview);
+            if release.as_bool() {
+                let mut transferred = unsafe { medium.read() };
+                unsafe { ReleaseStgMedium(&mut transferred) };
+            }
+            Ok(())
+        }
+
+        fn EnumFormatEtc(&self, direction: u32) -> Result<IEnumFORMATETC> {
+            if direction != DATADIR_GET.0 as u32 {
+                return Err(Error::from_hresult(E_NOTIMPL));
+            }
+            unsafe { SHCreateStdEnumFmtEtc(&[unicode_format()]) }
+        }
+
+        fn DAdvise(&self, _: *const FORMATETC, _: u32, _: Ref<IAdviseSink>) -> Result<u32> {
+            Err(Error::from_hresult(OLE_E_ADVISENOTSUPPORTED))
+        }
+
+        fn DUnadvise(&self, _: u32) -> Result<()> {
+            Err(Error::from_hresult(OLE_E_ADVISENOTSUPPORTED))
+        }
+
+        fn EnumDAdvise(&self) -> Result<IEnumSTATDATA> {
+            Err(Error::from_hresult(OLE_E_ADVISENOTSUPPORTED))
+        }
+    }
+
+    /// Keep the Shell document preview without advertising the old temporary file.
+    fn add_document_drag_preview(data: &IDataObject) -> Result<()> {
+        use windows::Win32::Foundation::{COLORREF, POINT, SIZE};
+        use windows::Win32::Graphics::Gdi::{
+            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection,
+            DIB_RGB_COLORS, DeleteDC, DeleteObject, SelectObject,
+        };
+        use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+        use windows::Win32::UI::Shell::{
+            CLSID_DragDropHelper, IDragSourceHelper, SHDRAGIMAGE, SHGSI_ICON, SHGetStockIconInfo,
+            SHSTOCKICONINFO, SIID_DOCASSOC,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{DI_NORMAL, DestroyIcon, DrawIconEx};
+
+        let helper: IDragSourceHelper =
+            unsafe { CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER) }?;
+        const SIDE: i32 = 32;
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: SIDE,
+                biHeight: -SIDE,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut stock = SHSTOCKICONINFO {
+            cbSize: size_of::<SHSTOCKICONINFO>() as u32,
+            ..Default::default()
+        };
+        unsafe { SHGetStockIconInfo(SIID_DOCASSOC, SHGSI_ICON, &mut stock) }?;
+        let result = (|| {
+            let mut bits = std::ptr::null_mut();
+            let bitmap =
+                unsafe { CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0) }?;
+            let result = (|| {
+                if bits.is_null() {
+                    return Err(Error::from_hresult(E_POINTER));
+                }
+                unsafe { std::ptr::write_bytes(bits.cast::<u8>(), 0, (SIDE * SIDE * 4) as usize) };
+                let dc = unsafe { CreateCompatibleDC(None) };
+                if dc.is_invalid() {
+                    return Err(Error::from_thread());
+                }
+                let previous = unsafe { SelectObject(dc, bitmap.into()) };
+                let drawn =
+                    unsafe { DrawIconEx(dc, 0, 0, stock.hIcon, SIDE, SIDE, 0, None, DI_NORMAL) };
+                unsafe {
+                    let _ = SelectObject(dc, previous);
+                    let _ = DeleteDC(dc);
+                }
+                drawn?;
+                let image = SHDRAGIMAGE {
+                    sizeDragImage: SIZE { cx: SIDE, cy: SIDE },
+                    ptOffset: POINT { x: 5, y: 5 },
+                    hbmpDragImage: bitmap,
+                    crColorKey: COLORREF(u32::MAX),
+                };
+                unsafe { helper.InitializeFromBitmap(&image, data) }
+            })();
+            if result.is_err() {
+                let _ = unsafe { DeleteObject(bitmap.into()) };
+            }
+            result
+        })();
+        let _ = unsafe { DestroyIcon(stock.hIcon) };
+        result
+    }
+
+    pub fn start_text_drag_drop(owner_hwnd: isize, text: &str) -> Result<()> {
+        struct OleGuard;
+        impl Drop for OleGuard {
+            fn drop(&mut self) {
+                unsafe { OleUninitialize() }
+            }
+        }
+        unsafe { OleInitialize(None) }?;
+        let _ole = OleGuard;
+        let utf16_bytes = text
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let data: IDataObject = TextDataObject {
+            utf16_bytes,
+            preview: Default::default(),
+        }
+        .into();
+        let _ = add_document_drag_preview(&data);
+        let hwnd = (owner_hwnd != 0).then_some(HWND(owner_hwnd as *mut _));
+        unsafe { SHDoDragDrop(hwnd, &data, None, DROPEFFECT_COPY) }?;
+        Ok(())
+    }
+}
+
+/// Clipboard tag written alongside our bitmap, in the same clipboard transaction.
+fn capture_clipboard_format() -> u32 {
+    use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
+    static FORMAT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *FORMAT.get_or_init(|| unsafe {
+        RegisterClipboardFormatW(windows::core::w!("InfinityBar.ScreenshotCaptureId"))
+    })
+}
+
+fn allocate_clipboard_bytes(
+    bytes: &[u8],
+) -> windows::core::Result<windows::Win32::Foundation::HGLOBAL> {
+    use windows::Win32::Foundation::GlobalFree;
+    use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+    let memory = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len()) }?;
+    let write = unsafe { GlobalLock(memory) }.cast::<u8>();
+    if write.is_null() {
+        let error = windows::core::Error::from_thread();
+        let _ = unsafe { GlobalFree(Some(memory)) };
+        return Err(error);
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), write, bytes.len());
+        let _ = GlobalUnlock(memory);
+    }
+    Ok(memory)
+}
+
+/// Writes a capture identifier while the caller has the clipboard open.
+pub fn write_capture_clipboard_tag(capture_id: u64) {
+    use windows::Win32::Foundation::{GlobalFree, HANDLE};
+    use windows::Win32::System::DataExchange::{GetClipboardSequenceNumber, SetClipboardData};
+    let format = capture_clipboard_format();
+    if format != 0
+        && let Ok(memory) = allocate_clipboard_bytes(&capture_id.to_le_bytes())
+    {
+        if unsafe { SetClipboardData(format, Some(HANDLE(memory.0))) }.is_ok() {
+            return;
+        }
+        let _ = unsafe { GlobalFree(Some(memory)) };
+    }
+    // Rare allocation/format-registration failure: match this exact clipboard write.
+    let sequence = unsafe { GetClipboardSequenceNumber() };
+    if let Ok(mut fallback) = NATIVE_CAPTURE_SEQUENCE.lock() {
+        *fallback = Some((sequence, capture_id));
+    }
+}
+
+static NATIVE_CAPTURE_SEQUENCE: std::sync::Mutex<Option<(u32, u64)>> = std::sync::Mutex::new(None);
+
+fn read_capture_clipboard_tag() -> Option<u64> {
+    use windows::Win32::Foundation::HGLOBAL;
+    use windows::Win32::System::DataExchange::{GetClipboardData, GetClipboardSequenceNumber};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    let format = capture_clipboard_format();
+    if format != 0
+        && let Ok(handle) = unsafe { GetClipboardData(format) }
+    {
+        let memory = HGLOBAL(handle.0);
+        if unsafe { GlobalSize(memory) } >= size_of::<u64>() {
+            let ptr = unsafe { GlobalLock(memory) }.cast::<[u8; 8]>();
+            if !ptr.is_null() {
+                let id = u64::from_le_bytes(unsafe { ptr.read() });
+                let _ = unsafe { GlobalUnlock(memory) };
+                return Some(id);
+            }
+        }
+    }
+    let sequence = unsafe { GetClipboardSequenceNumber() };
+    NATIVE_CAPTURE_SEQUENCE
+        .lock()
+        .ok()?
+        .as_ref()
+        .filter(|(seq, _)| *seq == sequence)
+        .map(|(_, id)| *id)
+}
+
 /// Reads an OS clipboard image (`CF_BITMAP`) encoded as PNG bytes via Windows WIC (best-effort).
-pub fn read_os_clipboard_image_png(owner_raw: isize) -> Option<Arc<[u8]>> {
+pub struct ClipboardImage {
+    pub png: Arc<[u8]>,
+    pub capture_id: Option<u64>,
+    pub sequence: u32,
+}
+
+pub fn read_os_clipboard_image_png(owner_raw: isize) -> Option<ClipboardImage> {
     use windows::Win32::Foundation::{GENERIC_WRITE, HANDLE, HWND};
     use windows::Win32::Graphics::Gdi::HBITMAP;
     use windows::Win32::Graphics::Imaging::{
@@ -863,7 +1222,11 @@ pub fn read_os_clipboard_image_png(owner_raw: isize) -> Option<Arc<[u8]>> {
         if bytes.len() > MAX_CLIPBOARD_IMAGE_BYTES {
             return None;
         }
-        Some(Arc::from(bytes))
+        Some(ClipboardImage {
+            png: Arc::from(bytes),
+            capture_id: read_capture_clipboard_tag(),
+            sequence: unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() },
+        })
     })();
     unsafe {
         let _ = CloseClipboard();

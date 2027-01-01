@@ -267,12 +267,32 @@ pub fn run_winbar(data_dir: std::path::PathBuf, opts: WinBarOptions) -> Result<i
         media_wave: None,
         media_bar_marquee: None,
         media_last_poll: None,
+        media_seek: None,
+        media_history_writes: Default::default(),
+        media_last_smtc_sample: None,
+        media_handoff: None,
+        media_external_cancel: Default::default(),
+        media_internal_track: None,
+        media_suspended: None,
+        media_user_paused: false,
+        media_reopen_on_play: false,
+        media_retained_resume: false,
+        media_attempt_tier: 1,
+        media_stream_expiry: None,
+        media_loopback_route: None,
+        media_recovery_deadline: None,
+        media_recovery_progress_since: None,
+        media_refresh_attempted: false,
         media_last_prefetch_check: None,
         backdrop_key: None,
         media_tx,
         media_rx,
         media_edit_hwnd: None,
         media_search_req: crate::services::RequestTracker::default(),
+        media_search_cancel: Default::default(),
+        media_radio_request: None,
+        media_radio_retry_at: None,
+        media_radio_loaded: false,
         media_suggest_req: crate::services::RequestTracker::default(),
         media_stream_req: crate::services::RequestTracker::default(),
         media_playback_started_at: None,
@@ -345,7 +365,10 @@ pub fn run_winbar(data_dir: std::path::PathBuf, opts: WinBarOptions) -> Result<i
         shot_peek: None,
         shot_fly: None,
         focus_prev_dnd: None,
-        suppress_shot_fly_until: None,
+        last_clipboard_sequence: None,
+        self_copy_clipboard_sequence: None,
+        recorded_capture_ids: Default::default(),
+        native_capture_peek: None,
         pending_shelf_drag: None,
         notes_edit_hwnd: None,
         widget_weather_cache: None,
@@ -371,6 +394,7 @@ pub fn run_winbar(data_dir: std::path::PathBuf, opts: WinBarOptions) -> Result<i
                 let mut next_smtc_retry = std::time::Instant::now();
                 let mut backoff_secs: u64 = 3;
                 let mut last_sig = String::new();
+                let mut last_session = None;
                 loop {
                     if !unsafe {
                         windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(HWND(
@@ -392,6 +416,7 @@ pub fn run_winbar(data_dir: std::path::PathBuf, opts: WinBarOptions) -> Result<i
                         }
                     }
 
+                    let sampled_at = Instant::now();
                     let mut chosen: Option<crate::media::MediaSnapshot> = None;
                     if let Some(ref m) = mgr {
                         let out = crate::media::smtc::query_smtc_snapshot_with_manager(m, None);
@@ -422,7 +447,8 @@ pub fn run_winbar(data_dir: std::path::PathBuf, opts: WinBarOptions) -> Result<i
                         snap.title,
                         (snap.position_sec as u64)
                     );
-                    if sig != last_sig {
+                    if sig != last_sig || snap.smtc_session != last_session {
+                        let session = snap.smtc_session.clone();
                         let track_changed =
                             !last_sig.contains(&snap.title) || !last_sig.contains(&snap.app_id);
                         if track_changed && snap.has_session {
@@ -434,9 +460,16 @@ pub fn run_winbar(data_dir: std::path::PathBuf, opts: WinBarOptions) -> Result<i
                                 "External media session updated"
                             );
                         }
-                        last_sig = sig;
-                        let _ =
-                            tx.try_send(MediaAsyncEvent::Snapshot(ServiceOutcome::Success(snap)));
+                        if tx
+                            .try_send(MediaAsyncEvent::Snapshot(
+                                sampled_at,
+                                ServiceOutcome::Success(snap),
+                            ))
+                            .is_ok()
+                        {
+                            last_sig = sig;
+                            last_session = session;
+                        }
                         unsafe {
                             let _ = PostMessageW(
                                 Some(HWND(hwnd_raw as *mut _)),

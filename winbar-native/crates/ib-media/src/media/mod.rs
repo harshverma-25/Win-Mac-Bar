@@ -7,6 +7,7 @@ pub mod audio_fallback;
 pub mod backend;
 pub mod history;
 pub mod library;
+pub mod process;
 pub mod radio;
 pub mod render;
 pub mod smtc;
@@ -25,9 +26,7 @@ use crate::render::glass::Rgba;
 
 /// V2 playback resilience & pagination constants (`winbar/services/local_player.py`).
 pub const MAX_AUTO_RETRIES: u8 = 3;
-pub const MAX_MIDSONG_RECONNECTS: u8 = 2;
 pub const MAX_CONSECUTIVE_SKIPS: u8 = 5;
-pub const MIDSONG_STABLE_SEC: f64 = 20.0;
 pub const STALL_TIMEOUT_SEC: f64 = 12.0;
 pub const PREV_RESTART_SEC: f64 = 4.0;
 pub const PRELOAD_PROGRESS_RATIO: f32 = 0.75;
@@ -139,6 +138,7 @@ pub struct MediaSessionInfo {
 /// Point-in-time media snapshot shared by top bar, Control Center, Media Popup, and Spotlight.
 #[derive(Debug, Clone, Default)]
 pub struct MediaSnapshot {
+    pub smtc_session: Option<smtc::ExternalSession>,
     pub has_session: bool,
     pub app_id: String,
     pub app_name: String,
@@ -198,6 +198,7 @@ pub fn retry_delay_ms_for_attempt(attempt: u8) -> u64 {
 pub struct PlaybackQueue {
     items: Vec<TrackInfo>,
     current: Option<usize>,
+    shuffled_order: Vec<usize>,
     pub shuffle: bool,
     pub repeat: RepeatMode,
 }
@@ -222,11 +223,32 @@ impl PlaybackQueue {
             _ if !self.items.is_empty() => Some(0),
             _ => None,
         };
+        self.rebuild_shuffle_order();
+    }
+
+    pub fn set_shuffle(&mut self, enabled: bool) {
+        self.shuffle = enabled;
+        self.rebuild_shuffle_order();
+    }
+
+    fn rebuild_shuffle_order(&mut self) {
+        self.shuffled_order.clear();
+        if self.shuffle
+            && let Some(current) = self.current
+        {
+            let len = self.items.len();
+            let step = Self::shuffle_step(len);
+            self.shuffled_order
+                .extend((0..len).map(|offset| (current + offset * step) % len));
+        }
     }
 
     pub fn enqueue(&mut self, track: TrackInfo) {
         if self.items.iter().any(|t| t.reference == track.reference) {
             return;
+        }
+        if self.shuffle {
+            self.shuffled_order.push(self.items.len());
         }
         self.items.push(track);
         if self.current.is_none() {
@@ -238,21 +260,37 @@ impl PlaybackQueue {
         if self.items.iter().any(|t| t.reference == track.reference) {
             return;
         }
-        match self.current {
-            Some(cur) if cur < self.items.len() => {
-                self.items.insert(cur + 1, track);
-            }
-            _ => {
-                self.items.push(track);
-                if self.current.is_none() {
-                    self.current = Some(0);
+        if let Some(current) = self.current {
+            let index = current + 1;
+            if self.shuffle {
+                let after = self
+                    .shuffled_order
+                    .iter()
+                    .position(|&item| item == current)
+                    .map_or(self.shuffled_order.len(), |offset| offset + 1);
+                for entry in &mut self.shuffled_order {
+                    if *entry >= index {
+                        *entry += 1;
+                    }
                 }
+                self.shuffled_order.insert(after, index);
             }
+            self.items.insert(index, track);
+        } else {
+            self.enqueue(track);
         }
     }
 
     pub fn set_current_index(&mut self, idx: usize) {
         if idx < self.items.len() {
+            if self.shuffle
+                && self.current != Some(idx)
+                && let Some(target) = self.shuffled_order.iter().position(|&item| item == idx)
+            {
+                self.shuffled_order.remove(target);
+                let after = self.order_position().map_or(0, |current| current + 1);
+                self.shuffled_order.insert(after, idx);
+            }
             self.current = Some(idx);
         }
     }
@@ -262,10 +300,16 @@ impl PlaybackQueue {
             return None;
         }
         let removed = self.items.remove(idx);
+        self.shuffled_order.retain(|&entry| entry != idx);
+        for entry in &mut self.shuffled_order {
+            if *entry > idx {
+                *entry -= 1;
+            }
+        }
         self.current = match self.current {
             Some(_) if self.items.is_empty() => None,
             Some(cur) if idx < cur => Some(cur - 1),
-            Some(cur) if cur >= self.items.len() => Some(self.items.len() - 1),
+            Some(cur) if idx == cur => None,
             other => other,
         };
         Some(removed)
@@ -274,6 +318,7 @@ impl PlaybackQueue {
     pub fn clear(&mut self) {
         self.items.clear();
         self.current = None;
+        self.shuffled_order.clear();
     }
 
     pub fn clear_except_current(&mut self) {
@@ -281,20 +326,39 @@ impl PlaybackQueue {
             self.items.clear();
             self.items.push(cur);
             self.current = Some(0);
+            self.rebuild_shuffle_order();
         } else {
             self.clear();
         }
     }
 
-    pub fn remaining_after_current(&self) -> usize {
-        match self.current {
-            Some(cur) if cur + 1 < self.items.len() => self.items.len() - cur - 1,
-            _ => 0,
+    fn order_position(&self) -> Option<usize> {
+        let current = self.current?;
+        if self.shuffle {
+            self.shuffled_order
+                .iter()
+                .position(|&entry| entry == current)
+        } else {
+            Some(current)
         }
     }
 
+    fn item_index(&self, offset: usize) -> Option<usize> {
+        if self.shuffle {
+            self.shuffled_order.get(offset).copied()
+        } else {
+            (offset < self.items.len()).then_some(offset)
+        }
+    }
+
+    pub fn remaining_after_current(&self) -> usize {
+        self.order_position().map_or(self.items.len(), |offset| {
+            self.items.len().saturating_sub(offset + 1)
+        })
+    }
+
     pub fn peek_next(&self) -> Option<&TrackInfo> {
-        self.items.get(self.next_index()?)
+        self.items.get(self.next_index(true)?)
     }
 
     fn shuffle_step(len: usize) -> usize {
@@ -319,66 +383,43 @@ impl PlaybackQueue {
         step
     }
 
-    fn next_index(&self) -> Option<usize> {
-        let len = self.items.len();
-        if len == 0 {
-            return None;
+    fn next_index(&self, automatic: bool) -> Option<usize> {
+        if automatic && self.repeat == RepeatMode::One && self.current.is_some() {
+            return self.current;
         }
-        let cur = self.current.unwrap_or(0);
-        let step = if self.shuffle && len > 1 {
-            Self::shuffle_step(len)
-        } else {
-            1
-        };
-        let next_idx = match self.repeat {
-            RepeatMode::One => cur,
-            RepeatMode::All => (cur + step) % len,
-            RepeatMode::Off => {
-                if self.shuffle && len > 1 {
-                    let cand = (cur + step) % len;
-                    if cand == cur { (cur + 1) % len } else { cand }
-                } else if cur + 1 < len {
-                    cur + 1
-                } else {
-                    return None;
-                }
+        let offset = self.order_position().map_or(0, |position| position + 1);
+        self.item_index(offset).or_else(|| {
+            if self.repeat == RepeatMode::All {
+                self.item_index(0)
+            } else {
+                None
             }
-        };
-        Some(next_idx)
+        })
     }
 
-    #[allow(clippy::should_implement_trait)]
-    pub fn next(&mut self) -> Option<&TrackInfo> {
-        let index = self.next_index()?;
+    pub fn advance(&mut self, automatic: bool) -> Option<&TrackInfo> {
+        let index = self.next_index(automatic)?;
         self.current = Some(index);
         self.items.get(index)
     }
 
+    #[allow(clippy::should_implement_trait)]
+    pub fn next(&mut self) -> Option<&TrackInfo> {
+        self.advance(false)
+    }
+
     pub fn prev(&mut self) -> Option<&TrackInfo> {
-        let len = self.items.len();
-        if len == 0 {
-            self.current = None;
-            return None;
-        }
-        let cur = self.current.unwrap_or(0);
-        let step = if self.shuffle && len > 1 {
-            Self::shuffle_step(len)
+        let offset = self.order_position()?;
+        let previous = if offset > 0 {
+            offset - 1
+        } else if self.repeat == RepeatMode::All {
+            self.items.len().checked_sub(1)?
         } else {
-            1
+            return None;
         };
-        let prev_idx = match self.repeat {
-            RepeatMode::One => cur,
-            RepeatMode::All => (cur + len - step) % len,
-            RepeatMode::Off => {
-                if cur > 0 {
-                    cur - 1
-                } else {
-                    0
-                }
-            }
-        };
-        self.current = Some(prev_idx);
-        self.items.get(prev_idx)
+        let index = self.item_index(previous)?;
+        self.current = Some(index);
+        self.items.get(index)
     }
 
     /// Deterministically shuffles items using a lightweight LCG seed (zero external crates).
@@ -509,20 +550,19 @@ pub struct SharedMediaState {
     pub ambient_color: Option<Rgba>,
     pub play_gen: u64,
     pub retry_count: u8,
-    pub midsong_retries: u8,
     pub consecutive_skips: u8,
     pub resume_pos_sec: f64,
     pub last_good_pos_sec: f64,
     pub last_pos_change_at: Option<Instant>,
     pub stream_ok_since: Option<Instant>,
     pub pending_retry: Option<(Instant, TrackInfo, u8, bool)>,
-    pub played_refs: HashSet<String>,
+    pub played_refs: std::collections::VecDeque<String>,
+    pub seek_preview_sec: Option<f64>,
     pub pinned_refs: HashSet<String>,
     pub preferred_tier: u8,
     pub buffered_ratio: f32,
     pub next_ready_cached: bool,
     pub radio_fetching: bool,
-    pub play_next_on_radio: bool,
     pub last_smtc_thumb_key: Option<String>,
     pub dismissed_smtc_key: Option<String>,
     pub is_buffering: bool,
@@ -570,21 +610,20 @@ impl Default for SharedMediaState {
             ambient_color: None,
             play_gen: 0,
             retry_count: 0,
-            midsong_retries: 0,
             consecutive_skips: 0,
             resume_pos_sec: 0.0,
             last_good_pos_sec: 0.0,
             last_pos_change_at: None,
             stream_ok_since: None,
             pending_retry: None,
-            played_refs: HashSet::new(),
+            played_refs: Default::default(),
+            seek_preview_sec: None,
             pinned_refs: HashSet::new(),
             // Default to tier 1 (webm/opus) which consistently avoids YouTube 0x80070005 on MF.
             preferred_tier: 1,
             buffered_ratio: 0.0,
             next_ready_cached: false,
             radio_fetching: false,
-            play_next_on_radio: false,
             last_smtc_thumb_key: None,
             dismissed_smtc_key: None,
             is_buffering: false,
@@ -670,6 +709,8 @@ mod tests {
         assert_eq!(q.prev().unwrap().title, "C");
         // Repeat One stays on same track.
         q.repeat = RepeatMode::One;
+        assert_eq!(q.advance(true).unwrap().title, "C");
+        assert_eq!(q.prev().unwrap().title, "B");
         assert_eq!(q.next().unwrap().title, "C");
         // Removing earlier item shifts current index properly.
         q.remove(0);
@@ -683,7 +724,7 @@ mod tests {
             vec![mk("0"), mk("1"), mk("2"), mk("3"), mk("4"), mk("5")],
             Some(0),
         );
-        q.shuffle = true;
+        q.set_shuffle(true);
         q.repeat = RepeatMode::All;
         let mut seen = std::collections::HashSet::new();
         seen.insert(q.current().unwrap().title.clone());

@@ -1,4 +1,6 @@
 use super::*;
+use crate::media::backend::NativePlaybackFailure;
+use crate::media::stream_proxy::StreamFailure;
 
 impl UnifiedBarState {
     /// Loads persistent history, config keys (`media_volume`, `media_shuffle`, `media_repeat`),
@@ -21,7 +23,7 @@ impl UnifiedBarState {
         };
         self.runtime.media.player_volume_pct = vol;
         self.runtime.media.player_muted = vol == 0;
-        self.runtime.media.queue.shuffle = shuf;
+        self.runtime.media.queue.set_shuffle(shuf);
         self.runtime.media.queue.repeat = rep;
         let _ = self.local_player.set_volume(vol);
         self.local_player.set_muted(vol == 0);
@@ -31,7 +33,6 @@ impl UnifiedBarState {
         if !crate::media::ytdlp::is_ytdlp_ready() {
             return;
         }
-        crate::media::ytdlp_worker::prewarm();
         let urls: Vec<String> = self
             .runtime
             .media
@@ -238,6 +239,7 @@ impl UnifiedBarState {
         let prev_thumb_key = self.runtime.media.last_smtc_thumb_key.clone();
         let _ = self.bg_pool.spawn(move || {
             let _apt = ApartmentGuard::init_sta("smtc").ok();
+            let sampled_at = Instant::now();
             let snap = query_smtc_snapshot_for(preferred.as_deref());
             let fetch_thumb = match &snap {
                 ServiceOutcome::Success(s) if s.has_art && !s.title.is_empty() => {
@@ -250,7 +252,7 @@ impl UnifiedBarState {
                 }
                 _ => None,
             };
-            let _ = tx.try_send(MediaAsyncEvent::Snapshot(snap));
+            let _ = tx.try_send(MediaAsyncEvent::Snapshot(sampled_at, snap));
             if let Some(key) = fetch_thumb
                 && let Some(bytes) = read_smtc_thumbnail_bytes(preferred.as_deref())
             {
@@ -351,36 +353,120 @@ impl UnifiedBarState {
             .media
             .history
             .truncate(crate::media::history::MAX_HISTORY);
-        self.runtime.media.played_refs.insert(tr.reference.clone());
-        let snapshot = self.runtime.media.history.clone();
-        let hist_path = self.runtime.data_dir.join("music_history.json");
-        let _ = self.bg_pool.spawn(move || {
-            let _ = crate::media::history::save_history(&snapshot, &hist_path);
+        let refs = &mut self.runtime.media.played_refs;
+        refs.retain(|reference| reference != &tr.reference);
+        refs.push_back(tr.reference.clone());
+        while refs.len() > 128 {
+            refs.pop_front();
+        }
+        self.persist_media_history();
+    }
+
+    fn persist_media_history(&self) {
+        self.media_history_writes
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .pending = Some(self.runtime.media.history.clone());
+        self.start_media_history_writer();
+    }
+
+    fn start_media_history_writer(&self) {
+        let mut state = self
+            .media_history_writes
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if state.running || state.pending.is_none() {
+            return;
+        }
+        let writes = self.media_history_writes.clone();
+        let path = self.runtime.data_dir.join("music_history.json");
+        state.running = self.bg_pool.spawn(move || {
+            loop {
+                let history = {
+                    let mut state = writes.lock().unwrap_or_else(|error| error.into_inner());
+                    match state.pending.take() {
+                        Some(history) => history,
+                        None => {
+                            state.running = false;
+                            break;
+                        }
+                    }
+                };
+                if let Err(error) = crate::media::history::save_history(&history, &path) {
+                    tracing::warn!(%error, "Could not save music history");
+                }
+            }
         });
     }
 
-    fn spawn_radio_fetch(&mut self, seed_url: String) {
-        if !crate::media::ytdlp::is_ytdlp_ready() {
+    /// Called only after the executor has drained, including when submission was rejected.
+    pub(super) fn flush_media_history(&self) {
+        let pending = self
+            .media_history_writes
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .pending
+            .take();
+        if let Some(history) = pending {
+            let path = self.runtime.data_dir.join("music_history.json");
+            if let Err(error) = crate::media::history::save_history(&history, &path) {
+                tracing::warn!(%error, "Could not flush music history");
+            }
+        }
+    }
+
+    fn cancel_radio_request(&mut self) {
+        if let Some(request) = self.media_radio_request.take() {
+            request
+                .cancel
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        self.runtime.media.radio_fetching = false;
+        self.media_radio_retry_at = None;
+        self.media_radio_loaded = false;
+        if self.runtime.media.status_banner.as_deref() == Some("Loading Radio Mix…") {
+            self.runtime.media.status_banner = None;
+        }
+    }
+
+    fn spawn_radio_fetch(&mut self, seed_url: String, advance: bool) {
+        if let Some(request) = self.media_radio_request.as_mut() {
+            request.advance |= advance;
             return;
         }
-        if self.runtime.media.radio_fetching || !crate::media::ytdlp::is_valid_http_url(&seed_url) {
+        if !crate::media::ytdlp::is_ytdlp_ready()
+            || !crate::media::ytdlp::is_valid_http_url(&seed_url)
+            || (!advance && self.media_radio_loaded)
+            || (!advance
+                && self
+                    .media_radio_retry_at
+                    .is_some_and(|at| Instant::now() < at))
+        {
             return;
         }
-        self.runtime.media.radio_fetching = true;
-        let play_gen = self.runtime.media.play_gen;
+        let request = RadioRequest {
+            play_gen: self.runtime.media.play_gen,
+            advance,
+            cancel: Default::default(),
+            result: Default::default(),
+        };
         let mut exclude: Vec<String> = self.runtime.media.played_refs.iter().cloned().collect();
-        for t in self.runtime.media.queue.items() {
-            exclude.push(t.reference.clone());
-        }
+        exclude.extend(
+            self.runtime
+                .media
+                .queue
+                .items()
+                .iter()
+                .map(|track| track.reference.clone()),
+        );
         exclude.push(seed_url.clone());
-        let tx = self.media_tx.clone();
+        let cancel = request.cancel.clone();
+        let result = request.result.clone();
         let hwnd_raw = self.bar_hwnd.0 as isize;
-        let _ = self.bg_pool.spawn(move || {
-            let tracks = match crate::media::ytdlp::fetch_related_youtube(&seed_url, &exclude, 16) {
-                ServiceOutcome::Success(v) => v,
-                _ => Vec::new(),
-            };
-            let _ = tx.try_send(MediaAsyncEvent::RadioTracks { play_gen, tracks });
+        if self.bg_pool.spawn(move || {
+            let outcome =
+                crate::media::ytdlp::fetch_related_youtube(&seed_url, &exclude, 16, &cancel);
+            *result.lock().unwrap_or_else(|error| error.into_inner()) = Some(outcome);
             unsafe {
                 let _ = PostMessageW(
                     Some(HWND(hwnd_raw as *mut _)),
@@ -389,7 +475,86 @@ impl UnifiedBarState {
                     LPARAM(0),
                 );
             }
-        });
+        }) {
+            self.media_radio_request = Some(request);
+            self.runtime.media.radio_fetching = true;
+        } else {
+            self.media_radio_retry_at = Some(Instant::now() + std::time::Duration::from_secs(10));
+            if advance {
+                self.runtime.media.status_banner =
+                    Some("Radio Mix is busy. Try Next again.".to_owned());
+                self.runtime.media.status_is_error = true;
+            }
+        }
+    }
+
+    fn finish_radio_request(&mut self) -> bool {
+        let Some(request) = self.media_radio_request.as_ref() else {
+            return false;
+        };
+        let Some(outcome) = request
+            .result
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+        else {
+            return false;
+        };
+        let (play_gen, advance) = (request.play_gen, request.advance);
+        self.media_radio_request = None;
+        if play_gen != self.runtime.media.play_gen {
+            return false;
+        }
+        self.runtime.media.radio_fetching = false;
+
+        let seed = self.media_internal_track.as_ref();
+        let mut exclude: std::collections::HashSet<_> =
+            self.runtime.media.played_refs.iter().cloned().collect();
+        exclude.extend(
+            self.runtime
+                .media
+                .queue
+                .items()
+                .iter()
+                .map(|track| track.reference.clone()),
+        );
+        let (ranked, failure) = match (seed, outcome) {
+            (Some(seed), ServiceOutcome::Success(tracks)) => (
+                crate::media::radio::rank_related_tracks(seed, tracks, &exclude, 10),
+                None,
+            ),
+            (_, ServiceOutcome::Success(_)) => (Vec::new(), None),
+            (_, error) => (Vec::new(), Some(error.user_message())),
+        };
+        if ranked.is_empty() {
+            self.media_radio_retry_at = Some(Instant::now() + std::time::Duration::from_secs(15));
+            if advance {
+                self.runtime.media.status_banner =
+                    Some(failure.unwrap_or_else(|| "No more recommendations found.".to_owned()));
+                self.runtime.media.status_is_error = true;
+            }
+            return true;
+        }
+
+        self.media_radio_loaded = true;
+        let urls = ranked
+            .iter()
+            .take(5)
+            .map(|track| track.thumb_url.clone())
+            .collect();
+        for track in ranked {
+            self.runtime.media.queue.enqueue(track);
+        }
+        self.spawn_thumbs_fetch(urls, None);
+        if advance && self.runtime.media.local_active && !self.media_user_paused {
+            self.runtime.media.status_banner = None;
+            if let Some(next) = self.runtime.media.queue.next().cloned() {
+                self.play_track(next);
+                return true;
+            }
+        }
+        self.maybe_preload_next_and_radio();
+        true
     }
 
     fn maybe_preload_next_and_radio(&mut self) {
@@ -431,103 +596,222 @@ impl UnifiedBarState {
             && self.runtime.media.queue.remaining_after_current() <= RADIO_PREFETCH_THRESHOLD
             && !self.runtime.media.radio_fetching
         {
-            self.spawn_radio_fetch(cur_ref);
+            self.spawn_radio_fetch(cur_ref, false);
         }
     }
 
-    fn handle_stream_failure(&mut self, reason: String) {
-        let Some(cur_ref) = self.runtime.media.current_track_ref.clone() else {
-            return;
-        };
-        let cur_track = self
-            .runtime
-            .media
-            .queue
-            .items()
-            .iter()
-            .find(|t| t.reference == cur_ref)
-            .cloned()
-            .unwrap_or_else(|| crate::media::TrackInfo {
-                source: self.runtime.media.snapshot.source,
-                title: self.runtime.media.snapshot.title.clone(),
-                artist: self.runtime.media.snapshot.artist.clone(),
-                reference: cur_ref.clone(),
-                duration_sec: self.runtime.media.snapshot.duration_sec,
-                thumb_url: String::new(),
-            });
-        if cur_track.source != TrackSource::YouTube {
-            self.runtime.media.status_banner = Some(reason);
-            self.runtime.media.status_is_error = true;
-            self.runtime.media.snapshot.is_playing = false;
-            self.runtime.media.snapshot.is_loading = false;
-            self.sync_media_spin_timer();
-            return;
+    pub(super) fn cancel_internal_recovery(&mut self) {
+        self.media_recovery_deadline = None;
+        self.media_recovery_progress_since = None;
+        self.media_seek = None;
+        self.runtime.media.seek_preview_sec = None;
+        self.media_stream_cancel
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.media_stream_req.cancel_all();
+        self.runtime.media.play_gen = self.runtime.media.play_gen.wrapping_add(1);
+        self.runtime.media.pending_retry = None;
+        self.runtime.media.resolving_track = false;
+        self.cancel_radio_request();
+        self.media_playback_started_at = None;
+    }
+
+    fn internal_checkpoint(&self) -> f64 {
+        if self.media_seek.is_some() {
+            return self.runtime.media.last_good_pos_sec;
         }
+        let status = self.local_player.status();
+        if self.local_player.resume_seek_pending() {
+            self.runtime.media.resume_pos_sec
+        } else if status.position_valid
+            && (status.position_sec > 0.0 || self.runtime.media.last_good_pos_sec == 0.0)
+        {
+            status.position_sec
+        } else {
+            self.runtime.media.last_good_pos_sec
+        }
+    }
+
+    fn suspend_internal_for_external(&mut self) -> bool {
+        let position = self.internal_checkpoint();
+        let needs_reopen = self.runtime.media.resolving_track
+            || self.runtime.media.pending_retry.is_some()
+            || self.local_player.resume_seek_pending()
+            || self.media_seek.is_some()
+            || self.local_player.active_track().is_none();
+        if self.local_player.active_track().is_some() && !self.local_player.pause().is_ok() {
+            tracing::warn!("Could not pause Infinity Bar for external playback");
+            return false;
+        }
+        self.cancel_internal_recovery();
+        self.media_reopen_on_play |= needs_reopen;
+        self.media_retained_resume = false;
+        let mut snapshot = std::mem::take(&mut self.runtime.media.snapshot);
+        snapshot.position_sec = position;
+        snapshot.is_playing = false;
+        snapshot.is_loading = false;
+        self.runtime.media.resume_pos_sec = position;
+        self.runtime.media.last_good_pos_sec = position;
+        self.runtime.media.local_active = false;
+        self.runtime.media.is_buffering = false;
+        self.runtime.media.status_banner = None;
+        self.runtime.media.status_is_error = false;
+        self.runtime.media.last_smtc_thumb_key = None;
+        self.media_suspended = Some(SuspendedInternal {
+            snapshot,
+            ambient: self.runtime.media.ambient_color.take(),
+        });
+        true
+    }
+
+    fn restore_internal_controls(&mut self) -> bool {
+        let Some(suspended) = self.media_suspended.take() else {
+            return false;
+        };
+        self.runtime.media.snapshot = suspended.snapshot;
+        self.runtime.media.ambient_color = suspended.ambient;
+        self.runtime.media.anim.ambient_target = suspended.ambient;
+        self.runtime.media.local_active = true;
+        self.runtime.media.last_smtc_thumb_key = None;
+        self.runtime.media.last_pos_change_at = None;
+        self.media_user_paused = true;
+        self.sync_media_spin_timer();
+        true
+    }
+
+    fn stream_url_expired(&self) -> bool {
+        self.media_stream_expiry
+            .is_some_and(|expiry| expiry <= std::time::SystemTime::now())
+    }
+
+    fn stop_failed_recovery(&mut self, reason: String) {
+        self.cancel_internal_recovery();
         self.local_player.detach_source();
+        self.media_loopback_route = None;
+        self.media_reopen_on_play = true;
+        self.media_user_paused = true;
         self.runtime.media.snapshot.is_playing = false;
         self.runtime.media.snapshot.is_loading = false;
+        self.runtime.media.is_buffering = false;
+        self.runtime.media.status_banner = Some(reason);
+        self.runtime.media.status_is_error = true;
+        self.sync_media_spin_timer();
+    }
 
-        let rejected =
-            reason.contains("0x80070005") || reason.contains("403") || reason.contains("410");
-        // V2 mid-song reconnect (up to 2 times after >= 20 s stable playback).
-        let stable = self
-            .runtime
-            .media
-            .stream_ok_since
-            .is_some_and(|t| t.elapsed().as_secs_f64() >= MIDSONG_STABLE_SEC);
-        if stable && self.runtime.media.midsong_retries < MAX_MIDSONG_RECONNECTS {
-            self.runtime.media.midsong_retries += 1;
-            let resume = self.runtime.media.last_good_pos_sec;
-            self.runtime.media.resume_pos_sec = resume;
-            self.runtime.media.status_banner = Some(format!(
-                "Reconnecting at {}…",
-                crate::media::format_duration(resume)
-            ));
-            self.runtime.media.status_is_error = false;
-            self.runtime.media.pending_retry = Some((
-                Instant::now() + std::time::Duration::from_millis(600),
-                cur_track,
-                self.runtime.media.preferred_tier,
-                rejected,
-            ));
+    fn handle_stream_failure(
+        &mut self,
+        failure: NativePlaybackFailure,
+        proxy_failure: Option<StreamFailure>,
+    ) {
+        let Some(track) = self.media_internal_track.clone() else {
+            return;
+        };
+        let checkpoint = self.internal_checkpoint();
+        self.media_seek = None;
+        self.runtime.media.seek_preview_sec = None;
+        let reason = match proxy_failure {
+            Some(StreamFailure::Http(status)) => {
+                format!("YouTube audio request failed (HTTP {status}).")
+            }
+            Some(StreamFailure::WinHttp(code)) => {
+                format!("YouTube audio connection failed (0x{:08X}).", code as u32)
+            }
+            Some(StreamFailure::InvalidRange) => {
+                "YouTube returned an invalid audio range.".to_owned()
+            }
+            Some(StreamFailure::IncompleteRange) => {
+                "YouTube returned an incomplete audio range.".to_owned()
+            }
+            None => failure.message.clone(),
+        };
+        tracing::warn!(
+            ?failure,
+            ?proxy_failure,
+            checkpoint,
+            "Internal playback interrupted"
+        );
+        self.runtime.media.snapshot.is_playing = false;
+        self.runtime.media.snapshot.is_loading = false;
+        self.runtime.media.snapshot.position_sec = checkpoint;
+        self.runtime.media.resume_pos_sec = checkpoint;
+        self.runtime.media.last_good_pos_sec = checkpoint;
+        self.runtime.media.is_buffering = false;
+        if track.source != TrackSource::YouTube || self.media_user_paused {
+            self.media_reopen_on_play = track.source == TrackSource::YouTube;
+            self.runtime.media.status_banner = Some(reason);
+            self.runtime.media.status_is_error = true;
             self.sync_media_spin_timer();
             return;
         }
 
-        // V2 startup auto-retry (instant 0 ms switch on 0x80070005 / HTTP 403; backoff on timeouts).
-        if self.runtime.media.retry_count < MAX_AUTO_RETRIES {
+        self.media_recovery_progress_since = None;
+        let deadline = *self
+            .media_recovery_deadline
+            .get_or_insert_with(|| Instant::now() + std::time::Duration::from_secs(30));
+        if Instant::now() >= deadline {
+            self.stop_failed_recovery(format!("Recovery timed out. {reason}"));
+            return;
+        }
+
+        let rejected = matches!(proxy_failure, Some(StreamFailure::Http(401 | 403 | 410)))
+            || failure
+                .code
+                .is_some_and(|code| matches!(code as u32, 0x80190191 | 0x80190193 | 0x8019019A));
+        let refresh = rejected || self.stream_url_expired() || self.media_retained_resume;
+        let format = !refresh && proxy_failure.is_none() && failure.is_format_error();
+        let permanent_http = matches!(
+            proxy_failure,
+            Some(StreamFailure::Http(400 | 404 | 405 | 451))
+        );
+        self.media_retained_resume = false;
+        self.media_reopen_on_play = true;
+
+        if !permanent_http
+            && !(refresh && self.media_refresh_attempted)
+            && self.runtime.media.retry_count < MAX_AUTO_RETRIES
+        {
             self.runtime.media.retry_count += 1;
             let attempt = self.runtime.media.retry_count;
-            let tier = if rejected || attempt > 1 {
-                retry_tier_for_preferred(self.runtime.media.preferred_tier, attempt)
+            let tier = if format {
+                let alternative =
+                    retry_tier_for_preferred(self.runtime.media.preferred_tier, attempt);
+                if alternative == self.media_attempt_tier {
+                    retry_tier_for_preferred(self.media_attempt_tier, 1)
+                } else {
+                    alternative
+                }
             } else {
-                self.runtime.media.preferred_tier
+                self.media_attempt_tier
             };
-            let is_403 = reason.contains("0x80070005");
-            let delay_ms = if is_403 {
-                0
+            self.media_refresh_attempted |= refresh;
+            let banner = if format {
+                "Switching stream format…"
+            } else if refresh {
+                "Refreshing audio stream…"
             } else {
-                retry_delay_ms_for_attempt(attempt)
+                "Reconnecting…"
             };
-            self.runtime.media.status_banner = Some(if is_403 {
-                "Switching stream format…".to_owned()
-            } else {
-                format!("Retrying ({attempt}/{MAX_AUTO_RETRIES})…")
-            });
+            if self.runtime.media.status_banner.as_deref() != Some(banner) {
+                self.runtime.media.status_banner = Some(banner.to_owned());
+            }
             self.runtime.media.status_is_error = false;
+            self.runtime.media.snapshot.is_loading = true;
             self.runtime.media.pending_retry = Some((
-                Instant::now() + std::time::Duration::from_millis(delay_ms),
-                cur_track,
+                (Instant::now()
+                    + std::time::Duration::from_millis(retry_delay_ms_for_attempt(attempt)))
+                .min(deadline),
+                track,
                 tier,
-                rejected,
+                refresh,
             ));
             self.sync_media_spin_timer();
             return;
         }
 
-        // V2 auto-skip guard (up to 5 consecutive failed tracks).
-        if self.runtime.media.consecutive_skips < MAX_CONSECUTIVE_SKIPS
-            && self.runtime.media.queue.peek_next().is_some()
+        if checkpoint <= 0.0
+            && self.runtime.media.consecutive_skips < MAX_CONSECUTIVE_SKIPS
+            && (self.runtime.media.queue.remaining_after_current() > 0
+                || (self.runtime.media.queue.repeat == RepeatMode::All
+                    && self.runtime.media.queue.items().len() > 1))
         {
             self.runtime.media.consecutive_skips += 1;
             self.runtime.media.status_banner = Some("Skipping to next…".to_owned());
@@ -536,9 +820,7 @@ impl UnifiedBarState {
             return;
         }
 
-        self.runtime.media.status_banner = Some(reason);
-        self.runtime.media.status_is_error = true;
-        self.sync_media_spin_timer();
+        self.stop_failed_recovery(reason);
     }
 
     pub(super) fn advance_next(&mut self, from_end: bool) {
@@ -556,22 +838,15 @@ impl UnifiedBarState {
             self.sync_media_spin_timer();
             return;
         }
-        if from_end && self.runtime.media.queue.repeat == RepeatMode::One {
-            if let Some(cur) = self.runtime.media.queue.current().cloned() {
-                self.play_track(cur);
-            }
-            return;
-        }
-        if let Some(tr) = self.runtime.media.queue.next().cloned() {
+        if let Some(tr) = self.runtime.media.queue.advance(from_end).cloned() {
             self.play_track(tr);
             self.maybe_preload_next_and_radio();
         } else if self.runtime.media.snapshot.source == TrackSource::YouTube
             && let Some(cur_ref) = self.runtime.media.current_track_ref.clone()
         {
-            self.runtime.media.play_next_on_radio = true;
             self.runtime.media.status_banner = Some("Loading Radio Mix…".to_owned());
             self.runtime.media.status_is_error = false;
-            self.spawn_radio_fetch(cur_ref);
+            self.spawn_radio_fetch(cur_ref, true);
         } else {
             self.runtime.media.snapshot.is_playing = false;
             self.runtime.media.snapshot.is_loading = false;
@@ -584,21 +859,44 @@ impl UnifiedBarState {
 
         // 1. Drain Media Foundation native player events (`MediaEnded` / `MediaFailed`).
         for bev in self.local_player.drain_events() {
-            if !self.runtime.media.local_active {
+            if self.media_suspended.is_some() {
+                if matches!(bev, MediaBackendEvent::Failed(_) | MediaBackendEvent::Ended) {
+                    self.media_reopen_on_play = true;
+                }
+                continue;
+            }
+            if !self.runtime.media.local_active
+                || self.runtime.media.resolving_track
+                || self.runtime.media.pending_retry.is_some()
+            {
                 continue;
             }
             match bev {
+                MediaBackendEvent::SeekCompleted => {
+                    self.local_player.confirm_resume_seek();
+                    if let Some(seek) = self.media_seek.as_mut() {
+                        seek.confirmed = true;
+                    }
+                    let (bar, popup) = self.sync_local_player_snapshot();
+                    dirty |= bar || popup;
+                }
                 MediaBackendEvent::StateChanged => {
                     dirty |= self.sync_local_player_snapshot().0;
                 }
-                MediaBackendEvent::Ended => {
+                MediaBackendEvent::Ended if !self.media_user_paused => {
                     tracing::info!("MediaFoundation track ended; advancing queue");
                     self.advance_next(true);
                     dirty = true;
                 }
-                MediaBackendEvent::Failed(msg) => {
-                    tracing::warn!(error = %msg, "MediaFoundation stream failed");
-                    self.handle_stream_failure(msg);
+                MediaBackendEvent::Ended => {
+                    self.media_reopen_on_play = true;
+                }
+                MediaBackendEvent::Failed(failure) => {
+                    let proxy_failure = self
+                        .media_loopback_route
+                        .as_deref()
+                        .and_then(crate::media::stream_proxy::take_playback_failure);
+                    self.handle_stream_failure(failure, proxy_failure);
                     dirty = true;
                 }
             }
@@ -607,7 +905,21 @@ impl UnifiedBarState {
         // 2. Drain background worker events.
         while let Ok(ev) = self.media_rx.try_recv() {
             match ev {
-                MediaAsyncEvent::Snapshot(ServiceOutcome::Success(snap)) => {
+                MediaAsyncEvent::Snapshot(sampled_at, ServiceOutcome::Success(snap)) => {
+                    if self
+                        .media_last_smtc_sample
+                        .is_some_and(|last| sampled_at < last)
+                    {
+                        continue;
+                    }
+                    self.media_last_smtc_sample = Some(sampled_at);
+                    if self.media_handoff.is_none()
+                        && !snap.is_playing
+                        && self.restore_internal_controls()
+                    {
+                        dirty = true;
+                        continue;
+                    }
                     let smtc_key = format!("{}::{}", snap.app_id, snap.title);
                     if let Some(ref dis) = self.runtime.media.dismissed_smtc_key {
                         if dis == &smtc_key && !snap.is_playing {
@@ -622,11 +934,11 @@ impl UnifiedBarState {
                         snap.is_playing,
                         &snap.app_id,
                     ) {
-                        if self.runtime.media.local_active && snap.is_playing {
-                            self.runtime.media.local_active = false;
-                            self.runtime.media.current_track_ref = None;
-                            self.runtime.media.last_smtc_thumb_key = None;
-                            self.local_player.stop();
+                        if self.runtime.media.local_active
+                            && snap.is_playing
+                            && !self.suspend_internal_for_external()
+                        {
+                            continue;
                         }
                         let prev_thumb = self.runtime.media.snapshot.thumb_bytes.take();
                         let same_track = snap.app_id == self.runtime.media.snapshot.app_id
@@ -645,6 +957,9 @@ impl UnifiedBarState {
                         } else {
                             None
                         };
+                        if self.runtime.media.snapshot.smtc_session != snap.smtc_session {
+                            self.revoke_external_commands();
+                        }
                         self.runtime.media.snapshot = snap;
                         if same_track {
                             self.runtime.media.snapshot.thumb_bytes = prev_thumb;
@@ -691,7 +1006,14 @@ impl UnifiedBarState {
                         dirty = true;
                     }
                 }
-                MediaAsyncEvent::Snapshot(other) => {
+                MediaAsyncEvent::Snapshot(sampled_at, other) => {
+                    if self
+                        .media_last_smtc_sample
+                        .is_some_and(|last| sampled_at < last)
+                    {
+                        continue;
+                    }
+                    self.media_last_smtc_sample = Some(sampled_at);
                     if !self.runtime.media.local_active {
                         self.runtime.media.snapshot.error_message = Some(other.user_message());
                         dirty = true;
@@ -717,8 +1039,14 @@ impl UnifiedBarState {
                     self.runtime.media.suggest_selected = None;
                     dirty = true;
                 }
-                MediaAsyncEvent::OnlineSearch { token, outcome } => {
-                    if !self.media_search_req.is_fresh(token) {
+                MediaAsyncEvent::OnlineSearch {
+                    token,
+                    query,
+                    outcome,
+                } => {
+                    if !self.media_search_req.is_fresh(token)
+                        || query != self.runtime.media.search_query
+                    {
                         continue;
                     }
                     self.runtime.media.online_searching = false;
@@ -736,6 +1064,9 @@ impl UnifiedBarState {
                             self.runtime.media.online_results = tracks;
                             self.spawn_thumbs_fetch(thumb_urls, None);
                         }
+                        ServiceOutcome::Cancelled => {
+                            self.runtime.media.online_status = None;
+                        }
                         other => {
                             tracing::warn!(error = %other.user_message(), "yt-dlp online search failed");
                             self.runtime.media.online_results.clear();
@@ -751,6 +1082,8 @@ impl UnifiedBarState {
                     tier,
                     track,
                     resume_pos_sec,
+                    proxy_failure,
+                    loopback_route,
                     outcome,
                 } => {
                     if !self.media_stream_req.is_fresh(token)
@@ -759,6 +1092,16 @@ impl UnifiedBarState {
                         continue;
                     }
                     self.runtime.media.resolving_track = false;
+                    if self
+                        .media_recovery_deadline
+                        .is_some_and(|at| Instant::now() >= at)
+                    {
+                        self.stop_failed_recovery(
+                            "Recovery timed out. Press Play to reconnect.".to_owned(),
+                        );
+                        dirty = true;
+                        continue;
+                    }
                     match outcome {
                         ServiceOutcome::Success((res, source)) => {
                             match self.local_player.play_opened_source(
@@ -769,6 +1112,10 @@ impl UnifiedBarState {
                                 ServiceOutcome::Success(()) => {
                                     // Sticky preferred tier: remember whichever format opened cleanly!
                                     self.runtime.media.preferred_tier = tier;
+                                    self.media_stream_expiry =
+                                        crate::media::ytdlp::signed_stream_expiry(&res.stream_url);
+                                    self.media_reopen_on_play = false;
+                                    self.media_loopback_route = loopback_route;
                                     tracing::info!(title = %track.title, tier, resume_pos_sec, "YouTube stream started");
                                     let mut full_track = track.clone();
                                     if !res.thumb_url.is_empty() && full_track.thumb_url.is_empty()
@@ -783,16 +1130,23 @@ impl UnifiedBarState {
                                         .media
                                         .result_thumbs
                                         .get(&full_track.thumb_url)
-                                        .cloned();
+                                        .cloned()
+                                        .or_else(|| {
+                                            (self.runtime.media.snapshot.title == full_track.title)
+                                                .then(|| {
+                                                    self.runtime.media.snapshot.thumb_bytes.clone()
+                                                })
+                                                .flatten()
+                                        });
                                     if let Some(ref b) = cached_bytes {
                                         let dom = crate::media::art::extract_dominant_color(b);
                                         self.runtime.media.ambient_color = dom;
                                         self.runtime.media.anim.ambient_target = dom;
                                     }
+                                    self.media_internal_track = Some(full_track.clone());
                                     self.runtime.media.local_active = true;
                                     self.runtime.media.current_track_ref =
                                         Some(full_track.reference.clone());
-                                    self.runtime.media.status_banner = None;
                                     self.runtime.media.status_is_error = false;
                                     self.runtime.media.stream_ok_since = Some(Instant::now());
                                     self.runtime.media.last_pos_change_at = Some(Instant::now());
@@ -804,7 +1158,7 @@ impl UnifiedBarState {
                                         source: TrackSource::YouTube,
                                         title: full_track.title.clone(),
                                         artist: full_track.artist.clone(),
-                                        is_playing: true,
+                                        is_playing: !self.local_player.resume_seek_pending(),
                                         is_loading: true,
                                         position_sec: resume_pos_sec,
                                         duration_sec: full_track.duration_sec,
@@ -812,7 +1166,9 @@ impl UnifiedBarState {
                                         thumb_bytes: cached_bytes,
                                         ..Default::default()
                                     };
-                                    self.record_track_history(&full_track);
+                                    if resume_pos_sec <= 0.0 {
+                                        self.record_track_history(&full_track);
+                                    }
                                     if !full_track.thumb_url.is_empty()
                                         && self.runtime.media.snapshot.thumb_bytes.is_none()
                                     {
@@ -826,70 +1182,30 @@ impl UnifiedBarState {
                                 }
                                 err => {
                                     tracing::warn!(error = %err.user_message(), "MediaPlayer failed to play opened stream");
-                                    self.handle_stream_failure(err.user_message());
+                                    crate::media::ytdlp::request_compatibility_repair(
+                                        &err.user_message(),
+                                    );
+                                    self.handle_stream_failure(
+                                        NativePlaybackFailure::from_outcome(&err),
+                                        proxy_failure,
+                                    );
                                 }
                             }
                         }
                         other => {
                             tracing::warn!(error = %other.user_message(), "YouTube stream open failed");
+                            crate::media::ytdlp::request_compatibility_repair(
+                                &other.user_message(),
+                            );
                             if crate::media::ytdlp::is_ytdlp_ready() {
-                                self.handle_stream_failure(other.user_message());
+                                self.handle_stream_failure(
+                                    NativePlaybackFailure::from_outcome(&other),
+                                    proxy_failure,
+                                );
                             }
                         }
                     }
                     dirty = true;
-                }
-                MediaAsyncEvent::RadioTracks { play_gen, tracks } => {
-                    self.runtime.media.radio_fetching = false;
-                    if play_gen != self.runtime.media.play_gen {
-                        continue;
-                    }
-                    let seed = self
-                        .runtime
-                        .media
-                        .queue
-                        .current()
-                        .cloned()
-                        .unwrap_or_else(|| crate::media::TrackInfo {
-                            source: TrackSource::YouTube,
-                            title: self.runtime.media.snapshot.title.clone(),
-                            artist: self.runtime.media.snapshot.artist.clone(),
-                            reference: self
-                                .runtime
-                                .media
-                                .current_track_ref
-                                .clone()
-                                .unwrap_or_default(),
-                            duration_sec: self.runtime.media.snapshot.duration_sec,
-                            thumb_url: String::new(),
-                        });
-                    let mut exclude = self.runtime.media.played_refs.clone();
-                    for t in self.runtime.media.queue.items() {
-                        exclude.insert(t.reference.clone());
-                    }
-                    let ranked =
-                        crate::media::radio::rank_related_tracks(&seed, tracks, &exclude, 10);
-                    if !ranked.is_empty() {
-                        let urls: Vec<String> =
-                            ranked.iter().take(5).map(|t| t.thumb_url.clone()).collect();
-                        for t in ranked {
-                            self.runtime.media.queue.enqueue(t);
-                        }
-                        self.spawn_thumbs_fetch(urls, None);
-                        self.maybe_preload_next_and_radio();
-                        if self.runtime.media.play_next_on_radio {
-                            self.runtime.media.play_next_on_radio = false;
-                            self.runtime.media.status_banner = None;
-                            if let Some(next_tr) = self.runtime.media.queue.next().cloned() {
-                                self.play_track(next_tr);
-                            }
-                        }
-                        dirty = true;
-                    } else if self.runtime.media.play_next_on_radio {
-                        self.runtime.media.play_next_on_radio = false;
-                        self.runtime.media.status_banner = None;
-                        dirty = true;
-                    }
                 }
                 MediaAsyncEvent::ThumbBytes {
                     url,
@@ -943,28 +1259,37 @@ impl UnifiedBarState {
                 }
             }
         }
-        dirty
+        dirty |= self.finish_radio_request();
+        self.finish_internal_handoff() || dirty
+    }
+
+    pub(super) fn invalidate_media_search(&mut self) {
+        self.media_search_req.cancel_all();
+        self.media_search_cancel
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.media_suggest_req.cancel_all();
+        self.runtime.media.online_searching = false;
+        self.runtime.media.online_results.clear();
+        self.runtime.media.online_status = None;
+        self.runtime.media.search_suggestions.clear();
+        self.runtime.media.suggest_selected = None;
+        self.sync_media_spin_timer();
     }
 
     pub(super) fn spawn_online_search(&mut self, query: String) {
         if !crate::media::ytdlp::is_ytdlp_ready() {
             return;
         }
-        let q = query.trim().to_owned();
-        if q.is_empty() {
-            self.media_search_req.cancel_all();
-            self.runtime.media.online_searching = false;
-            self.runtime.media.online_results.clear();
+        self.invalidate_media_search();
+        if query.trim().is_empty() {
             self.runtime.media.search_local_hits.clear();
-            self.runtime.media.online_status = None;
             return;
         }
-        self.media_suggest_req.cancel_all();
-        self.runtime.media.search_suggestions.clear();
-        self.runtime.media.suggest_selected = None;
+        self.media_search_cancel = Default::default();
+        let cancel = self.media_search_cancel.clone();
         self.refresh_local_search_preview();
         let token = self.media_search_req.begin();
-        tracing::info!(query = %q, "yt-dlp online search started");
+        tracing::info!("yt-dlp online search started");
         self.runtime.media.online_searching = true;
         self.runtime.media.online_status = None;
         self.sync_media_spin_timer();
@@ -973,8 +1298,20 @@ impl UnifiedBarState {
         if let Err(err) = thread::Builder::new()
             .name("winbar-v3-ytdlp-search".to_owned())
             .spawn(move || {
-                let outcome = crate::media::ytdlp::search_youtube(&q, 6);
-                let _ = tx.try_send(MediaAsyncEvent::OnlineSearch { token, outcome });
+                let outcome = crate::media::ytdlp::search_youtube_cancellable(&query, 6, &cancel);
+                if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                    return;
+                }
+                if tx
+                    .send(MediaAsyncEvent::OnlineSearch {
+                        token,
+                        query,
+                        outcome,
+                    })
+                    .is_err()
+                {
+                    return;
+                }
                 unsafe {
                     let _ = PostMessageW(
                         Some(HWND(hwnd_raw as *mut _)),
@@ -988,13 +1325,172 @@ impl UnifiedBarState {
             tracing::warn!(error = %err, "Failed to spawn yt-dlp search");
             self.runtime.media.online_searching = false;
             self.runtime.media.online_status = Some("Could not start online search.".to_owned());
+            self.sync_media_spin_timer();
         }
+    }
+
+    fn revoke_external_commands(&mut self) {
+        self.media_external_cancel
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.media_external_cancel = Default::default();
+    }
+
+    pub(super) fn cancel_media_commands(&mut self) {
+        self.invalidate_media_search();
+        self.cancel_radio_request();
+        self.revoke_external_commands();
+        if let Some(handoff) = self.media_handoff.take() {
+            handoff
+                .cancel
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    fn send_external_command(&mut self, command: ExternalCommand) {
+        if self.media_handoff.is_some() {
+            return;
+        }
+        let Some(session) = self.runtime.media.snapshot.smtc_session.clone() else {
+            return;
+        };
+        let cancel = self.media_external_cancel.clone();
+        let tx = self.media_tx.clone();
+        let hwnd_raw = self.bar_hwnd.0 as isize;
+        let _ = self.bg_pool.spawn(move || {
+            let _apt = ApartmentGuard::init_mta("smtc-command").ok();
+            if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            let _ = command_external(&session, command);
+            let sampled_at = Instant::now();
+            let snap = query_smtc_snapshot_for(None);
+            if !cancel.load(std::sync::atomic::Ordering::Acquire)
+                && tx
+                    .try_send(MediaAsyncEvent::Snapshot(sampled_at, snap))
+                    .is_ok()
+            {
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(hwnd_raw as *mut _)),
+                        WM_APP_MEDIA_UPDATE,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
+        });
+    }
+
+    fn begin_internal_handoff(&mut self, track: crate::media::TrackInfo, session: ExternalSession) {
+        self.revoke_external_commands();
+        self.cancel_radio_request();
+        let handoff = InternalHandoff {
+            track,
+            cancel: Default::default(),
+            result: Default::default(),
+        };
+        let cancel = handoff.cancel.clone();
+        let result = handoff.result.clone();
+        let hwnd_raw = self.bar_hwnd.0 as isize;
+        if self.bg_pool.spawn(move || {
+            let _apt = ApartmentGuard::init_mta("smtc-handoff").ok();
+            let paused = crate::media::smtc::pause_for_internal_playback(&session, &cancel);
+            *result.lock().unwrap_or_else(|error| error.into_inner()) =
+                Some((Instant::now(), paused));
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(hwnd_raw as *mut _)),
+                    WM_APP_MEDIA_UPDATE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }) {
+            self.media_handoff = Some(handoff);
+            self.runtime.media.status_banner = Some("Pausing external media…".to_owned());
+            self.runtime.media.status_is_error = false;
+        } else {
+            self.runtime.media.status_banner =
+                Some("Could not start the playback handoff.".to_owned());
+            self.runtime.media.status_is_error = true;
+        }
+    }
+
+    fn finish_internal_handoff(&mut self) -> bool {
+        let Some(handoff) = self.media_handoff.as_ref() else {
+            return false;
+        };
+        let Some((checked_at, result)) = handoff
+            .result
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+        else {
+            return false;
+        };
+        let Some(handoff) = self.media_handoff.take() else {
+            return false;
+        };
+        let newer_external_playback = self
+            .media_last_smtc_sample
+            .is_some_and(|at| at > checked_at)
+            && self.runtime.media.snapshot.is_playing;
+        match result {
+            Ok(()) if !newer_external_playback => {
+                self.media_last_smtc_sample = Some(
+                    self.media_last_smtc_sample
+                        .map_or(checked_at, |at| at.max(checked_at)),
+                );
+                self.play_track_now(handoff.track);
+            }
+            outcome => {
+                let error = outcome.err().unwrap_or_else(|| {
+                    "External audio started again. Pause it before starting Music.".to_owned()
+                });
+                self.runtime.media.status_banner = Some(error);
+                self.runtime.media.status_is_error = true;
+                self.spawn_smtc_refresh();
+            }
+        }
+        true
     }
 
     pub(super) fn play_track(&mut self, tr: crate::media::TrackInfo) {
         if !crate::media::ytdlp::is_ytdlp_ready() {
             return;
         }
+        if let Some(handoff) = self.media_handoff.as_mut() {
+            handoff.track = tr;
+            return;
+        }
+        if !self.runtime.media.local_active && self.runtime.media.snapshot.is_playing {
+            if let Some(session) = self.runtime.media.snapshot.smtc_session.clone() {
+                self.begin_internal_handoff(tr, session);
+            } else {
+                self.runtime.media.status_banner =
+                    Some("Pause external audio before starting Music.".to_owned());
+                self.runtime.media.status_is_error = true;
+            }
+            return;
+        }
+        self.media_last_smtc_sample = Some(Instant::now());
+        self.play_track_now(tr);
+    }
+
+    fn play_track_now(&mut self, tr: crate::media::TrackInfo) {
+        self.media_seek = None;
+        self.runtime.media.seek_preview_sec = None;
+        self.revoke_external_commands();
+        self.media_suspended = None;
+        self.media_internal_track = Some(tr.clone());
+        self.media_user_paused = false;
+        self.media_reopen_on_play = false;
+        self.media_retained_resume = false;
+        self.media_refresh_attempted = false;
+        self.media_stream_expiry = None;
+        self.media_loopback_route = None;
+        self.media_recovery_deadline = None;
+        self.media_recovery_progress_since = None;
         crate::media::ytdlp::cancel_preloads_except(&tr.reference);
         self.media_playback_started_at = None;
         let mode = self.effective_motion_mode();
@@ -1002,8 +1498,7 @@ impl UnifiedBarState {
         self.runtime.media.play_gen = self.runtime.media.play_gen.wrapping_add(1);
         self.runtime.media.pending_retry = None;
         self.runtime.media.retry_count = 0;
-        self.runtime.media.radio_fetching = false;
-        self.runtime.media.midsong_retries = 0;
+        self.cancel_radio_request();
         self.runtime.media.resume_pos_sec = 0.0;
         // CRITICAL FIX: always clear `stream_ok_since` on new track so startup failures never
         // trigger 2 wasted mid-song retries before falling back to the alternate format tier!
@@ -1021,15 +1516,6 @@ impl UnifiedBarState {
             .anim
             .on_track_changed(&tr.reference, prev_key, mode);
         self.runtime.media.current_track_ref = Some(tr.reference.clone());
-
-        // Auto-pause actively playing external SMTC app (e.g. Brave/Spotify) when WinBar takes over.
-        if !self.runtime.media.local_active && self.runtime.media.snapshot.is_playing {
-            let pref = self.runtime.media.selected_session_id.clone();
-            let _ = self.bg_pool.spawn(move || {
-                let _apt = ApartmentGuard::init_sta("smtc-autopause").ok();
-                let _ = smtc_play_pause(pref.as_deref());
-            });
-        }
 
         if tr.source == TrackSource::YouTube {
             let play_gen = self.runtime.media.play_gen;
@@ -1055,6 +1541,14 @@ impl UnifiedBarState {
         if !crate::media::ytdlp::is_ytdlp_ready() {
             return;
         }
+        self.media_seek = None;
+        self.runtime.media.seek_preview_sec = None;
+        self.media_attempt_tier = tier;
+        self.media_stream_expiry = None;
+        self.media_loopback_route = None;
+        self.runtime.media.last_good_pos_sec = resume_pos_sec;
+        let recovery_deadline = self.media_recovery_deadline;
+        self.runtime.media.resume_pos_sec = resume_pos_sec;
         self.media_stream_cancel
             .store(true, std::sync::atomic::Ordering::Release);
         self.media_stream_cancel = Default::default();
@@ -1064,25 +1558,35 @@ impl UnifiedBarState {
         self.local_player.detach_source();
         self.runtime.media.resolving_track = true;
         self.runtime.media.local_active = true;
-        let mode = self.effective_motion_mode();
-        self.runtime.media.active_tab = MediaTab::Player;
-        self.runtime.media.anim.on_tab_changed(0, mode);
-        let cached_bytes = self.runtime.media.result_thumbs.get(&tr.thumb_url).cloned();
-        self.runtime.media.snapshot = MediaSnapshot {
-            has_session: true,
-            app_id: "winbar.youtube".to_owned(),
-            app_name: "YouTube".to_owned(),
-            source: TrackSource::YouTube,
-            title: tr.title.clone(),
-            artist: tr.artist.clone(),
-            is_playing: false,
-            is_loading: true,
-            position_sec: resume_pos_sec,
-            duration_sec: tr.duration_sec,
-            has_art: cached_bytes.is_some(),
-            thumb_bytes: cached_bytes,
-            ..Default::default()
-        };
+        let reconnecting = resume_pos_sec > 0.0 || self.runtime.media.retry_count > 0;
+        if reconnecting
+            && self.runtime.media.snapshot.source == TrackSource::YouTube
+            && self.runtime.media.snapshot.has_session
+        {
+            self.runtime.media.snapshot.is_playing = false;
+            self.runtime.media.snapshot.is_loading = true;
+            self.runtime.media.snapshot.position_sec = resume_pos_sec;
+        } else {
+            let mode = self.effective_motion_mode();
+            self.runtime.media.active_tab = MediaTab::Player;
+            self.runtime.media.anim.on_tab_changed(0, mode);
+            let cached_bytes = self.runtime.media.result_thumbs.get(&tr.thumb_url).cloned();
+            self.runtime.media.snapshot = MediaSnapshot {
+                has_session: true,
+                app_id: "winbar.youtube".to_owned(),
+                app_name: "YouTube".to_owned(),
+                source: TrackSource::YouTube,
+                title: tr.title.clone(),
+                artist: tr.artist.clone(),
+                is_playing: false,
+                is_loading: true,
+                position_sec: resume_pos_sec,
+                duration_sec: tr.duration_sec,
+                has_art: cached_bytes.is_some(),
+                thumb_bytes: cached_bytes,
+                ..Default::default()
+            };
+        }
         self.sync_media_spin_timer();
         let tx = self.media_tx.clone();
         let hwnd_raw = self.bar_hwnd.0 as isize;
@@ -1091,89 +1595,145 @@ impl UnifiedBarState {
         if let Err(err) = thread::Builder::new()
             .name("winbar-v3-ytdlp-stream".to_owned())
             .spawn(move || {
-                let outcome = (|| match crate::media::ytdlp::resolve_audio_stream_cancellable(
-                    &url,
-                    tier,
-                    force_refresh,
-                    &cancel,
-                ) {
-                    ServiceOutcome::Success(res) => {
-                        if cancel.load(std::sync::atomic::Ordering::Acquire) {
-                            return ServiceOutcome::Cancelled;
-                        }
-                        if let Some(source) =
-                            crate::media::ytdlp::take_prepared_source(&url, tier, &res)
-                        {
-                            return ServiceOutcome::Success((res, source));
-                        }
-                        let open_started = Instant::now();
-                        let buffered = crate::media::stream_proxy::is_head_cached(&url);
-                        // Prefer local WinHTTP range-cache proxy (forwards exact yt_dlp headers,
-                        // kills 0x80070005, and makes 5s->20s seeks < 1 ms on cached blocks!).
-                        // Open immediately without blocking on a full 256 KB head block; the proxy
-                        // serves Range reads on demand and prefetches 768 KB ahead while playing.
-                        let target_url = crate::media::stream_proxy::register_stream(&url, &res)
-                            .unwrap_or_else(|| res.stream_url.clone());
-                        match MediaFoundationPlayer::open_stream_source(&target_url, &cancel) {
-                            ServiceOutcome::Success(source) => {
-                                tracing::info!(
-                                    buffered,
-                                    elapsed_ms = open_started.elapsed().as_millis(),
-                                    "YouTube media source opened"
-                                );
-                                ServiceOutcome::Success((res, source))
+                let mut proxy_failure = None;
+                let mut loopback_route = None;
+                let outcome = (|| {
+                    if !force_refresh
+                        && let Some((res, route, source)) =
+                            crate::media::ytdlp::claim_prepared_source(
+                                &url,
+                                tier,
+                                std::time::Duration::from_millis(250),
+                            )
+                        && crate::media::stream_proxy::claim_prepared_stream(&route, &res)
+                    {
+                        loopback_route = Some(route);
+                        return ServiceOutcome::Success((res, source));
+                    }
+                    match crate::media::ytdlp::resolve_audio_stream_before(
+                        &url,
+                        tier,
+                        force_refresh,
+                        &cancel,
+                        recovery_deadline,
+                    ) {
+                        ServiceOutcome::Success(res) => {
+                            if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                                return ServiceOutcome::Cancelled;
                             }
-                            _ if target_url != res.stream_url
-                                && !cancel.load(std::sync::atomic::Ordering::Acquire) =>
+                            if let Some((route, source)) =
+                                crate::media::ytdlp::take_prepared_source(&url, tier, &res)
+                                && crate::media::stream_proxy::claim_prepared_stream(&route, &res)
                             {
-                                // Graceful fallback to direct HTTPS if loopback open fails.
-                                match MediaFoundationPlayer::open_stream_source(
-                                    &res.stream_url,
-                                    &cancel,
-                                ) {
-                                    ServiceOutcome::Success(source) => {
-                                        ServiceOutcome::Success((res, source))
+                                loopback_route = Some(route);
+                                return ServiceOutcome::Success((res, source));
+                            }
+                            let open_started = Instant::now();
+                            let buffered = crate::media::stream_proxy::is_head_cached(&url);
+                            // Prefer local WinHTTP range-cache proxy (forwards exact yt_dlp headers,
+                            // kills 0x80070005, and makes 5s->20s seeks < 1 ms on cached blocks!).
+                            // Open immediately without blocking on a full 256 KB head block; the proxy
+                            // serves Range reads on demand and prefetches 768 KB ahead while playing.
+                            let target_url =
+                                crate::media::stream_proxy::register_stream(&url, &res)
+                                    .unwrap_or_else(|| res.stream_url.clone());
+                            match MediaFoundationPlayer::open_stream_source_before(
+                                &target_url,
+                                &cancel,
+                                recovery_deadline,
+                            ) {
+                                ServiceOutcome::Success(source) => {
+                                    if target_url != res.stream_url {
+                                        loopback_route = Some(target_url);
                                     }
-                                    ServiceOutcome::Unavailable(m) => {
-                                        ServiceOutcome::Unavailable(m)
-                                    }
-                                    ServiceOutcome::Failure { code, message } => {
-                                        ServiceOutcome::Failure { code, message }
-                                    }
-                                    other => ServiceOutcome::Failure {
-                                        code: None,
-                                        message: other.user_message(),
-                                    },
+                                    tracing::info!(
+                                        buffered,
+                                        elapsed_ms = open_started.elapsed().as_millis(),
+                                        "YouTube media source opened"
+                                    );
+                                    ServiceOutcome::Success((res, source))
                                 }
+                                failure
+                                    if target_url != res.stream_url
+                                        && !cancel.load(std::sync::atomic::Ordering::Acquire) =>
+                                {
+                                    proxy_failure =
+                                        crate::media::stream_proxy::take_playback_failure(
+                                            &target_url,
+                                        );
+                                    if proxy_failure.is_some()
+                                        || NativePlaybackFailure::from_outcome(&failure)
+                                            .is_format_error()
+                                    {
+                                        return match failure {
+                                            ServiceOutcome::Failure { code, message } => {
+                                                ServiceOutcome::Failure { code, message }
+                                            }
+                                            ServiceOutcome::Timeout => ServiceOutcome::Timeout,
+                                            ServiceOutcome::Cancelled => ServiceOutcome::Cancelled,
+                                            other => {
+                                                ServiceOutcome::Unavailable(other.user_message())
+                                            }
+                                        };
+                                    }
+                                    // Graceful fallback to direct HTTPS if loopback open fails.
+                                    match MediaFoundationPlayer::open_stream_source_before(
+                                        &res.stream_url,
+                                        &cancel,
+                                        recovery_deadline,
+                                    ) {
+                                        ServiceOutcome::Success(source) => {
+                                            ServiceOutcome::Success((res, source))
+                                        }
+                                        ServiceOutcome::Unavailable(m) => {
+                                            ServiceOutcome::Unavailable(m)
+                                        }
+                                        ServiceOutcome::Failure { code, message } => {
+                                            ServiceOutcome::Failure { code, message }
+                                        }
+                                        ServiceOutcome::Timeout => ServiceOutcome::Timeout,
+                                        ServiceOutcome::Cancelled => ServiceOutcome::Cancelled,
+                                        other => ServiceOutcome::Failure {
+                                            code: None,
+                                            message: other.user_message(),
+                                        },
+                                    }
+                                }
+                                ServiceOutcome::Unavailable(m) => ServiceOutcome::Unavailable(m),
+                                ServiceOutcome::Failure { code, message } => {
+                                    ServiceOutcome::Failure { code, message }
+                                }
+                                ServiceOutcome::Timeout => ServiceOutcome::Timeout,
+                                ServiceOutcome::Cancelled => ServiceOutcome::Cancelled,
+                                other => ServiceOutcome::Failure {
+                                    code: None,
+                                    message: other.user_message(),
+                                },
                             }
-                            ServiceOutcome::Unavailable(m) => ServiceOutcome::Unavailable(m),
-                            ServiceOutcome::Failure { code, message } => {
-                                ServiceOutcome::Failure { code, message }
-                            }
-                            other => ServiceOutcome::Failure {
-                                code: None,
-                                message: other.user_message(),
-                            },
                         }
+                        ServiceOutcome::Unavailable(m) => ServiceOutcome::Unavailable(m),
+                        ServiceOutcome::Failure { code, message } => {
+                            ServiceOutcome::Failure { code, message }
+                        }
+                        ServiceOutcome::Timeout => ServiceOutcome::Timeout,
+                        ServiceOutcome::Cancelled => ServiceOutcome::Cancelled,
+                        other => ServiceOutcome::Failure {
+                            code: None,
+                            message: other.user_message(),
+                        },
                     }
-                    ServiceOutcome::Unavailable(m) => ServiceOutcome::Unavailable(m),
-                    ServiceOutcome::Failure { code, message } => {
-                        ServiceOutcome::Failure { code, message }
-                    }
-                    other => ServiceOutcome::Failure {
-                        code: None,
-                        message: other.user_message(),
-                    },
                 })();
                 if cancel.load(std::sync::atomic::Ordering::Acquire) {
                     return;
                 }
-                let _ = tx.try_send(MediaAsyncEvent::OnlineStream {
+                let _ = tx.send(MediaAsyncEvent::OnlineStream {
                     token,
                     play_gen,
                     tier,
                     track: tr,
                     resume_pos_sec,
+                    proxy_failure,
+                    loopback_route,
                     outcome,
                 });
                 unsafe {
@@ -1187,6 +1747,7 @@ impl UnifiedBarState {
             })
         {
             tracing::warn!(error = %err, "Failed to spawn yt-dlp stream resolver");
+            self.media_reopen_on_play = true;
             self.runtime.media.resolving_track = false;
             self.runtime.media.snapshot.is_loading = false;
             self.runtime.media.status_banner = Some("Could not start stream resolver.".to_owned());
@@ -1194,10 +1755,126 @@ impl UnifiedBarState {
         }
     }
 
+    fn resume_internal_playback(&mut self, manual_retry: bool) {
+        let Some(track) = self.media_internal_track.clone() else {
+            return;
+        };
+        self.revoke_external_commands();
+        self.media_user_paused = false;
+        self.media_last_smtc_sample = Some(Instant::now());
+        self.runtime.media.last_pos_change_at = Some(Instant::now());
+
+        let reopen = manual_retry
+            || self.media_reopen_on_play
+            || self.stream_url_expired()
+            || self.local_player.active_track().is_none();
+        if !reopen {
+            let outcome = self.local_player.resume();
+            if outcome.is_ok() {
+                self.media_retained_resume = track.source == TrackSource::YouTube;
+                self.runtime.media.resume_pos_sec = self.runtime.media.snapshot.position_sec;
+                self.runtime.media.snapshot.is_playing = true;
+                self.runtime.media.status_banner = None;
+                self.runtime.media.status_is_error = false;
+                return;
+            }
+            tracing::warn!(failure = ?NativePlaybackFailure::from_outcome(&outcome), "Retained player could not resume");
+            if track.source != TrackSource::YouTube {
+                self.handle_stream_failure(NativePlaybackFailure::from_outcome(&outcome), None);
+                return;
+            }
+        }
+        if track.source != TrackSource::YouTube {
+            return;
+        }
+
+        let position = self.runtime.media.snapshot.position_sec;
+        self.cancel_internal_recovery();
+        self.media_refresh_attempted = true;
+        self.media_recovery_deadline = Some(Instant::now() + std::time::Duration::from_secs(30));
+        self.media_retained_resume = false;
+        self.runtime.media.retry_count = 0;
+        self.runtime.media.status_banner = None;
+        self.runtime.media.status_is_error = false;
+        self.play_online_track_ex(
+            track,
+            self.runtime.media.play_gen,
+            self.runtime.media.preferred_tier,
+            true,
+            position,
+        );
+    }
+
+    fn restart_internal_from_beginning(&mut self) {
+        let Some(track) = self.media_internal_track.clone() else {
+            return;
+        };
+        self.cancel_internal_recovery();
+        self.media_reopen_on_play = true;
+        self.media_refresh_attempted = true;
+        self.media_retained_resume = false;
+        self.media_recovery_deadline = Some(Instant::now() + std::time::Duration::from_secs(30));
+        self.runtime.media.retry_count = 0;
+        self.runtime.media.resume_pos_sec = 0.0;
+        self.runtime.media.last_good_pos_sec = 0.0;
+        self.runtime.media.snapshot.position_sec = 0.0;
+        self.runtime.media.snapshot.is_loading = true;
+        self.runtime.media.snapshot.is_playing = false;
+        self.play_online_track_ex(
+            track,
+            self.runtime.media.play_gen,
+            self.runtime.media.preferred_tier,
+            true,
+            0.0,
+        );
+    }
+
+    fn pause_internal_playback(&mut self) {
+        let position = self.internal_checkpoint();
+        let reopening = self.runtime.media.resolving_track
+            || self.runtime.media.pending_retry.is_some()
+            || self.local_player.resume_seek_pending()
+            || self.media_seek.is_some();
+        if self.local_player.active_track().is_some() {
+            let outcome = self.local_player.pause();
+            if !outcome.is_ok() {
+                self.runtime.media.status_banner = Some(outcome.user_message());
+                self.runtime.media.status_is_error = true;
+                return;
+            }
+        }
+        self.cancel_internal_recovery();
+        self.media_user_paused = true;
+        self.media_reopen_on_play |= reopening;
+        self.media_retained_resume = false;
+        self.runtime.media.resume_pos_sec = position;
+        self.runtime.media.snapshot.position_sec = position;
+        self.runtime.media.snapshot.is_playing = false;
+        self.runtime.media.snapshot.is_loading = false;
+        self.runtime.media.is_buffering = false;
+        self.runtime.media.status_banner = None;
+        self.runtime.media.status_is_error = false;
+    }
+
     pub(super) fn tick_media_timers(&mut self) -> (bool, bool) {
-        let mut dirty = false;
-        // 1. Check scheduled startup retry / mid-song reconnect deadline.
-        if let Some((due, tr, tier, force)) = self.runtime.media.pending_retry.clone()
+        self.start_media_history_writer();
+        let mut dirty = self.finish_radio_request();
+        dirty |= self.finish_internal_handoff();
+        if self
+            .media_recovery_deadline
+            .is_some_and(|at| Instant::now() >= at)
+            && (self.runtime.media.resolving_track
+                || self.runtime.media.pending_retry.is_some()
+                || self.local_player.resume_seek_pending()
+                || self.runtime.media.snapshot.is_loading)
+        {
+            self.stop_failed_recovery("Recovery timed out. Press Play to reconnect.".to_owned());
+            dirty = true;
+        }
+        // Use the existing playback tick for the reconnect deadline.
+        if self.runtime.media.local_active
+            && !self.media_user_paused
+            && let Some((due, tr, tier, force)) = self.runtime.media.pending_retry.clone()
             && Instant::now() >= due
         {
             self.runtime.media.pending_retry = None;
@@ -1213,8 +1890,7 @@ impl UnifiedBarState {
         {
             self.runtime.media.sleep_deadline = None;
             if self.runtime.media.local_active {
-                let _ = self.local_player.pause();
-                self.runtime.media.snapshot.is_playing = false;
+                self.pause_internal_playback();
             }
             self.runtime.media.status_banner = Some("Sleep timer paused playback".to_owned());
             self.runtime.media.status_is_error = false;
@@ -1223,7 +1899,12 @@ impl UnifiedBarState {
         }
 
         let popup_open = self.popups.active_widget() == Some("media");
-        let poll_interval = if popup_open { 500 } else { 1500 };
+        let poll_interval =
+            if popup_open || self.local_player.resume_seek_pending() || self.media_seek.is_some() {
+                500
+            } else {
+                1500
+            };
         if self.runtime.media.local_active
             && !self.runtime.media.resolving_track
             && self
@@ -1237,32 +1918,79 @@ impl UnifiedBarState {
     }
 
     fn sync_local_player_snapshot(&mut self) -> (bool, bool) {
-        if !self.runtime.media.local_active || self.runtime.media.resolving_track {
+        if !self.runtime.media.local_active
+            || self.runtime.media.resolving_track
+            || self.runtime.media.pending_retry.is_some()
+            || (self.media_user_paused && self.media_reopen_on_play)
+        {
             return (false, false);
         }
         self.media_last_poll = Some(Instant::now());
+        if self.local_player.resume_seek_pending() {
+            match self.local_player.finish_resume_seek() {
+                None => return (false, false),
+                Some(ServiceOutcome::Success(())) => {
+                    self.runtime.media.last_pos_change_at = Some(Instant::now());
+                }
+                Some(failure) => {
+                    self.local_player.detach_source();
+                    self.media_user_paused = true;
+                    self.media_reopen_on_play = true;
+                    self.handle_stream_failure(NativePlaybackFailure::from_outcome(&failure), None);
+                    return (true, true);
+                }
+            }
+        }
         let popup_open = self.popups.active_widget() == Some("media");
         let st = self.local_player.status();
+        let is_playing = st.is_playing && !self.media_user_paused;
+        let is_buffering = st.is_buffering && !self.media_user_paused;
         let previous = &self.runtime.media.snapshot;
+        let previous_position = previous.position_sec;
         let mut bar_dirty =
-            previous.is_playing != st.is_playing || previous.is_loading != st.is_buffering;
+            previous.is_playing != is_playing || previous.is_loading != is_buffering;
         let mut popup_dirty = popup_open
-            && ((previous.position_sec - st.position_sec).abs() >= 0.1
+            && ((st.position_valid && (previous_position - st.position_sec).abs() >= 0.1)
                 || (st.duration_sec > 0.0 && previous.duration_sec != st.duration_sec));
-        if st.is_playing
+        if is_playing
             && st.position_sec > self.runtime.media.resume_pos_sec
             && let Some(started) = self.media_playback_started_at.take()
         {
+            if self.runtime.media.status_banner.take().is_some() {
+                bar_dirty = true;
+            }
             tracing::info!(
                 elapsed_ms = started.elapsed().as_millis(),
                 position_sec = st.position_sec,
                 "YouTube playback advancing"
             );
         }
-        self.runtime.media.snapshot.is_playing = st.is_playing;
-        self.runtime.media.snapshot.is_loading = st.is_buffering;
-        self.runtime.media.is_buffering = st.is_buffering;
-        if st.position_sec > 0.0 || !st.is_buffering {
+        self.runtime.media.snapshot.is_playing = is_playing;
+        self.runtime.media.snapshot.is_loading = is_buffering;
+        self.runtime.media.is_buffering = is_buffering;
+        if let Some(seek) = self.media_seek.as_ref() {
+            let tolerance = 1.0 + self.local_player.playback_rate() * 0.5;
+            if seek.confirmed
+                && st.position_valid
+                && (st.position_sec - seek.target).abs() <= tolerance
+            {
+                let next = self.media_seek.take().and_then(|seek| seek.next);
+                self.runtime.media.snapshot.position_sec = st.position_sec;
+                self.runtime.media.last_good_pos_sec = st.position_sec;
+                self.runtime.media.resume_pos_sec = st.position_sec;
+                self.runtime.media.last_pos_change_at = Some(Instant::now());
+                if let Some(next) = next {
+                    self.request_media_seek(next);
+                }
+                popup_dirty = true;
+            } else if Instant::now() >= seek.deadline {
+                self.media_seek = None;
+                self.runtime.media.status_banner =
+                    Some("The player could not confirm the seek.".to_owned());
+                self.runtime.media.status_is_error = true;
+                return (true, true);
+            }
+        } else if st.position_valid && (st.position_sec > 0.0 || previous_position == 0.0) {
             self.runtime.media.snapshot.position_sec = st.position_sec;
         }
         if st.duration_sec > 0.0 {
@@ -1278,12 +2006,36 @@ impl UnifiedBarState {
         }
 
         // Track forward progress to reset consecutive skips & drive byte-aware stall watchdog.
-        if (st.position_sec - self.runtime.media.last_good_pos_sec).abs() > 0.25 {
+        let advanced = st.position_sec - self.runtime.media.last_good_pos_sec > 0.25;
+        if self.media_seek.is_none()
+            && st.position_valid
+            && st.position_sec > 0.0
+            && (st.position_sec - self.runtime.media.last_good_pos_sec).abs() > 0.25
+        {
             self.runtime.media.last_good_pos_sec = st.position_sec;
             self.runtime.media.last_pos_change_at = Some(Instant::now());
-            if st.is_playing && st.position_sec > 1.5 {
-                self.runtime.media.consecutive_skips = 0;
+            if is_playing && advanced {
+                self.media_retained_resume = false;
+                if st.position_sec > 1.5 {
+                    self.runtime.media.consecutive_skips = 0;
+                }
+                let stable = self
+                    .media_recovery_progress_since
+                    .get_or_insert_with(Instant::now);
+                if stable.elapsed().as_secs() >= 8 {
+                    self.runtime.media.retry_count = 0;
+                    self.media_refresh_attempted = false;
+                    self.media_recovery_deadline = None;
+                }
             }
+        } else if !is_playing
+            || self
+                .runtime
+                .media
+                .last_pos_change_at
+                .is_some_and(|at| at.elapsed().as_secs() >= 3)
+        {
+            self.media_recovery_progress_since = None;
         }
         // Explicit track/queue changes can prefetch immediately. This tick only retries
         // failures and allows radio to start once playback has stabilized.
@@ -1309,29 +2061,42 @@ impl UnifiedBarState {
             .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(2));
         if should_check_wd {
             self.media_last_watchdog_check = Some(Instant::now());
-            if (st.is_playing || st.is_buffering)
+            if self.media_seek.is_none()
+                && (is_playing || is_buffering)
                 && self.runtime.media.snapshot.source == TrackSource::YouTube
-                && let Some(last_chg) = self.runtime.media.last_pos_change_at
-                && last_chg.elapsed().as_secs_f64() >= STALL_TIMEOUT_SEC
+                && let Some(last_change) = self.runtime.media.last_pos_change_at
             {
-                let actively_downloading = self
-                    .runtime
-                    .media
-                    .current_track_ref
+                let stalled_for = last_change.elapsed().as_secs_f64();
+                let recent_active_bytes = self
+                    .media_loopback_route
                     .as_deref()
-                    .and_then(crate::media::stream_proxy::last_byte_activity)
-                    .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(6));
-                if actively_downloading {
-                    // Slow link is still delivering bytes — stay patient instead of reconnecting!
-                    self.runtime.media.is_buffering = true;
-                    self.runtime.media.last_pos_change_at = Some(Instant::now());
+                    .and_then(crate::media::stream_proxy::playback_byte_activity)
+                    .is_some_and(|at| at > last_change && at.elapsed().as_secs_f64() < 4.0);
+                let limit = if recent_active_bytes {
+                    STALL_TIMEOUT_SEC + 10.0
+                } else if self.media_loopback_route.is_none() && is_buffering {
+                    STALL_TIMEOUT_SEC + 6.0
                 } else {
-                    tracing::warn!(
-                        timeout_sec = STALL_TIMEOUT_SEC,
-                        "YouTube stream stalled with no incoming bytes; triggering in-place reconnect"
+                    STALL_TIMEOUT_SEC
+                };
+                if stalled_for >= limit {
+                    let proxy_failure = self
+                        .media_loopback_route
+                        .as_deref()
+                        .and_then(crate::media::stream_proxy::take_playback_failure);
+                    self.handle_stream_failure(
+                        NativePlaybackFailure {
+                            category: None,
+                            code: None,
+                            message: if is_buffering {
+                                "Audio buffering timed out."
+                            } else {
+                                "Audio playback stalled."
+                            }
+                            .to_owned(),
+                        },
+                        proxy_failure,
                     );
-                    self.runtime.media.last_pos_change_at = Some(Instant::now());
-                    self.handle_stream_failure("Stream stalled — reconnecting…".to_owned());
                     bar_dirty = true;
                 }
             }
@@ -1485,6 +2250,69 @@ impl UnifiedBarState {
         }
     }
 
+    fn can_scrub_media(&self) -> bool {
+        self.runtime.media.snapshot.duration_sec.is_finite()
+            && self.runtime.media.snapshot.duration_sec > 0.0
+            && !self.runtime.media.resolving_track
+            && self.runtime.media.pending_retry.is_none()
+            && !self.local_player.resume_seek_pending()
+            && if self.runtime.media.local_active {
+                self.local_player.can_seek()
+            } else {
+                self.runtime.media.snapshot.smtc_session.is_some()
+            }
+    }
+
+    pub(super) fn seek_relative(&mut self, offset: f64) {
+        let base = self
+            .media_seek
+            .as_ref()
+            .map_or(self.runtime.media.snapshot.position_sec, |seek| {
+                seek.next.unwrap_or(seek.target)
+            });
+        self.request_media_seek(base + offset);
+    }
+
+    pub(super) fn request_media_seek(&mut self, target: f64) {
+        if !target.is_finite() || !self.can_scrub_media() {
+            return;
+        }
+        let target = target.clamp(0.0, self.runtime.media.snapshot.duration_sec);
+        if !self.runtime.media.local_active {
+            self.send_external_command(ExternalCommand::Seek(target));
+            return;
+        }
+        if let Some(seek) = self.media_seek.as_mut() {
+            seek.next = Some(target);
+            return;
+        }
+        match self.local_player.seek(target) {
+            ServiceOutcome::Success(()) => {
+                self.media_seek = Some(PendingMediaSeek {
+                    target,
+                    next: None,
+                    confirmed: false,
+                    deadline: Instant::now() + std::time::Duration::from_secs(4),
+                });
+            }
+            error => {
+                self.runtime.media.status_banner = Some(error.user_message());
+                self.runtime.media.status_is_error = true;
+            }
+        }
+    }
+
+    pub(super) fn finish_media_scrub(&mut self, commit: bool) {
+        if let Some(target) = self.runtime.media.seek_preview_sec.take() {
+            if commit {
+                self.request_media_seek(target);
+            }
+            if self.popups.active_widget() == Some("media") {
+                let _ = self.render_media_popup();
+            }
+        }
+    }
+
     pub(super) fn apply_media_slider_drag(&mut self, action: MediaAction, rect: Rect, x_dip: f32) {
         if !crate::media::ytdlp::is_ytdlp_ready() {
             return;
@@ -1492,23 +2320,9 @@ impl UnifiedBarState {
         let ratio = ((x_dip - rect.x) / rect.w.max(1.0)).clamp(0.0, 1.0);
         match action {
             MediaAction::Seek => {
-                let dur = self.runtime.media.snapshot.duration_sec;
-                if dur > 0.0 {
-                    let target_sec = dur * ratio as f64;
-                    self.runtime.media.snapshot.position_sec = target_sec;
-                    self.runtime.media.last_good_pos_sec = target_sec;
-                    self.runtime.media.last_pos_change_at = Some(Instant::now());
-                    if self.runtime.media.local_active {
-                        let _ = self.local_player.seek(target_sec);
-                    } else {
-                        let pref = self.runtime.media.selected_session_id.clone();
-                        let _ = thread::Builder::new()
-                            .name("winbar-v3-smtc-seek".to_owned())
-                            .spawn(move || {
-                                let _apt = ApartmentGuard::init_sta("smtc-seek").ok();
-                                let _ = smtc_seek(pref.as_deref(), target_sec);
-                            });
-                    }
+                if self.runtime.media.seek_preview_sec.is_some() || self.can_scrub_media() {
+                    self.runtime.media.seek_preview_sec =
+                        Some(ratio as f64 * self.runtime.media.snapshot.duration_sec);
                     let _ = self.render_media_popup();
                 }
             }
@@ -1600,8 +2414,7 @@ impl UnifiedBarState {
                 let _ = self.render_media_popup();
             }
             MediaAction::ClearSearch => {
-                self.media_search_req.cancel_all();
-                self.media_suggest_req.cancel_all();
+                self.invalidate_media_search();
                 self.runtime.media.search_query.clear();
                 self.runtime.media.search_suggestions.clear();
                 self.runtime.media.suggest_selected = None;
@@ -1707,18 +2520,16 @@ impl UnifiedBarState {
             }
             MediaAction::RetryYtdlp => {}
             MediaAction::RetryStream => {
-                if let Some(cur_ref) = self.runtime.media.current_track_ref.clone()
-                    && let Some(tr) = self
-                        .runtime
-                        .media
-                        .queue
-                        .items()
-                        .iter()
-                        .find(|t| t.reference == cur_ref)
-                        .cloned()
-                {
-                    self.runtime.media.consecutive_skips = 0;
-                    self.play_track(tr);
+                if self.runtime.media.local_active {
+                    self.resume_internal_playback(true);
+                    let _ = self.render_bar();
+                    let _ = self.render_media_popup();
+                }
+            }
+            MediaAction::RestartStream => {
+                if self.runtime.media.local_active {
+                    self.restart_internal_from_beginning();
+                    let _ = self.render_bar();
                     let _ = self.render_media_popup();
                 }
             }
@@ -1742,12 +2553,14 @@ impl UnifiedBarState {
                 let mode = self.effective_motion_mode();
                 self.runtime.media.anim.trigger_play_press(mode);
                 if self.runtime.media.local_active {
-                    if self.runtime.media.snapshot.is_playing {
-                        let _ = self.local_player.pause();
-                        self.runtime.media.snapshot.is_playing = false;
+                    if self.runtime.media.snapshot.is_playing
+                        || self.runtime.media.resolving_track
+                        || self.runtime.media.pending_retry.is_some()
+                        || self.local_player.resume_seek_pending()
+                    {
+                        self.pause_internal_playback();
                     } else {
-                        let _ = self.local_player.resume();
-                        self.runtime.media.snapshot.is_playing = true;
+                        self.resume_internal_playback(false);
                     }
                     self.sync_media_spin_timer();
                     let _ = self.render_bar();
@@ -1755,23 +2568,10 @@ impl UnifiedBarState {
                         let _ = self.render_media_popup();
                     }
                 } else {
-                    let tx = self.media_tx.clone();
-                    let hwnd_raw = self.bar_hwnd.0 as isize;
-                    let pref = self.runtime.media.selected_session_id.clone();
-                    let _ = self.bg_pool.spawn(move || {
-                        let _apt = ApartmentGuard::init_sta("smtc-play").ok();
-                        let _ = smtc_play_pause(pref.as_deref());
-                        thread::sleep(std::time::Duration::from_millis(80));
-                        let snap = query_smtc_snapshot_for(pref.as_deref());
-                        let _ = tx.try_send(MediaAsyncEvent::Snapshot(snap));
-                        unsafe {
-                            let _ = PostMessageW(
-                                Some(HWND(hwnd_raw as *mut _)),
-                                WM_APP_MEDIA_UPDATE,
-                                WPARAM(0),
-                                LPARAM(0),
-                            );
-                        }
+                    self.send_external_command(if self.runtime.media.snapshot.is_playing {
+                        ExternalCommand::Pause
+                    } else {
+                        ExternalCommand::Play
                     });
                     self.sync_media_spin_timer();
                 }
@@ -1781,9 +2581,7 @@ impl UnifiedBarState {
                 self.runtime.media.anim.trigger_skip_nudge(-1.0, mode);
                 if self.runtime.media.local_active {
                     if self.runtime.media.snapshot.position_sec > PREV_RESTART_SEC {
-                        let _ = self.local_player.seek(0.0);
-                        self.runtime.media.snapshot.position_sec = 0.0;
-                        self.runtime.media.last_good_pos_sec = 0.0;
+                        self.request_media_seek(0.0);
                     } else if let Some(tr) = self.runtime.media.queue.prev().cloned() {
                         self.play_track(tr);
                     }
@@ -1793,24 +2591,7 @@ impl UnifiedBarState {
                         let _ = self.render_media_popup();
                     }
                 } else {
-                    let tx = self.media_tx.clone();
-                    let hwnd_raw = self.bar_hwnd.0 as isize;
-                    let pref = self.runtime.media.selected_session_id.clone();
-                    let _ = self.bg_pool.spawn(move || {
-                        let _apt = ApartmentGuard::init_sta("smtc-prev").ok();
-                        let _ = smtc_prev(pref.as_deref());
-                        thread::sleep(std::time::Duration::from_millis(120));
-                        let snap = query_smtc_snapshot_for(pref.as_deref());
-                        let _ = tx.try_send(MediaAsyncEvent::Snapshot(snap));
-                        unsafe {
-                            let _ = PostMessageW(
-                                Some(HWND(hwnd_raw as *mut _)),
-                                WM_APP_MEDIA_UPDATE,
-                                WPARAM(0),
-                                LPARAM(0),
-                            );
-                        }
-                    });
+                    self.send_external_command(ExternalCommand::Previous);
                     self.sync_media_spin_timer();
                 }
             }
@@ -1825,29 +2606,13 @@ impl UnifiedBarState {
                         let _ = self.render_media_popup();
                     }
                 } else {
-                    let tx = self.media_tx.clone();
-                    let hwnd_raw = self.bar_hwnd.0 as isize;
-                    let pref = self.runtime.media.selected_session_id.clone();
-                    let _ = self.bg_pool.spawn(move || {
-                        let _apt = ApartmentGuard::init_sta("smtc-next").ok();
-                        let _ = smtc_next(pref.as_deref());
-                        thread::sleep(std::time::Duration::from_millis(120));
-                        let snap = query_smtc_snapshot_for(pref.as_deref());
-                        let _ = tx.try_send(MediaAsyncEvent::Snapshot(snap));
-                        unsafe {
-                            let _ = PostMessageW(
-                                Some(HWND(hwnd_raw as *mut _)),
-                                WM_APP_MEDIA_UPDATE,
-                                WPARAM(0),
-                                LPARAM(0),
-                            );
-                        }
-                    });
+                    self.send_external_command(ExternalCommand::Next);
                     self.sync_media_spin_timer();
                 }
             }
             MediaAction::ToggleShuffle => {
-                self.runtime.media.queue.shuffle = !self.runtime.media.queue.shuffle;
+                let enabled = !self.runtime.media.queue.shuffle;
+                self.runtime.media.queue.set_shuffle(enabled);
                 self.maybe_preload_next_and_radio();
                 self.persist_media_prefs();
                 let _ = self.render_media_popup();
@@ -1882,6 +2647,21 @@ impl UnifiedBarState {
                 self.apply_media_slider_drag(action, hit_rect, click_x);
             }
             MediaAction::DismissSession => {
+                if let Some(handoff) = self.media_handoff.take() {
+                    handoff
+                        .cancel
+                        .store(true, std::sync::atomic::Ordering::Release);
+                }
+                self.revoke_external_commands();
+                if self.media_suspended.is_some() {
+                    return;
+                }
+                self.cancel_radio_request();
+                self.media_internal_track = None;
+                self.media_seek = None;
+                self.media_loopback_route = None;
+                self.media_recovery_deadline = None;
+                self.media_recovery_progress_since = None;
                 let mode = self.effective_motion_mode();
                 self.runtime.media.anim.trigger_dismiss_pop(mode);
                 if !self.runtime.media.local_active && self.runtime.media.snapshot.has_session {
@@ -1916,23 +2696,32 @@ impl UnifiedBarState {
                 let _ = self.render_media_popup();
             }
             MediaAction::RemoveHistoryIndex(idx) => {
-                if let Some(tr) = self.runtime.media.history.get(idx).cloned() {
-                    let path = self.runtime.data_dir.join("music_history.json");
-                    if crate::media::history::remove_history_entry(
-                        &mut self.runtime.media.history,
-                        &tr.reference,
-                        &path,
-                    ) {
-                        self.media_hovered = None;
-                        let _ = self.render_media_popup();
-                    }
+                if let Some(track) = self.runtime.media.history.get(idx) {
+                    let reference = track.reference.clone();
+                    self.runtime
+                        .media
+                        .history
+                        .retain(|track| track.reference != reference);
+                    self.persist_media_history();
+                    self.media_hovered = None;
+                    let _ = self.render_media_popup();
                 }
             }
             MediaAction::ClearQueue => {
-                if self.runtime.media.local_active {
-                    self.runtime.media.queue.clear_except_current();
+                if self.runtime.media.local_active || self.media_suspended.is_some() {
+                    if let Some(track) = self.media_internal_track.clone() {
+                        self.runtime.media.queue.set_items(vec![track], Some(0));
+                    } else {
+                        self.runtime.media.queue.clear_except_current();
+                    }
                 } else {
                     self.runtime.media.queue.clear();
+                }
+                self.cancel_radio_request();
+                if let Some(next) = self.runtime.media.queue.peek_next() {
+                    crate::media::ytdlp::cancel_preloads_except(&next.reference);
+                } else {
+                    crate::media::ytdlp::cancel_preloads_except("");
                 }
                 let _ = self.render_media_popup();
             }
@@ -1969,8 +2758,8 @@ impl UnifiedBarState {
                         }
                     }
                     self.runtime.media.queue.set_items(next_q, Some(0));
-                    self.runtime.media.radio_fetching = false;
-                    self.spawn_radio_fetch(cur_ref);
+                    self.cancel_radio_request();
+                    self.spawn_radio_fetch(cur_ref, false);
                     let _ = self.render_media_popup();
                 }
             }
@@ -2001,6 +2790,7 @@ impl UnifiedBarState {
                     let pos = all.iter().position(|t| t.reference == tr.reference);
                     self.runtime.media.queue.set_items(all, pos);
                     self.runtime.media.search_query.clear();
+                    self.invalidate_media_search();
                     self.runtime.media.search_local_hits.clear();
                     self.runtime.media.online_results.clear();
                     self.runtime.media.online_status = None;
@@ -2047,11 +2837,11 @@ impl UnifiedBarState {
                         .queue
                         .set_items(vec![tr.clone()], Some(0));
                     self.runtime.media.search_query.clear();
+                    self.invalidate_media_search();
                     self.runtime.media.search_local_hits.clear();
                     self.runtime.media.online_results.clear();
                     self.runtime.media.online_status = None;
                     self.play_track(tr);
-                    self.runtime.media.radio_fetching = false;
                     let _ = self.render_bar();
                     let _ = self.render_media_popup();
                 }

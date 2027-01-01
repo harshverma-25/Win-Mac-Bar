@@ -53,34 +53,51 @@ pub fn spawn_fly_to_icon_animation(
     duration_ms: u64,
     notify_hwnd: HWND,
     landed_msg: u32,
+    capture_id: u64,
 ) {
     let notify_raw = notify_hwnd.0 as isize;
+    let notify = move || unsafe {
+        let _ = PostMessageW(
+            Some(HWND(notify_raw as *mut _)),
+            landed_msg,
+            WPARAM(capture_id as u32 as usize),
+            LPARAM((capture_id >> 32) as isize),
+        );
+    };
     if duration_ms == 0 {
-        unsafe {
-            let _ = PostMessageW(
-                Some(HWND(notify_raw as *mut _)),
-                landed_msg,
-                WPARAM(0),
-                LPARAM(0),
-            );
-        }
+        notify();
         return;
     }
 
+    struct Landing<F: Fn()> {
+        notify: F,
+        fired: bool,
+    }
+    impl<F: Fn()> Landing<F> {
+        fn fire(&mut self) {
+            if !self.fired {
+                self.fired = true;
+                (self.notify)();
+            }
+        }
+    }
+    impl<F: Fn()> Drop for Landing<F> {
+        fn drop(&mut self) {
+            self.fire();
+        }
+    }
+
+    // Notify even if the overlay cannot be created, so the Profile peek can still appear.
+    let mut landing = Landing {
+        notify,
+        fired: false,
+    };
     let _ = thread::Builder::new()
         .name("winbar-v3-capture-fly".to_owned())
         .spawn(move || {
             let mon_w = monitor_bounds.right - monitor_bounds.left;
             let mon_h = monitor_bounds.bottom - monitor_bounds.top;
             if mon_w <= 0 || mon_h <= 0 {
-                unsafe {
-                    let _ = PostMessageW(
-                        Some(HWND(notify_raw as *mut _)),
-                        landed_msg,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
-                }
                 return;
             }
 
@@ -237,7 +254,6 @@ pub fn spawn_fly_to_icon_animation(
 
             let start = Instant::now();
             let total = Duration::from_millis(duration_ms);
-            let mut fired_landed = false;
             let mut next_frame = start;
             let frame_step = Duration::from_millis(14);
 
@@ -246,16 +262,8 @@ pub fn spawn_fly_to_icon_animation(
                 let t = (elapsed.as_secs_f32() / total.as_secs_f32()).clamp(0.0, 1.0);
                 let s = fly_anim_sample(t, src_rect, dst_cx, dst_cy, dst_size);
 
-                if !fired_landed && t >= 0.84 {
-                    fired_landed = true;
-                    unsafe {
-                        let _ = PostMessageW(
-                            Some(HWND(notify_raw as *mut _)),
-                            landed_msg,
-                            WPARAM(0),
-                            LPARAM(0),
-                        );
-                    }
+                if t >= 0.84 {
+                    landing.fire();
                 }
 
                 unsafe {
@@ -403,16 +411,7 @@ pub fn spawn_fly_to_icon_animation(
                 }
             }
 
-            if !fired_landed {
-                unsafe {
-                    let _ = PostMessageW(
-                        Some(HWND(notify_raw as *mut _)),
-                        landed_msg,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
-                }
-            }
+            landing.fire();
 
             unsafe {
                 SelectObject(mem_dc, old);

@@ -144,7 +144,10 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                     let _ = st.render_spotlight_popup();
                 } else if from_media && st.popups.active_widget() == Some("media") {
                     let q = st.read_media_edit_text();
-                    st.runtime.media.search_query = q;
+                    if st.runtime.media.search_query != q {
+                        st.runtime.media.search_query = q;
+                        st.invalidate_media_search();
+                    }
                     if st.runtime.media.active_tab == MediaTab::Local {
                         let _ = st.render_media_popup();
                     }
@@ -568,6 +571,7 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
             WM_APP_POPUP_CAPTURE_LOST => {
                 st.cc_dragging = None;
                 st.media_dragging = None;
+                st.finish_media_scrub(false);
                 st.cc_state.pressed_action = None;
                 st.cc_state.slider_drag_ratio = None;
                 st.pending_ss_drag = None;
@@ -592,7 +596,9 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                         Some(std::time::Instant::now() + std::time::Duration::from_millis(400));
                     let _ = st.render_cc_fast();
                 }
-                st.media_dragging = None;
+                if st.media_dragging.take().is_some_and(|(action, _)| action == MediaAction::Seek) {
+                    st.finish_media_scrub(true);
+                }
                 st.cc_state.pressed_action = None;
                 if let Some((idx, _, _)) = st.pending_ss_drag.take() {
                     st.dispatch_widget_action(WidgetAction::CaptureOpenRecent(idx));
@@ -643,8 +649,7 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                     } else if st.popups.active_widget() == Some("media")
                         && !st.runtime.media.search_query.is_empty()
                     {
-                        st.media_search_req.cancel_all();
-                        st.media_suggest_req.cancel_all();
+                        st.invalidate_media_search();
                         st.runtime.media.search_query.clear();
                         st.runtime.media.search_suggestions.clear();
                         st.runtime.media.suggest_selected = None;
@@ -758,23 +763,16 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                             );
                         }
                         0x25 /* Left: -5s */ => {
-                            let next = (st.runtime.media.snapshot.position_sec - 5.0).max(0.0);
                             if st.runtime.media.local_active {
-                                let _ = st.local_player.seek(next);
-                                st.runtime.media.snapshot.position_sec = next;
+                                st.seek_relative(-5.0);
                             }
                             let _ = st.render_media_popup();
                         }
                         0x27 /* Right: +5s */ => {
-                            let dur = st.runtime.media.snapshot.duration_sec;
-                            if dur > 0.0 {
-                                let next = (st.runtime.media.snapshot.position_sec + 5.0).min(dur);
-                                if st.runtime.media.local_active {
-                                    let _ = st.local_player.seek(next);
-                                    st.runtime.media.snapshot.position_sec = next;
-                                }
-                                let _ = st.render_media_popup();
+                            if st.runtime.media.local_active {
+                                st.seek_relative(5.0);
                             }
+                            let _ = st.render_media_popup();
                         }
                         0x4D /* M: Mute */ => {
                             st.dispatch_media_action(
@@ -896,12 +894,8 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                     } else if active == Some("media") && crate::media::ytdlp::is_ytdlp_ready() {
                         st.runtime.media.search_focused = true;
                         if apply_text(&mut st.runtime.media.search_query) {
-                            st.runtime.media.online_results.clear();
-                            st.runtime.media.online_status = None;
-                            st.runtime.media.suggest_selected = None;
+                            st.invalidate_media_search();
                             if st.runtime.media.search_query.trim().is_empty() {
-                                st.media_search_req.cancel_all();
-                                st.media_suggest_req.cancel_all();
                                 st.runtime.media.search_suggestions.clear();
                                 st.runtime.media.search_local_hits.clear();
                                 st.runtime.media.online_searching = false;
@@ -1643,6 +1637,15 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                         st.sync_clip_anim_timer();
                         let _ = st.render_widget_for("clipboard");
                     }
+                    Some("user") if st.home_panel.tab == crate::widgets::user::HomeTab::Clipboard
+                        && st.home_panel.preview_clip_id.is_none() =>
+                    {
+                        let limit = st.home_clipboard_scroll_limit();
+                        let mode = st.effective_motion_mode();
+                        st.home_panel.scroll_clipboard(step, limit, mode);
+                        st.sync_master_anim_timer();
+                        let _ = st.render_widget_for("user");
+                    }
                     Some("notes") => {
                         let content_h = st.widget_shelf.items.len() as f32 * 44.0;
                         let max_s = (content_h - 240.0).max(0.0);
@@ -1842,7 +1845,17 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                 return LRESULT(0);
             }
             WM_APP_SCREENSHOT_LANDED => {
-                st.bar_anim.trigger_screenshot_catch();
+                let capture_id = u64::from(wparam.0 as u32) | (u64::from(lparam.0 as u32) << 32);
+                if let Some(capture) = st.native_capture_peek.as_mut()
+                    && capture.id == capture_id
+                {
+                    capture.landed = true;
+                    if let Some(peek) = capture.pending.take() {
+                        st.shot_peek = Some(peek);
+                        st.sync_master_anim_timer();
+                    }
+                    st.bar_anim.trigger_screenshot_catch();
+                }
                 st.sync_bar_anim_timer();
                 let _ = st.render_bar();
                 return LRESULT(0);
@@ -1894,62 +1907,86 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                 return LRESULT(0);
             }
             0x031D /* WM_CLIPBOARDUPDATE */ => {
+                use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
+                let sequence = unsafe { GetClipboardSequenceNumber() };
+                if st.last_clipboard_sequence == Some(sequence) {
+                    return LRESULT(0);
+                }
                 if st.runtime.config().clipboard_capture && st.widget_clipboard.capture_enabled {
-                    let src_app = st
-                        .runtime
-                        .active_app
-                        .ok_ref()
-                        .map(|a| a.app_name.clone())
-                        .filter(|s| !s.is_empty());
+                    let src_app = st.runtime.active_app.ok_ref()
+                        .map(|a| a.app_name.clone()).filter(|s| !s.is_empty());
                     let mut recorded = false;
-                    let mut shot_image: Option<(u64, std::sync::Arc<[u8]>)> = None;
+                    let mut recorded_sequence = sequence;
+                    let mut shot_image = None;
                     if let Some((txt, fmts, dword)) =
                         crate::widgets::clipboard::read_os_clipboard_if_allowed(hwnd.0 as isize)
                     {
+                        if unsafe { GetClipboardSequenceNumber() } != sequence {
+                            return LRESULT(0);
+                        }
                         let refs: Vec<&str> = fmts.iter().map(String::as_str).collect();
                         recorded = st.widget_clipboard.record_text_with_meta(
-                            &txt,
-                            &refs,
-                            dword.as_ref().map(|b| &b[..]),
-                            src_app,
+                            &txt, &refs, dword.as_ref().map(|b| &b[..]), src_app,
                         );
                     } else if let Some(paths) =
                         crate::widgets::clipboard::read_os_clipboard_files(hwnd.0 as isize)
                     {
+                        if unsafe { GetClipboardSequenceNumber() } != sequence {
+                            return LRESULT(0);
+                        }
                         let summary = crate::widgets::clipboard::files_summary(&paths);
                         if !summary.is_empty() {
                             recorded = st.widget_clipboard.record_media_entry(
                                 crate::widgets::clipboard::ClipboardKind::Files,
-                                summary,
-                                None,
-                                paths,
-                                src_app,
-                            );
+                                summary, None, paths, src_app,
+                            ).is_some();
                         }
-                    } else if let Some(png) =
+                    } else if let Some(image) =
                         crate::widgets::clipboard::read_os_clipboard_image_png(hwnd.0 as isize)
                     {
-                        let png_arc = png.clone();
-                        recorded = st.widget_clipboard.record_media_entry(
+                        let crate::widgets::clipboard::ClipboardImage { png, capture_id, sequence } = image;
+                        if st.last_clipboard_sequence == Some(sequence) {
+                            return LRESULT(0);
+                        }
+                        recorded_sequence = sequence;
+                        if let Some(id) = capture_id && st.recorded_capture_ids.contains(&id) {
+                            st.last_clipboard_sequence = Some(sequence);
+                            return LRESULT(0);
+                        }
+                        if let Some(clip_id) = st.widget_clipboard.record_media_entry(
                             crate::widgets::clipboard::ClipboardKind::Image,
-                            "Image".to_owned(),
-                            Some(png),
-                            Vec::new(),
-                            src_app,
-                        );
-                        if recorded && let Some(latest) = st.widget_clipboard.entries().front() {
-                            shot_image = Some((latest.id, png_arc));
+                            "Image".to_owned(), Some(png.clone()), Vec::new(), src_app,
+                        ) {
+                            recorded = true;
+                            if let Some(id) = capture_id {
+                                // The native capture handler already owns this flight.
+                                if st.recorded_capture_ids.len() == 32 {
+                                    st.recorded_capture_ids.pop_front();
+                                }
+                                st.recorded_capture_ids.push_back(id);
+                                if let Some(capture) = st.native_capture_peek.as_mut()
+                                    && capture.id == id
+                                {
+                                    let mut peek = crate::widgets::user::ScreenshotPeekState::new(clip_id, png, false);
+                                    peek.arrive_t = 0.0;
+                                    if capture.landed {
+                                        st.shot_peek = Some(peek);
+                                        st.sync_master_anim_timer();
+                                    } else {
+                                        capture.pending = Some(peek);
+                                    }
+                                }
+                            } else if st.self_copy_clipboard_sequence != Some(sequence) {
+                                shot_image = Some((clip_id, png));
+                            }
                         }
                     }
                     if recorded {
+                        st.last_clipboard_sequence = Some(recorded_sequence);
                         st.bar_anim.trigger_clipboard_pop();
                         st.sync_bar_anim_timer();
                         st.save_clipboard_encrypted_async();
-                        // Launch smooth fly-to-icon animation into `"user"` bar pill (unless self-copied!).
-                        let suppressed = st
-                            .suppress_shot_fly_until
-                            .is_some_and(|t| Instant::now() < t);
-                        if !suppressed && let Some((cid, bytes)) = shot_image {
+                        if let Some((cid, bytes)) = shot_image {
                             let scale = st.dpi.max(96) as f32 / 96.0;
                             let dest = st
                                 .hits
@@ -2047,11 +2084,19 @@ pub(super) unsafe extern "system" fn bar_wnd_proc(
                     .widget_clipboard
                     .save_encrypted_history(&st.runtime.data_dir);
                 st.close_popup();
+                st.cancel_media_commands();
+                st.cancel_internal_recovery();
+                st.local_player.set_notify_hwnd(0);
+                st.local_player.stop();
+                crate::media::ytdlp::cancel_preloads_except("");
+                crate::media::ytdlp::cancel_ytdlp_download();
+                crate::media::process::shutdown();
                 crate::media::ytdlp_worker::shutdown();
                 crate::media::stream_proxy::shutdown();
                 let _ = set_keep_awake(false);
                 st.audio_worker.shutdown();
                 st.bg_pool.shutdown();
+                st.flush_media_history();
                 st.runtime.shutdown();
                 crate::media::art::clear_art_cache();
                 crate::theme::icons::clear_icon_caches();

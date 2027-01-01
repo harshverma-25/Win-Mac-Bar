@@ -615,7 +615,12 @@ pub(super) fn draw_player_tab(
         let bd = make_brush(dc, Rgba::new(col.r, col.g, col.b, 110))?;
         fill_rr(dc, br, 10.0, &bg);
         stroke_rr(dc, br, 10.0, &bd, 0.9);
-        let right_reserve = if is_error { 108.0 } else { 12.0 };
+        let can_restart = is_error && state.resume_pos_sec > 0.0;
+        let right_reserve = if is_error {
+            if can_restart { 156.0 } else { 108.0 }
+        } else {
+            12.0
+        };
         let txt_left = if !is_error {
             let pulse_a = (130.0 + 120.0 * (0.5 + 0.5 * state.anim.banner_pulse.sin()))
                 .round()
@@ -658,11 +663,21 @@ pub(super) fn draw_player_tab(
         )?;
         if is_error {
             let skip_r = Rect::new(br.right() - 48.0, br.y + 6.0, 42.0, 22.0);
-            let retry_r = Rect::new(skip_r.x - 50.0, br.y + 6.0, 46.0, 22.0);
-            for (r, label, act) in [
-                (retry_r, "Retry", MediaAction::RetryStream),
-                (skip_r, "Skip", MediaAction::SkipStream),
-            ] {
+            let restart_r = Rect::new(skip_r.x - 48.0, br.y + 6.0, 44.0, 22.0);
+            let retry_r = Rect::new(
+                if can_restart {
+                    restart_r.x - 48.0
+                } else {
+                    skip_r.x - 50.0
+                },
+                br.y + 6.0,
+                46.0,
+                22.0,
+            );
+            let buttons = std::iter::once((retry_r, "Retry", MediaAction::RetryStream))
+                .chain(can_restart.then_some((restart_r, "Restart", MediaAction::RestartStream)))
+                .chain(std::iter::once((skip_r, "Skip", MediaAction::SkipStream)));
+            for (r, label, act) in buttons {
                 let bb = make_brush(
                     dc,
                     if hovered == Some(act) {
@@ -702,7 +717,8 @@ pub(super) fn draw_player_tab(
     // ── Inline v4 seek bar: `0:00  ────●────  3:42` with tinted active fill & hover tooltip ──
     let time_w = 40.0;
     let seek_row = Rect::new(pad, cur_y, content_w, 22.0);
-    let pos_str = format_duration(snap.position_sec);
+    let position = state.seek_preview_sec.unwrap_or(snap.position_sec);
+    let pos_str = format_duration(position);
     let dur_str = if snap.duration_sec > 0.0 {
         format_duration(snap.duration_sec)
     } else {
@@ -793,7 +809,12 @@ pub(super) fn draw_player_tab(
         );
     }
 
-    let fw = (seek_hit.w * snap.progress_ratio()).clamp(0.0, seek_hit.w);
+    let progress = if snap.duration_sec > 0.0 {
+        (position / snap.duration_sec) as f32
+    } else {
+        0.0
+    };
+    let fw = (seek_hit.w * progress).clamp(0.0, seek_hit.w);
     if let Some(hr) = state.seek_hover_ratio
         && ht > 0.05
     {

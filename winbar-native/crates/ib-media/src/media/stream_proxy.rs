@@ -12,8 +12,8 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -33,6 +33,35 @@ const MAX_CACHED_BLOCKS: usize = 96; // ~24 MB RAM cap across active + next-song
 const HEAD_PRELOAD_BLOCKS: u64 = 3; // First 768 KB (~20-45 s of audio)
 const READ_AHEAD_BLOCKS: u64 = 3; // Prefetch k+1..k+3 (768 KB ahead) while streaming
 const MAX_CHUNK_RETRIES: usize = 4;
+const MAX_CLIENTS: usize = 24;
+const MAX_UPSTREAM: usize = 12;
+const MAX_SPECULATIVE: usize = 6;
+const HEADER_TIMEOUT: Duration = Duration::from_secs(4);
+const BLOCK_WAIT: Duration = Duration::from_secs(12);
+
+type StreamToken = u128;
+
+struct ClientLease {
+    count: Arc<AtomicUsize>,
+    _socket: Arc<TcpStream>,
+}
+
+impl Drop for ClientLease {
+    fn drop(&mut self) {
+        self.count.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn stream_capability() -> Option<StreamToken> {
+    use windows::Win32::Security::Cryptography::{
+        BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
+    };
+    let mut bytes = [0; 16];
+    unsafe { BCryptGenRandom(None, &mut bytes, BCRYPT_USE_SYSTEM_PREFERRED_RNG) }
+        .ok()
+        .ok()?;
+    Some(u128::from_be_bytes(bytes))
+}
 
 fn chunk_retry_backoff_ms(attempt: usize) -> u64 {
     match attempt {
@@ -65,6 +94,26 @@ impl Drop for WinHttpHandle {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum StreamFailure {
+    Http(u32),
+    WinHttp(i32),
+    InvalidRange,
+    IncompleteRange,
+}
+
+impl StreamFailure {
+    fn transient(self) -> bool {
+        match self {
+            Self::Http(code) => matches!(code, 408 | 429 | 500 | 502 | 503 | 504),
+            Self::WinHttp(code) => {
+                matches!(code & 0xffff, 12002 | 12007 | 12029 | 12030 | 12031 | 12032)
+            }
+            Self::InvalidRange | Self::IncompleteRange => true,
+        }
+    }
+}
+
 struct RegisteredStream {
     video_url: String,
     remote_url: String,
@@ -72,12 +121,14 @@ struct RegisteredStream {
     content_length: Option<u64>,
     mime_type: String,
     registered_at: Instant,
-    last_bytes_at: Option<Instant>,
+    last_bytes_at: Arc<Mutex<Option<Instant>>>,
+    last_failure: Option<(StreamFailure, Instant)>,
+    foreground: bool,
 }
 
 struct BlockCache {
-    map: HashMap<(u64, u64), Arc<[u8]>>,
-    order: VecDeque<(u64, u64)>,
+    map: HashMap<(StreamToken, u64), Arc<[u8]>>,
+    order: VecDeque<(StreamToken, u64)>,
     cap: usize,
 }
 
@@ -90,7 +141,7 @@ impl BlockCache {
         }
     }
 
-    fn get(&mut self, token: u64, block_idx: u64) -> Option<Arc<[u8]>> {
+    fn get(&mut self, token: StreamToken, block_idx: u64) -> Option<Arc<[u8]>> {
         let key = (token, block_idx);
         let val = self.map.get(&key)?.clone();
         self.order.retain(|k| k != &key);
@@ -98,7 +149,7 @@ impl BlockCache {
         Some(val)
     }
 
-    fn insert(&mut self, token: u64, block_idx: u64, data: Arc<[u8]>) {
+    fn insert(&mut self, token: StreamToken, block_idx: u64, data: Arc<[u8]>) {
         let key = (token, block_idx);
         if self.map.contains_key(&key) {
             self.order.retain(|k| k != &key);
@@ -115,15 +166,11 @@ impl BlockCache {
         self.map.insert(key, data);
     }
 
-    fn cached_block_count_for(&self, token: u64) -> usize {
-        self.map.keys().filter(|(t, _)| *t == token).count()
-    }
-
-    fn has_block(&self, token: u64, block_idx: u64) -> bool {
+    fn has_block(&self, token: StreamToken, block_idx: u64) -> bool {
         self.map.contains_key(&(token, block_idx))
     }
 
-    fn evict_token(&mut self, token: u64) {
+    fn evict_token(&mut self, token: StreamToken) {
         self.map.retain(|(t, _), _| *t != token);
         self.order.retain(|(t, _)| *t != token);
     }
@@ -132,6 +179,7 @@ impl BlockCache {
 #[derive(Default)]
 struct BlockFlight {
     state: Mutex<BlockProgress>,
+    foreground: AtomicBool,
     changed: Condvar,
 }
 
@@ -144,17 +192,21 @@ struct BlockProgress {
 }
 
 struct ProxyState {
-    streams: HashMap<u64, RegisteredStream>,
-    by_video_url: HashMap<String, u64>,
+    streams: HashMap<StreamToken, RegisteredStream>,
+    by_video_url: HashMap<String, StreamToken>,
     blocks: BlockCache,
-    in_flight: HashMap<(u64, u64), Arc<BlockFlight>>,
+    in_flight: HashMap<(StreamToken, u64), Arc<BlockFlight>>,
     shutdown: AtomicBool,
+    capacity: Arc<Condvar>,
+    clients: Vec<std::sync::Weak<TcpStream>>,
 }
+
+static PROXY_CLOSED: AtomicBool = AtomicBool::new(false);
+static HTTP_SESSION: Mutex<Option<Arc<WinHttpHandle>>> = Mutex::new(None);
 
 struct ProxyHandle {
     port: u16,
     state: Arc<Mutex<ProxyState>>,
-    next_token: AtomicU64,
 }
 
 fn proxy_slot() -> &'static Mutex<Option<Arc<ProxyHandle>>> {
@@ -164,6 +216,9 @@ fn proxy_slot() -> &'static Mutex<Option<Arc<ProxyHandle>>> {
 
 fn ensure_proxy() -> Option<Arc<ProxyHandle>> {
     let mut guard = proxy_slot().lock().ok()?;
+    if PROXY_CLOSED.load(Ordering::Acquire) {
+        return None;
+    }
     if let Some(ref p) = *guard
         && !p.state.lock().ok()?.shutdown.load(Ordering::Acquire)
     {
@@ -171,7 +226,6 @@ fn ensure_proxy() -> Option<Arc<ProxyHandle>> {
     }
     let listener = TcpListener::bind("127.0.0.1:0").ok()?;
     let port = listener.local_addr().ok()?.port();
-    let _ = listener.set_nonblocking(true);
 
     let state = Arc::new(Mutex::new(ProxyState {
         streams: HashMap::new(),
@@ -179,15 +233,17 @@ fn ensure_proxy() -> Option<Arc<ProxyHandle>> {
         blocks: BlockCache::new(MAX_CACHED_BLOCKS),
         in_flight: HashMap::new(),
         shutdown: AtomicBool::new(false),
+        capacity: Arc::new(Condvar::new()),
+        clients: Vec::new(),
     }));
     let handle = Arc::new(ProxyHandle {
         port,
         state: Arc::clone(&state),
-        next_token: AtomicU64::new(100),
     });
 
     let accept_state = Arc::clone(&state);
-    let _ = thread::Builder::new()
+    let clients = Arc::new(AtomicUsize::new(0));
+    thread::Builder::new()
         .name("winbar-v3-stream-proxy".to_owned())
         .spawn(move || {
             tracing::info!(
@@ -204,6 +260,39 @@ fn ensure_proxy() -> Option<Arc<ProxyHandle>> {
                 }
                 match listener.accept() {
                     Ok((conn, _)) => {
+                        let stop = accept_state
+                            .lock()
+                            .map(|s| s.shutdown.load(Ordering::Acquire))
+                            .unwrap_or(true);
+                        if stop {
+                            break;
+                        }
+                        #[allow(deprecated)]
+                        let admitted = clients
+                            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                                (count < MAX_CLIENTS).then_some(count + 1)
+                            })
+                            .is_ok();
+                        if !admitted {
+                            continue;
+                        }
+                        let Ok(socket) = conn.try_clone() else {
+                            clients.fetch_sub(1, Ordering::AcqRel);
+                            continue;
+                        };
+                        let lease = ClientLease {
+                            count: clients.clone(),
+                            _socket: Arc::new(socket),
+                        };
+                        if let Ok(mut state) = accept_state.lock() {
+                            if state.shutdown.load(Ordering::Acquire) {
+                                break;
+                            }
+                            state.clients.retain(|socket| socket.strong_count() > 0);
+                            state.clients.push(Arc::downgrade(&lease._socket));
+                        } else {
+                            break;
+                        }
                         let _ = conn.set_nonblocking(false);
                         let _ = conn.set_nodelay(true);
                         let _ = conn.set_read_timeout(Some(Duration::from_secs(10)));
@@ -212,18 +301,17 @@ fn ensure_proxy() -> Option<Arc<ProxyHandle>> {
                         let _ = thread::Builder::new()
                             .name("winbar-v3-proxy-req".to_owned())
                             .spawn(move || {
+                                let _lease = lease;
                                 handle_client(conn, st_c);
                             });
-                    }
-                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(12));
                     }
                     Err(_) => {
                         thread::sleep(Duration::from_millis(25));
                     }
                 }
             }
-        });
+        })
+        .ok()?;
 
     *guard = Some(Arc::clone(&handle));
     Some(handle)
@@ -231,6 +319,38 @@ fn ensure_proxy() -> Option<Arc<ProxyHandle>> {
 
 /// Registers a resolved stream with the loopback proxy and returns its `http://127.0.0.1:<port>/s/<tok>` URL.
 pub fn register_stream(video_url: &str, res: &ResolvedStream) -> Option<String> {
+    register(video_url, res, true)
+}
+
+pub fn register_preload_stream(video_url: &str, res: &ResolvedStream) -> Option<String> {
+    register(video_url, res, false)
+}
+
+/// Promotes the exact capability used by a prepared source before the player starts reading.
+pub fn claim_prepared_stream(route: &str, res: &ResolvedStream) -> bool {
+    let Ok(proxy) = proxy_slot().lock() else {
+        return false;
+    };
+    let Some(proxy) = proxy.as_ref() else {
+        return false;
+    };
+    let Ok(mut state) = proxy.state.lock() else {
+        return false;
+    };
+    let Some(token) = route_capability(route) else {
+        return false;
+    };
+    let Some(stream) = state.streams.get_mut(&token) else {
+        return false;
+    };
+    if stream.remote_url != res.stream_url {
+        return false;
+    }
+    stream.foreground = true;
+    true
+}
+
+fn register(video_url: &str, res: &ResolvedStream, foreground: bool) -> Option<String> {
     let proxy = ensure_proxy()?;
     let mut st = proxy.state.lock().ok()?;
     if let Some(&existing_tok) = st
@@ -240,11 +360,17 @@ pub fn register_stream(video_url: &str, res: &ResolvedStream) -> Option<String> 
         && entry.remote_url == res.stream_url
         && entry.registered_at.elapsed() < Duration::from_secs(25 * 60)
     {
-        entry.last_bytes_at = Some(Instant::now());
-        return Some(format!("http://127.0.0.1:{}/s/{existing_tok}", proxy.port));
+        entry.foreground |= foreground;
+        return Some(format!(
+            "http://127.0.0.1:{}/s/{existing_tok:032x}",
+            proxy.port
+        ));
     }
 
-    let tok = proxy.next_token.fetch_add(1, Ordering::Relaxed);
+    let tok = stream_capability()?;
+    if st.streams.contains_key(&tok) {
+        return None;
+    }
     let mime = if res.mime_type.is_empty() {
         if res.stream_url.contains("mime=audio%2Fwebm")
             || res.stream_url.contains("mime=audio/webm")
@@ -283,10 +409,12 @@ pub fn register_stream(video_url: &str, res: &ResolvedStream) -> Option<String> 
             content_length: res.content_length,
             mime_type: mime,
             registered_at: Instant::now(),
-            last_bytes_at: None,
+            last_bytes_at: Default::default(),
+            last_failure: None,
+            foreground,
         },
     );
-    Some(format!("http://127.0.0.1:{}/s/{tok}", proxy.port))
+    Some(format!("http://127.0.0.1:{}/s/{tok:032x}", proxy.port))
 }
 
 /// Preloads the **actual starting audio bytes** (`first 768 KB` = 3 × `256 KB`) into RAM cache.
@@ -301,7 +429,7 @@ pub fn preload_head_cancellable(
     let Some(proxy) = ensure_proxy() else {
         return false;
     };
-    if register_stream(video_url, res).is_none() {
+    if register_preload_stream(video_url, res).is_none() {
         return false;
     }
     let Some(token) = proxy.state.lock().ok().and_then(|state| {
@@ -317,7 +445,7 @@ pub fn preload_head_cancellable(
         if cancel.load(Ordering::Acquire) {
             break;
         }
-        let Some(block) = request_block(&proxy.state, token, index, false) else {
+        let Some(block) = request_block(&proxy.state, token, index, true) else {
             break;
         };
         if block.complete(Some(cancel)).is_none() {
@@ -349,14 +477,34 @@ pub fn is_head_cached(video_url: &str) -> bool {
 }
 
 /// Returns how recently bytes were downloaded for `video_url` (used by the smart stall watchdog).
-pub fn last_byte_activity(video_url: &str) -> Option<Instant> {
-    let guard = proxy_slot().lock().ok()?;
-    let proxy = guard.as_ref()?;
-    let s = proxy.state.lock().ok()?;
-    let &tok = s
-        .by_video_url
-        .get(&crate::media::ytdlp::stream_identity(video_url))?;
-    s.streams.get(&tok)?.last_bytes_at
+fn route_capability(route: &str) -> Option<StreamToken> {
+    let (_, token) = route.rsplit_once("/s/")?;
+    StreamToken::from_str_radix(token, 16).ok()
+}
+
+/// Reports real upstream bytes from the active playback capability, excluding unclaimed read-ahead.
+pub fn playback_byte_activity(route: &str) -> Option<Instant> {
+    let activity = {
+        let proxy = proxy_slot().lock().ok()?;
+        let state = proxy.as_ref()?.state.lock().ok()?;
+        state
+            .streams
+            .get(&route_capability(route)?)?
+            .last_bytes_at
+            .clone()
+    };
+    *activity.lock().ok()?
+}
+
+pub fn take_playback_failure(route: &str) -> Option<StreamFailure> {
+    let proxy = proxy_slot().lock().ok()?;
+    let mut state = proxy.as_ref()?.state.lock().ok()?;
+    let (failure, at) = state
+        .streams
+        .get_mut(&route_capability(route)?)?
+        .last_failure
+        .take()?;
+    (at.elapsed() < Duration::from_secs(20)).then_some(failure)
 }
 
 enum BlockRead {
@@ -370,18 +518,23 @@ impl BlockRead {
             Self::Cached(bytes) => Some(bytes),
             Self::Pending(flight) => {
                 let mut progress = flight.state.lock().ok()?;
+                let deadline = Instant::now() + BLOCK_WAIT;
                 while !progress.finished {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return None;
+                    }
                     if let Some(cancel) = cancel {
                         if cancel.load(Ordering::Acquire) {
                             return None;
                         }
                         progress = flight
                             .changed
-                            .wait_timeout(progress, Duration::from_millis(50))
+                            .wait_timeout(progress, remaining.min(Duration::from_millis(50)))
                             .ok()?
                             .0;
                     } else {
-                        progress = flight.changed.wait(progress).ok()?;
+                        progress = flight.changed.wait_timeout(progress, remaining).ok()?.0;
                     }
                 }
                 progress.result.clone()
@@ -392,24 +545,43 @@ impl BlockRead {
 
 fn request_block(
     state: &Arc<Mutex<ProxyState>>,
-    token: u64,
+    token: StreamToken,
     index: u64,
     speculative: bool,
 ) -> Option<BlockRead> {
     let mut slot = state.lock().ok()?;
-    if slot.shutdown.load(Ordering::Acquire) {
-        return None;
-    }
-    if let Some(bytes) = slot.blocks.get(token, index) {
-        return Some(BlockRead::Cached(bytes));
-    }
+    let capacity = slot.capacity.clone();
     let key = (token, index);
-    if let Some(flight) = slot.in_flight.get(&key) {
-        return Some(BlockRead::Pending(flight.clone()));
-    }
-    if speculative && slot.in_flight.len() >= 6 {
-        return None;
-    }
+    let deadline = Instant::now() + BLOCK_WAIT;
+    let speculative = loop {
+        if slot.shutdown.load(Ordering::Acquire) {
+            return None;
+        }
+        if let Some(bytes) = slot.blocks.get(token, index) {
+            return Some(BlockRead::Cached(bytes));
+        }
+        let speculative = speculative || !slot.streams.get(&token)?.foreground;
+        if let Some(flight) = slot.in_flight.get(&key) {
+            if !speculative {
+                flight.foreground.store(true, Ordering::Release);
+            }
+            return Some(BlockRead::Pending(flight.clone()));
+        }
+        if slot.in_flight.len()
+            < if speculative {
+                MAX_SPECULATIVE
+            } else {
+                MAX_UPSTREAM
+            }
+        {
+            break speculative;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if speculative || remaining.is_zero() {
+            return None;
+        }
+        slot = capacity.wait_timeout(slot, remaining).ok()?.0;
+    };
 
     let stream = slot.streams.get(&token)?;
     let start = index.checked_mul(BLOCK_SIZE as u64)?;
@@ -418,7 +590,9 @@ fn request_block(
     }
     let remote = stream.remote_url.clone();
     let headers = stream.headers.clone();
+    let activity = stream.last_bytes_at.clone();
     let flight = Arc::new(BlockFlight::default());
+    flight.foreground.store(!speculative, Ordering::Release);
     slot.in_flight.insert(key, flight.clone());
     let worker_state = state.clone();
     let progress = flight.clone();
@@ -426,6 +600,12 @@ fn request_block(
         .name("winbar-v3-stream-block".into())
         .spawn(move || {
             let fetched = fetch_block_winhttp(&remote, &headers, start, |total, chunk| {
+                if !chunk.is_empty()
+                    && progress.foreground.load(Ordering::Acquire)
+                    && let Ok(mut last) = activity.lock()
+                {
+                    *last = Some(Instant::now());
+                }
                 if index == 0
                     && let Ok(mut current) = progress.state.lock()
                 {
@@ -434,16 +614,20 @@ fn request_block(
                     progress.changed.notify_all();
                 }
             });
+            let failure = fetched.as_ref().err().copied();
             let (result, total) = fetched.map_or((None, None), |(bytes, total)| {
                 (Some(Arc::<[u8]>::from(bytes)), total)
             });
             if let Ok(mut slot) = worker_state.lock() {
                 if let Some(stream) = slot.streams.get_mut(&token) {
+                    if let Some(failure) = failure
+                        && progress.foreground.load(Ordering::Acquire)
+                    {
+                        tracing::debug!(?failure, index, "YouTube playback range failed");
+                        stream.last_failure = Some((failure, Instant::now()));
+                    }
                     if total.is_some() {
                         stream.content_length = total;
-                    }
-                    if result.is_some() {
-                        stream.last_bytes_at = Some(Instant::now());
                     }
                     if let Some(bytes) = &result {
                         slot.blocks.insert(token, index, bytes.clone());
@@ -457,16 +641,18 @@ fn request_block(
                     progress.changed.notify_all();
                 }
                 slot.in_flight.remove(&key);
+                slot.capacity.notify_all();
             }
         });
     if worker.is_err() {
         slot.in_flight.remove(&key);
+        slot.capacity.notify_all();
         return None;
     }
     Some(BlockRead::Pending(flight))
 }
 
-fn spawn_read_ahead(state: &Arc<Mutex<ProxyState>>, token: u64, start: u64) {
+fn spawn_read_ahead(state: &Arc<Mutex<ProxyState>>, token: StreamToken, start: u64) {
     for index in start..start.saturating_add(READ_AHEAD_BLOCKS) {
         let _ = request_block(state, token, index, true);
     }
@@ -495,8 +681,21 @@ pub fn buffered_ratio(video_url: &str) -> f32 {
     let Some(total) = entry.content_length.filter(|&l| l > 0) else {
         return 0.0;
     };
-    let cached_bytes = (s.blocks.cached_block_count_for(tok) * BLOCK_SIZE) as f64;
-    (cached_bytes / total as f64).clamp(0.0, 1.0) as f32
+    // Only show coverage that is contiguous from byte zero. A scattered set of cached
+    // seek blocks must not look like a continuous buffer behind the playhead.
+    if !s.blocks.has_block(tok, 0) {
+        return 0.0;
+    }
+    let mut contiguous = 0u64;
+    let block_count = total.div_ceil(BLOCK_SIZE as u64);
+    for index in 0..block_count {
+        if !s.blocks.has_block(tok, index) {
+            break;
+        }
+        contiguous =
+            contiguous.saturating_add((total - index * BLOCK_SIZE as u64).min(BLOCK_SIZE as u64));
+    }
+    (contiguous as f64 / total as f64).clamp(0.0, 1.0) as f32
 }
 
 /// Keep recently warmed data available for quick replay, then release it after playback stops.
@@ -515,6 +714,9 @@ pub fn release_idle_blocks() {
         && state.streams.values().all(|stream| {
             stream
                 .last_bytes_at
+                .lock()
+                .ok()
+                .and_then(|activity| *activity)
                 .unwrap_or(stream.registered_at)
                 .elapsed()
                 >= Duration::from_secs(120)
@@ -527,39 +729,198 @@ pub fn release_idle_blocks() {
 
 /// Cleanly shuts down the loopback proxy listener thread on application exit.
 pub fn shutdown() {
+    PROXY_CLOSED.store(true, Ordering::Release);
+    if let Ok(mut session) = HTTP_SESSION.lock() {
+        session.take();
+    }
     if let Ok(mut guard) = proxy_slot().lock()
         && let Some(proxy) = guard.take()
-        && let Ok(mut s) = proxy.state.lock()
     {
-        s.shutdown.store(true, Ordering::Release);
-        s.blocks.map.clear();
-        s.blocks.order.clear();
-        s.streams.clear();
+        if let Ok(mut s) = proxy.state.lock() {
+            s.shutdown.store(true, Ordering::Release);
+            s.capacity.notify_all();
+            for socket in s.clients.drain(..).filter_map(|socket| socket.upgrade()) {
+                let _ = socket.shutdown(Shutdown::Both);
+            }
+            for flight in s.in_flight.values() {
+                if let Ok(mut progress) = flight.state.lock() {
+                    progress.finished = true;
+                    flight.changed.notify_all();
+                }
+            }
+            s.blocks.map.clear();
+            s.blocks.order.clear();
+            s.streams.clear();
+        }
+        // Wake the blocking accept() without polling; the listener observes shutdown
+        // immediately after accept returns and exits.
+        let _ = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, proxy.port));
     }
 }
 
-fn handle_client(mut conn: TcpStream, state: Arc<Mutex<ProxyState>>) {
-    let mut buf = [0u8; 4096];
-    let n = match conn.read(&mut buf) {
-        Ok(0) | Err(_) => return,
-        Ok(n) => n,
-    };
-    let req = String::from_utf8_lossy(&buf[..n]);
-    let mut lines = req.lines();
-    let first = lines.next().unwrap_or("");
-    let mut parts = first.split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let path = parts.next().unwrap_or("");
-    let is_head = method.eq_ignore_ascii_case("HEAD");
-    if !is_head && !method.eq_ignore_ascii_case("GET") {
-        let _ = conn.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n");
-        return;
-    }
-    let Some(tok) = path.strip_prefix("/s/").and_then(|s| s.parse::<u64>().ok()) else {
-        let _ = conn.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
-        return;
-    };
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ByteRange {
+    From { start: u64, end: Option<u64> },
+    Suffix(u64),
+}
 
+impl ByteRange {
+    fn bounds(self, total: u64) -> Option<(u64, u64)> {
+        let last = total.checked_sub(1)?;
+        match self {
+            Self::From { start, end } if start <= last => {
+                Some((start, end.unwrap_or(last).min(last)))
+            }
+            Self::Suffix(count) if count > 0 => Some((total.saturating_sub(count), last)),
+            _ => None,
+        }
+    }
+}
+
+fn parse_range_header(raw: &str) -> Option<ByteRange> {
+    let (unit, value) = raw.split_once('=')?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let (start, end) = value.split_once('-')?;
+    let number = |s: &str| {
+        (!s.is_empty() && s.bytes().all(|byte| byte.is_ascii_digit()))
+            .then(|| s.parse::<u64>().ok())
+            .flatten()
+    };
+    if start.is_empty() {
+        return number(end)
+            .filter(|count| *count != 0)
+            .map(ByteRange::Suffix);
+    }
+    let start = number(start)?;
+    let end = if end.is_empty() {
+        None
+    } else {
+        Some(number(end)?)
+    };
+    if end.is_some_and(|end| end < start) {
+        return None;
+    }
+    Some(ByteRange::From { start, end })
+}
+
+struct ClientRequest {
+    head: bool,
+    token: StreamToken,
+    range: Option<ByteRange>,
+}
+
+fn read_client_request(conn: &mut TcpStream) -> Result<ClientRequest, &'static str> {
+    let deadline = Instant::now() + HEADER_TIMEOUT;
+    let mut bytes = [0u8; 8192];
+    let mut used = 0;
+    let header_end = loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("408 Request Timeout");
+        }
+        if used == bytes.len() {
+            return Err("431 Request Header Fields Too Large");
+        }
+        conn.set_read_timeout(Some(remaining))
+            .map_err(|_| "400 Bad Request")?;
+        let read = conn
+            .read(&mut bytes[used..])
+            .map_err(|error| match error.kind() {
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => {
+                    "408 Request Timeout"
+                }
+                _ => "400 Bad Request",
+            })?;
+        if read == 0 {
+            return Err("400 Bad Request");
+        }
+        let previous = used;
+        used += read;
+        if let Some(end) = bytes[previous.saturating_sub(3)..used]
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+        {
+            break previous.saturating_sub(3) + end;
+        }
+    };
+    let headers = std::str::from_utf8(&bytes[..header_end]).map_err(|_| "400 Bad Request")?;
+    let mut lines = headers.split("\r\n");
+    let mut first = lines.next().ok_or("400 Bad Request")?.split(' ');
+    let method = first.next().ok_or("400 Bad Request")?;
+    let head = match method {
+        "HEAD" => true,
+        "GET" => false,
+        _ => return Err("405 Method Not Allowed"),
+    };
+    let path = first.next().ok_or("400 Bad Request")?;
+    let version = first.next().ok_or("400 Bad Request")?;
+    if !matches!(version, "HTTP/1.0" | "HTTP/1.1") || first.next().is_some() {
+        return Err("400 Bad Request");
+    }
+    let token = path
+        .strip_prefix("/s/")
+        .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .and_then(|s| StreamToken::from_str_radix(s, 16).ok())
+        .ok_or("404 Not Found")?;
+    let mut range = None;
+    let mut host = false;
+    let mut length = false;
+    for line in lines {
+        let (name, value) = line.split_once(':').ok_or("400 Bad Request")?;
+        let value = value.trim_matches([' ', '\t']);
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+            || value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+        {
+            return Err("400 Bad Request");
+        }
+        if name.eq_ignore_ascii_case("range") {
+            if range.is_some() {
+                return Err("400 Bad Request");
+            }
+            range = Some(parse_range_header(value).ok_or("400 Bad Request")?);
+        } else if name.eq_ignore_ascii_case("host") {
+            if host
+                || value.is_empty()
+                || value.bytes().any(|b| b.is_ascii_whitespace() || b == b',')
+            {
+                return Err("400 Bad Request");
+            }
+            host = true;
+        } else if name.eq_ignore_ascii_case("content-length") {
+            if length || value != "0" {
+                return Err("400 Bad Request");
+            }
+            length = true;
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            return Err("400 Bad Request");
+        }
+    }
+    if !host && version == "HTTP/1.1" {
+        return Err("400 Bad Request");
+    }
+    Ok(ClientRequest { head, token, range })
+}
+
+fn handle_client(mut conn: TcpStream, state: Arc<Mutex<ProxyState>>) {
+    let ClientRequest {
+        head: is_head,
+        token: tok,
+        range,
+    } = match read_client_request(&mut conn) {
+        Ok(request) => request,
+        Err(status) => {
+            let _ = write!(
+                conn,
+                "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            return;
+        }
+    };
     let Some((mut content_len, mime)) = state.lock().ok().and_then(|state| {
         let stream = state.streams.get(&tok)?;
         Some((stream.content_length, stream.mime_type.clone()))
@@ -567,18 +928,14 @@ fn handle_client(mut conn: TcpStream, state: Arc<Mutex<ProxyState>>) {
         let _ = conn.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
         return;
     };
-
-    let range_hdr = lines.find_map(|l| {
-        let (k, v) = l.split_once(':')?;
-        if k.trim().eq_ignore_ascii_case("range") {
-            Some(v.trim().to_owned())
-        } else {
-            None
-        }
+    let range_spec = range.unwrap_or(ByteRange::From {
+        start: 0,
+        end: None,
     });
-    let (req_start, req_end_opt) = parse_range_header(range_hdr.as_deref());
+    let needs_head =
+        matches!(range_spec, ByteRange::From { start, .. } if start < BLOCK_SIZE as u64);
 
-    let mut head = if content_len.is_none() || (!is_head && req_start < BLOCK_SIZE as u64) {
+    let mut head = if content_len.is_none() || (!is_head && needs_head) {
         request_block(&state, tok, 0, false)
     } else {
         None
@@ -588,9 +945,9 @@ fn handle_client(mut conn: TcpStream, state: Arc<Mutex<ProxyState>>) {
             && let Ok(progress) = flight.state.lock()
             && let Ok(progress) = flight
                 .changed
-                .wait_while(progress, |p| p.total.is_none() && !p.finished)
+                .wait_timeout_while(progress, BLOCK_WAIT, |p| p.total.is_none() && !p.finished)
         {
-            content_len = progress.total;
+            content_len = progress.0.total;
         }
         if content_len.is_none() {
             content_len = state
@@ -604,17 +961,16 @@ fn handle_client(mut conn: TcpStream, state: Arc<Mutex<ProxyState>>) {
         let _ = conn.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n");
         return;
     };
-    if req_start >= total_len {
+    let Some((req_start, end)) = range_spec.bounds(total_len) else {
         let hdr = format!(
             "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total_len}\r\nContent-Length: 0\r\n\r\n"
         );
         let _ = conn.write_all(hdr.as_bytes());
         return;
-    }
+    };
 
-    let end = req_end_opt.unwrap_or(total_len - 1).min(total_len - 1);
     let body_len = end - req_start + 1;
-    let resp_hdr = if range_hdr.is_some() {
+    let resp_hdr = if range.is_some() {
         format!(
             "HTTP/1.1 206 Partial Content\r\nContent-Type: {mime}\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {req_start}-{end}/{total_len}\r\nContent-Length: {body_len}\r\nConnection: close\r\n\r\n"
         )
@@ -658,14 +1014,21 @@ fn handle_client(mut conn: TcpStream, state: Arc<Mutex<ProxyState>>) {
                 };
                 let Ok(progress) = flight
                     .changed
-                    .wait_while(progress, |p| !p.finished && p.prefix.len() <= offset)
+                    .wait_timeout_while(progress, BLOCK_WAIT, |p| {
+                        !p.finished && p.prefix.len() <= offset
+                    })
                 else {
                     return;
                 };
+                let (progress, wait) = progress;
+                if wait.timed_out() {
+                    return;
+                }
                 if progress.finished {
                     break;
                 }
-                let count = (progress.prefix.len() - offset).min((end - cursor + 1) as usize);
+                let count =
+                    ((progress.prefix.len() - offset) as u64).min(end - cursor + 1) as usize;
                 let chunk = progress.prefix[offset..offset + count].to_vec();
                 drop(progress);
                 if conn.write_all(&chunk).is_err() {
@@ -690,7 +1053,7 @@ fn handle_client(mut conn: TcpStream, state: Arc<Mutex<ProxyState>>) {
             break;
         }
         let avail = blk_data.len() - in_blk_off;
-        let want = ((end - cursor + 1) as usize).min(avail);
+        let want = (end - cursor + 1).min(avail as u64) as usize;
         if conn
             .write_all(&blk_data[in_blk_off..in_blk_off + want])
             .is_err()
@@ -702,24 +1065,6 @@ fn handle_client(mut conn: TcpStream, state: Arc<Mutex<ProxyState>>) {
 }
 
 /// Parses an HTTP `Range: bytes=START-END` header safely.
-pub fn parse_range_header(raw: Option<&str>) -> (u64, Option<u64>) {
-    let Some(h) = raw else {
-        return (0, None);
-    };
-    let Some(spec) = h.trim().strip_prefix("bytes=") else {
-        return (0, None);
-    };
-    let first = spec.split(',').next().unwrap_or("").trim();
-    let (s_part, e_part) = first.split_once('-').unwrap_or((first, ""));
-    let start = s_part.trim().parse::<u64>().unwrap_or(0);
-    let end = if e_part.trim().is_empty() {
-        None
-    } else {
-        e_part.trim().parse::<u64>().ok()
-    };
-    (start, end)
-}
-
 /// Splits an HTTP/HTTPS URL into `(is_https, host, port, path_and_query)` (supports IPv6 & query-only roots).
 pub fn parse_url_parts(url: &str) -> Option<(bool, String, u16, String)> {
     let url = url.trim();
@@ -779,8 +1124,9 @@ fn fetch_block_winhttp(
     headers: &[(String, String)],
     start: u64,
     mut publish: impl FnMut(Option<u64>, &[u8]),
-) -> Option<(Vec<u8>, Option<u64>)> {
-    let (is_https, host, port, path) = parse_url_parts(url)?;
+) -> Result<(Vec<u8>, Option<u64>), StreamFailure> {
+    use StreamFailure::{Http, IncompleteRange, InvalidRange, WinHttp};
+    let (is_https, host, port, path) = parse_url_parts(url).ok_or(InvalidRange)?;
     let end = start + BLOCK_SIZE as u64 - 1;
     let ua = headers
         .iter()
@@ -790,27 +1136,30 @@ fn fetch_block_winhttp(
         .unwrap_or("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36");
 
     // WinHTTP pools TCP/TLS connections at the session level.
-    static SESSION: std::sync::OnceLock<WinHttpHandle> = std::sync::OnceLock::new();
-    let session = SESSION.get_or_init(|| {
-        let session = WinHttpHandle(unsafe {
-            WinHttpOpen(
-                PCWSTR::null(),
-                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                PCWSTR::null(),
-                PCWSTR::null(),
-                0,
-            )
-        });
-        if session.is_valid() {
-            unsafe {
-                let _ = WinHttpSetTimeouts(session.0, 7000, 10000, 10000, 18000);
-            }
+    let session = {
+        let mut shared = HTTP_SESSION.lock().map_err(|_| IncompleteRange)?;
+        if PROXY_CLOSED.load(Ordering::Acquire) {
+            return Err(IncompleteRange);
         }
-        session
-    });
-    if !session.is_valid() {
-        return None;
-    }
+        if let Some(session) = shared.as_ref() {
+            session.clone()
+        } else {
+            let session = Arc::new(WinHttpHandle(unsafe {
+                WinHttpOpen(
+                    PCWSTR::null(),
+                    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    0,
+                )
+            }));
+            if !session.is_valid() {
+                return Err(WinHttp(windows::core::Error::from_thread().code().0));
+            }
+            *shared = Some(session.clone());
+            session
+        }
+    };
     let connect = WinHttpHandle(unsafe {
         WinHttpConnect(
             session.0,
@@ -820,172 +1169,214 @@ fn fetch_block_winhttp(
         )
     });
     if !connect.is_valid() {
-        return None;
+        return Err(WinHttp(windows::core::Error::from_thread().code().0));
     }
 
+    let budget = Instant::now() + Duration::from_secs(4);
+    let transfer_deadline = Instant::now() + Duration::from_secs(11);
+    let mut last_error = IncompleteRange;
     for attempt in 0..=MAX_CHUNK_RETRIES {
-        let started = Instant::now();
-        let flags = windows::Win32::Networking::WinHttp::WINHTTP_OPEN_REQUEST_FLAGS(
-            if is_https { 0x0080_0000 } else { 0 }, // WINHTTP_FLAG_SECURE
-        );
-        let req = WinHttpHandle(unsafe {
-            WinHttpOpenRequest(
-                connect.0,
-                PCWSTR(HSTRING::from("GET").as_ptr()),
-                PCWSTR(HSTRING::from(path.as_str()).as_ptr()),
-                PCWSTR::null(),
-                PCWSTR::null(),
-                std::ptr::null(),
-                flags,
-            )
-        });
-        if !req.is_valid() {
-            continue;
+        let mut published_body = false;
+        if PROXY_CLOSED.load(Ordering::Acquire) || Instant::now() >= budget {
+            break;
         }
+        let result = (|| -> Result<_, StreamFailure> {
+            let started = Instant::now();
+            let flags = windows::Win32::Networking::WinHttp::WINHTTP_OPEN_REQUEST_FLAGS(
+                if is_https { 0x0080_0000 } else { 0 }, // WINHTTP_FLAG_SECURE
+            );
+            let req = WinHttpHandle(unsafe {
+                WinHttpOpenRequest(
+                    connect.0,
+                    PCWSTR(HSTRING::from("GET").as_ptr()),
+                    PCWSTR(HSTRING::from(path.as_str()).as_ptr()),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    std::ptr::null(),
+                    flags,
+                )
+            });
+            if !req.is_valid() {
+                return Err(WinHttp(windows::core::Error::from_thread().code().0));
+            }
 
-        let mut hdr_block = format!("Range: bytes={start}-{end}\r\nUser-Agent: {ua}\r\n");
-        for (k, v) in headers {
-            let kl = k.to_ascii_lowercase();
-            if kl == "range" || kl == "host" || kl == "connection" || kl == "user-agent" {
-                continue;
-            }
-            if !v.contains('\r') && !v.contains('\n') {
-                hdr_block.push_str(&format!("{k}: {v}\r\n"));
-            }
-        }
-        let hdr_wide: Vec<u16> = hdr_block.encode_utf16().collect();
-        let send_ok = unsafe { WinHttpSendRequest(req.0, Some(&hdr_wide), None, 0, 0, 0) };
-        if send_ok.is_err() {
-            if attempt < MAX_CHUNK_RETRIES {
-                thread::sleep(Duration::from_millis(chunk_retry_backoff_ms(attempt)));
-            }
-            continue;
-        }
-        if unsafe { WinHttpReceiveResponse(req.0, std::ptr::null_mut()) }.is_err() {
-            if attempt < MAX_CHUNK_RETRIES {
-                thread::sleep(Duration::from_millis(chunk_retry_backoff_ms(attempt)));
-            }
-            continue;
-        }
+            let remaining_timeout = |deadline: Instant| {
+                if PROXY_CLOSED.load(Ordering::Acquire) || Instant::now() >= deadline {
+                    return Err(WinHttp(0x8007_2ee2_u32 as i32));
+                }
+                let millis = deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis();
+                let timeout = millis.clamp(1, 4000) as i32;
+                unsafe { WinHttpSetTimeouts(req.0, timeout, timeout, timeout, timeout) }
+                    .map_err(|error| WinHttp(error.code().0))
+            };
 
-        let headers_ms = started.elapsed().as_millis();
-        let mut status: u32 = 0;
-        let mut status_len: u32 = std::mem::size_of::<u32>() as u32;
-        let _ = unsafe {
-            WinHttpQueryHeaders(
-                req.0,
-                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                PCWSTR::null(),
-                Some((&mut status as *mut u32).cast()),
-                &mut status_len,
-                std::ptr::null_mut(),
-            )
-        };
-        if status != 206 && !(start == 0 && status == 200) {
-            return None;
-        }
-
-        // Extract total length from `Content-Range: bytes X-Y/TOTAL` or `Content-Length`.
-        let mut total_opt = None;
-        let mut cr_buf = [0u16; 128];
-        let mut cr_len = (cr_buf.len() * 2) as u32;
-        if unsafe {
-            WinHttpQueryHeaders(
-                req.0,
-                WINHTTP_QUERY_CONTENT_RANGE,
-                PCWSTR::null(),
-                Some(cr_buf.as_mut_ptr().cast()),
-                &mut cr_len,
-                std::ptr::null_mut(),
-            )
-        }
-        .is_ok()
-        {
-            let cr_s = String::from_utf16_lossy(&cr_buf[..(cr_len as usize / 2)]);
-            let cr_s = cr_s.trim_end_matches('\0');
-            let (range, _) = cr_s.strip_prefix("bytes ")?.split_once('/')?;
-            let (first, last) = range.split_once('-')?;
-            let total = parse_content_range_total(cr_s)?;
-            if first.parse::<u64>().ok()? != start
-                || last.parse::<u64>().ok()? != end.min(total.checked_sub(1)?)
-            {
-                return None;
+            let mut hdr_block = format!("Range: bytes={start}-{end}\r\nUser-Agent: {ua}\r\n");
+            for (k, v) in headers {
+                let kl = k.to_ascii_lowercase();
+                if kl == "range" || kl == "host" || kl == "connection" || kl == "user-agent" {
+                    continue;
+                }
+                if !v.contains('\r') && !v.contains('\n') {
+                    hdr_block.push_str(&format!("{k}: {v}\r\n"));
+                }
             }
-            total_opt = Some(total);
-        } else if status == 206 {
-            return None;
-        } else if status == 200 {
-            let mut cl_buf = [0u16; 64];
-            let mut cl_len = (cl_buf.len() * 2) as u32;
+            let hdr_wide: Vec<u16> = hdr_block.encode_utf16().collect();
+            remaining_timeout(transfer_deadline)?;
+            unsafe { WinHttpSendRequest(req.0, Some(&hdr_wide), None, 0, 0, 0) }
+                .map_err(|error| WinHttp(error.code().0))?;
+            remaining_timeout(transfer_deadline)?;
+            unsafe { WinHttpReceiveResponse(req.0, std::ptr::null_mut()) }
+                .map_err(|error| WinHttp(error.code().0))?;
+
+            let headers_ms = started.elapsed().as_millis();
+            let mut status: u32 = 0;
+            let mut status_len: u32 = std::mem::size_of::<u32>() as u32;
+            unsafe {
+                WinHttpQueryHeaders(
+                    req.0,
+                    WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                    PCWSTR::null(),
+                    Some((&mut status as *mut u32).cast()),
+                    &mut status_len,
+                    std::ptr::null_mut(),
+                )
+            }
+            .map_err(|error| WinHttp(error.code().0))?;
+            if status != 206 && !(start == 0 && status == 200) {
+                return Err(Http(status));
+            }
+
+            // Extract total length from `Content-Range: bytes X-Y/TOTAL` or `Content-Length`.
+            let mut total_opt = None;
+            let mut cr_buf = [0u16; 128];
+            let mut cr_len = (cr_buf.len() * 2) as u32;
             if unsafe {
                 WinHttpQueryHeaders(
                     req.0,
-                    WINHTTP_QUERY_CONTENT_LENGTH,
+                    WINHTTP_QUERY_CONTENT_RANGE,
                     PCWSTR::null(),
-                    Some(cl_buf.as_mut_ptr().cast()),
-                    &mut cl_len,
+                    Some(cr_buf.as_mut_ptr().cast()),
+                    &mut cr_len,
                     std::ptr::null_mut(),
                 )
             }
             .is_ok()
             {
-                let cl_s = String::from_utf16_lossy(&cl_buf[..(cl_len as usize / 2)]);
-                total_opt = cl_s.trim().parse::<u64>().ok();
+                let cr_s = String::from_utf16_lossy(&cr_buf[..(cr_len as usize / 2)]);
+                let cr_s = cr_s.trim_end_matches('\0');
+                let (range, _) = cr_s
+                    .strip_prefix("bytes ")
+                    .ok_or(InvalidRange)?
+                    .split_once('/')
+                    .ok_or(InvalidRange)?;
+                let (first, last) = range.split_once('-').ok_or(InvalidRange)?;
+                let total = parse_content_range_total(cr_s).ok_or(InvalidRange)?;
+                if first.parse::<u64>().map_err(|_| InvalidRange)? != start
+                    || last.parse::<u64>().map_err(|_| InvalidRange)?
+                        != end.min(total.checked_sub(1).ok_or(InvalidRange)?)
+                {
+                    return Err(InvalidRange);
+                }
+                total_opt = Some(total);
+            } else if status == 206 {
+                return Err(InvalidRange);
+            } else if status == 200 {
+                let mut cl_buf = [0u16; 64];
+                let mut cl_len = (cl_buf.len() * 2) as u32;
+                if unsafe {
+                    WinHttpQueryHeaders(
+                        req.0,
+                        WINHTTP_QUERY_CONTENT_LENGTH,
+                        PCWSTR::null(),
+                        Some(cl_buf.as_mut_ptr().cast()),
+                        &mut cl_len,
+                        std::ptr::null_mut(),
+                    )
+                }
+                .is_ok()
+                {
+                    let cl_s = String::from_utf16_lossy(&cl_buf[..(cl_len as usize / 2)]);
+                    total_opt = cl_s.trim().parse::<u64>().ok();
+                }
             }
-        }
 
-        let total = total_opt?;
-        let expected = total.checked_sub(start)?.min(BLOCK_SIZE as u64) as usize;
-        if expected == 0 {
-            return None;
+            let total = total_opt.ok_or(InvalidRange)?;
+            let expected = total
+                .checked_sub(start)
+                .ok_or(InvalidRange)?
+                .min(BLOCK_SIZE as u64) as usize;
+            if expected == 0 {
+                return Err(InvalidRange);
+            }
+            publish(Some(total), &[]);
+            let mut data = Vec::with_capacity(expected);
+            loop {
+                remaining_timeout(transfer_deadline)?;
+                let mut avail: u32 = 0;
+                unsafe { WinHttpQueryDataAvailable(req.0, &mut avail) }
+                    .map_err(|error| WinHttp(error.code().0))?;
+                if avail == 0 {
+                    break;
+                }
+                let to_read = (avail as usize).min(expected.saturating_sub(data.len()));
+                if to_read == 0 {
+                    break;
+                }
+                let mut chunk = vec![0u8; to_read];
+                let mut read_n: u32 = 0;
+                remaining_timeout(transfer_deadline)?;
+                unsafe {
+                    WinHttpReadData(
+                        req.0,
+                        chunk.as_mut_ptr().cast(),
+                        to_read as u32,
+                        &mut read_n,
+                    )
+                }
+                .map_err(|error| WinHttp(error.code().0))?;
+                if read_n == 0 {
+                    break;
+                }
+                data.extend_from_slice(&chunk[..read_n as usize]);
+                if start == 0 {
+                    published_body = true;
+                }
+                publish(Some(total), &chunk[..read_n as usize]);
+                if data.len() >= BLOCK_SIZE && (status != 206 || avail as usize > to_read) {
+                    break;
+                }
+            }
+            if data.len() == expected {
+                if start == 0 {
+                    tracing::info!(
+                        headers_ms,
+                        buffer_ms = started.elapsed().as_millis() - headers_ms,
+                        bytes = data.len(),
+                        "YouTube upstream first block"
+                    );
+                }
+                return Ok((data, total_opt));
+            }
+            Err(IncompleteRange)
+        })();
+        match result {
+            Ok(bytes) => return Ok(bytes),
+            Err(error) => last_error = error,
         }
-        publish(Some(total), &[]);
-        let mut data = Vec::with_capacity(expected);
-        loop {
-            let mut avail: u32 = 0;
-            if unsafe { WinHttpQueryDataAvailable(req.0, &mut avail) }.is_err() || avail == 0 {
-                break;
-            }
-            let to_read = (avail as usize).min(expected.saturating_sub(data.len()));
-            if to_read == 0 {
-                break;
-            }
-            let mut chunk = vec![0u8; to_read];
-            let mut read_n: u32 = 0;
-            if unsafe {
-                WinHttpReadData(
-                    req.0,
-                    chunk.as_mut_ptr().cast(),
-                    to_read as u32,
-                    &mut read_n,
-                )
-            }
-            .is_err()
-                || read_n == 0
-            {
-                break;
-            }
-            data.extend_from_slice(&chunk[..read_n as usize]);
-            publish(Some(total), &chunk[..read_n as usize]);
-            if data.len() >= BLOCK_SIZE && (status != 206 || avail as usize > to_read) {
-                break;
-            }
+        // Never splice a second upstream response into bytes already delivered to Media Foundation.
+        let delay = Duration::from_millis(chunk_retry_backoff_ms(attempt));
+        if published_body
+            || !last_error.transient()
+            || attempt == MAX_CHUNK_RETRIES
+            || Instant::now() + delay >= budget
+        {
+            break;
         }
-        if data.len() == expected {
-            if start == 0 {
-                tracing::info!(
-                    headers_ms,
-                    buffer_ms = started.elapsed().as_millis() - headers_ms,
-                    bytes = data.len(),
-                    "YouTube upstream first block"
-                );
-            }
-            return Some((data, total_opt));
-        }
-        // A partial response may already have been sent to the client.
-        return None;
+        thread::sleep(delay);
     }
-    None
+    Err(last_error)
 }
 
 #[cfg(test)]
@@ -994,9 +1385,21 @@ mod tests {
 
     #[test]
     fn parses_range_and_url_parts_safely() {
-        assert_eq!(parse_range_header(None), (0, None));
-        assert_eq!(parse_range_header(Some("bytes=0-1023")), (0, Some(1023)));
-        assert_eq!(parse_range_header(Some("bytes=262144-")), (262144, None));
+        assert!(parse_range_header("").is_none());
+        assert_eq!(
+            parse_range_header("bytes=0-1023"),
+            Some(ByteRange::From {
+                start: 0,
+                end: Some(1023)
+            })
+        );
+        assert_eq!(
+            parse_range_header("bytes=262144-"),
+            Some(ByteRange::From {
+                start: 262144,
+                end: None
+            })
+        );
         assert_eq!(
             parse_content_range_total("bytes 0-262143/5242880"),
             Some(5242880)

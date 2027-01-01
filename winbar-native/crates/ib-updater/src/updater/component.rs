@@ -1,7 +1,6 @@
 //! Transport for the official yt-dlp release assets, separate from app updates.
 
 use std::fs;
-use std::io::Read;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -12,6 +11,32 @@ use super::validate_redirect_host;
 use crate::media::ytdlp::{InstallError, report_download_progress};
 
 const RELEASE: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/";
+const VERSIONED_RELEASE: &str = "https://github.com/yt-dlp/yt-dlp/releases/download/";
+
+fn pin_release_from_redirect(url: &str, location: &str) {
+    if !url.starts_with(RELEASE) {
+        return;
+    }
+    let Some(versioned) = location.strip_prefix(VERSIONED_RELEASE) else {
+        return;
+    };
+    let Some((tag, asset)) = versioned.split_once('/') else {
+        return;
+    };
+    if tag.is_empty()
+        || !tag
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        || !matches!(asset, "yt-dlp.exe" | "SHA2-256SUMS")
+    {
+        return;
+    }
+    let base = format!("{VERSIONED_RELEASE}{tag}/");
+    if let Ok(mut slot) = crate::media::ytdlp::release_base().lock() {
+        *slot = Some(base);
+        tracing::info!(release = tag, "Pinned yt-dlp assets to one release version");
+    }
+}
 
 fn system_curl() -> Result<PathBuf, String> {
     #[link(name = "kernel32")]
@@ -81,7 +106,13 @@ fn transfer(
 ) -> Result<(), InstallError> {
     let curl = system_curl()?;
     let cancel = crate::media::ytdlp::ytdlp_cancel_flag();
-    let mut url = format!("{RELEASE}{asset}");
+    let pinned = crate::media::ytdlp::release_base()
+        .lock()
+        .ok()
+        .and_then(|base| base.clone());
+    let mut url = pinned
+        .map(|base| format!("{base}{asset}"))
+        .unwrap_or_else(|| format!("{RELEASE}{asset}"));
     for hop in 0..=5 {
         if cancel.load(Ordering::Acquire) {
             return Err("yt-dlp download cancelled".into());
@@ -93,7 +124,7 @@ fn transfer(
             let _ = fs::remove_file(dest);
             command.arg("--dump-header").arg(headers);
         }
-        let mut child = command
+        command
             .args([
                 "--disable",
                 "--silent",
@@ -115,33 +146,25 @@ fn transfer(
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .creation_flags(0x0800_0000)
-            .spawn()
-            .map_err(|e| format!("Could not launch Windows HTTPS client: {e}"))?;
-        let Some(mut stdout) = child.stdout.take() else {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("Could not capture yt-dlp HTTP response".into());
-        };
-        let stderr = child.stderr.take();
-        let err_reader = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(mut err) = stderr {
-                let _ = err.by_ref().take(4 * 1024).read_to_end(&mut buf);
+            .creation_flags(0x0800_0000);
+        let (mut child, job) = crate::media::process::spawn(&mut command)
+            .map_err(|error| format!("Could not launch Windows HTTPS client: {error}"))?;
+        let mut stdout = child.stdout.take();
+        let mut stderr = child.stderr.take();
+        let mut output = Vec::new();
+        let mut stderr_bytes = Vec::new();
+        let mut drain = || {
+            if let Some(pipe) = &mut stdout {
+                crate::media::process::read_available(pipe, &mut output, 16 * 1024);
             }
-            buf
-        });
-        let response = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            stdout
-                .by_ref()
-                .take(16 * 1024)
-                .read_to_end(&mut buf)
-                .map(|_| buf)
-        });
+            if let Some(pipe) = &mut stderr {
+                crate::media::process::read_available(pipe, &mut stderr_bytes, 4 * 1024);
+            }
+        };
         let mut final_response = None;
         let mut last_bytes = 0;
         let status = loop {
+            drain();
             if let Some(headers) = headers {
                 if final_response.is_none() {
                     final_response = fs::read_to_string(headers)
@@ -156,29 +179,21 @@ fn transfer(
                     report_download_progress(last_bytes, total);
                 }
             }
-            if cancel.load(Ordering::Acquire) {
-                let _ = child.kill();
-                let _ = child.wait();
-                break Err("yt-dlp download cancelled".to_owned());
+            if cancel.load(Ordering::Acquire) || crate::media::process::shutting_down() {
+                return Err("yt-dlp download cancelled".into());
             }
             match child.try_wait() {
-                Ok(Some(status)) => break Ok(status),
+                Ok(Some(status)) => break status,
                 Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-                Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break Err(format!("Could not wait for Windows HTTPS client: {e}"));
+                Err(error) => {
+                    return Err(format!("Could not wait for Windows HTTPS client: {error}").into());
                 }
             }
         };
-        let output = response
-            .join()
-            .map_err(|_| "yt-dlp HTTP output reader failed")?
-            .map_err(|e| format!("Could not read yt-dlp HTTP response: {e}"))?;
+        drop(job);
+        drain();
         let output = String::from_utf8_lossy(&output);
         let (code, location) = output.split_once('\n').unwrap_or((&output, ""));
-        let stderr_bytes = err_reader.join().unwrap_or_default();
-        let status = status?;
         tracing::info!(asset, %host, hop, http_status = code.trim(), exit = ?status.code(), "yt-dlp HTTP response");
         if !status.success() {
             let err_code = status.code();
@@ -193,6 +208,7 @@ fn transfer(
         match code.trim() {
             "200" => return Ok(()),
             "301" | "302" | "303" | "307" | "308" if !location.trim().is_empty() => {
+                pin_release_from_redirect(&url, location.trim());
                 url = location.trim().to_owned();
             }
             code => {
@@ -240,8 +256,18 @@ pub fn fetch_ytdlp_checksums(url: &str) -> Result<String, InstallError> {
     if url.strip_prefix(RELEASE) != Some(asset) {
         return Err("Unexpected yt-dlp checksum URL".into());
     }
+    *crate::media::ytdlp::release_base()
+        .lock()
+        .map_err(|_| "Could not reset yt-dlp release selection")? = None;
     let temp = std::env::temp_dir().join(format!("InfinityBar-ytdlp-{}.txt", std::process::id()));
     let result = transfer(asset, &temp, "65536", None).and_then(|()| {
+        if crate::media::ytdlp::release_base()
+            .lock()
+            .map_err(|_| "Could not read pinned yt-dlp release")?
+            .is_none()
+        {
+            return Err("GitHub did not provide a versioned yt-dlp release URL".into());
+        }
         fs::read_to_string(&temp)
             .map_err(|e| format!("Read official yt-dlp checksum list: {e}").into())
     });

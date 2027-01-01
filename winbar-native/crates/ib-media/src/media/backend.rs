@@ -7,13 +7,14 @@
 
 use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use windows::Foundation::{TimeSpan, TypedEventHandler, Uri};
 use windows::Media::Core::MediaSource;
 use windows::Media::Playback::{
-    MediaPlaybackSession, MediaPlaybackState, MediaPlayer, MediaPlayerFailedEventArgs,
+    MediaPlaybackSession, MediaPlaybackState, MediaPlayer, MediaPlayerError,
+    MediaPlayerFailedEventArgs,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator, eMultimedia, eRender};
@@ -33,8 +34,41 @@ pub const WM_APP_MEDIA_BACKEND_EVENT: u32 = WM_APP + 108;
 #[derive(Debug, Clone)]
 pub enum MediaBackendEvent {
     StateChanged,
+    SeekCompleted,
     Ended,
-    Failed(String),
+    Failed(NativePlaybackFailure),
+}
+
+#[derive(Debug, Clone)]
+pub struct NativePlaybackFailure {
+    pub category: Option<MediaPlayerError>,
+    pub code: Option<i32>,
+    pub message: String,
+}
+
+impl NativePlaybackFailure {
+    pub fn from_outcome<T>(outcome: &ServiceOutcome<T>) -> Self {
+        Self {
+            category: None,
+            code: match outcome {
+                ServiceOutcome::Failure { code, .. } => *code,
+                _ => None,
+            },
+            message: outcome.user_message(),
+        }
+    }
+
+    pub fn is_format_error(&self) -> bool {
+        matches!(
+            self.category,
+            Some(MediaPlayerError::DecodingError | MediaPlayerError::SourceNotSupported)
+        ) || self.code.is_some_and(|code| {
+            matches!(
+                code as u32,
+                0xC00D36B4 | 0xC00D36C4 | 0xC00D3E98 | 0xC00D5212
+            )
+        })
+    }
 }
 
 /// Live playback state snapshot read back from the Media Foundation session.
@@ -43,6 +77,7 @@ pub struct LocalPlaybackStatus {
     pub is_playing: bool,
     pub is_buffering: bool,
     pub position_sec: f64,
+    pub position_valid: bool,
     pub duration_sec: f64,
 }
 
@@ -60,13 +95,23 @@ pub struct MediaFoundationPlayer {
     player: Option<MediaPlayer>,
     ended_token: Option<i64>,
     failed_token: Option<i64>,
+    seek_token: Option<i64>,
     state_changed_token: Option<i64>,
     volume_pct: u8,
     muted: bool,
     playback_rate: f64,
     active_track: Option<TrackInfo>,
+    pending_resume_seek: Option<ResumeSeek>,
+    source_generation: Arc<AtomicU64>,
     events: Arc<Mutex<VecDeque<MediaBackendEvent>>>,
     notify_hwnd: Arc<AtomicIsize>,
+}
+
+struct ResumeSeek {
+    target: f64,
+    confirmed: bool,
+    deadline: std::time::Instant,
+    issued: bool,
 }
 
 impl Default for MediaFoundationPlayer {
@@ -81,11 +126,14 @@ impl MediaFoundationPlayer {
             player: None,
             ended_token: None,
             failed_token: None,
+            seek_token: None,
             state_changed_token: None,
             volume_pct: 85,
             muted: false,
             playback_rate: 1.0,
             active_track: None,
+            pending_resume_seek: None,
+            source_generation: Arc::new(AtomicU64::new(0)),
             events: Arc::new(Mutex::new(VecDeque::new())),
             notify_hwnd: Arc::new(AtomicIsize::new(0)),
         }
@@ -132,68 +180,6 @@ impl MediaFoundationPlayer {
                 let _ = p.SetIsMuted(self.muted);
                 self.apply_playback_rate(&p);
 
-                let ev_end = Arc::clone(&self.events);
-                let hw_end = Arc::clone(&self.notify_hwnd);
-                let end_handler =
-                    TypedEventHandler::<MediaPlayer, windows::core::IInspectable>::new(
-                        move |_, _| {
-                            if let Ok(mut q) = ev_end.lock()
-                                && q.len() < 16
-                            {
-                                q.push_back(MediaBackendEvent::Ended);
-                            }
-                            let raw = hw_end.load(Ordering::Acquire);
-                            if raw != 0 {
-                                unsafe {
-                                    let _ = PostMessageW(
-                                        Some(HWND(raw as *mut _)),
-                                        WM_APP_MEDIA_BACKEND_EVENT,
-                                        WPARAM(0),
-                                        LPARAM(0),
-                                    );
-                                }
-                            }
-                            Ok(())
-                        },
-                    );
-                if let Ok(tok) = p.MediaEnded(&end_handler) {
-                    self.ended_token = Some(tok);
-                }
-
-                let ev_fail = Arc::clone(&self.events);
-                let hw_fail = Arc::clone(&self.notify_hwnd);
-                let fail_handler =
-                    TypedEventHandler::<MediaPlayer, MediaPlayerFailedEventArgs>::new(
-                        move |_, args| {
-                            let msg = args
-                                .as_ref()
-                                .and_then(|a| a.ErrorMessage().ok())
-                                .map(|s| s.to_string_lossy())
-                                .filter(|s| !s.trim().is_empty())
-                                .unwrap_or_else(|| "Playback stream error".to_owned());
-                            if let Ok(mut q) = ev_fail.lock()
-                                && q.len() < 16
-                            {
-                                q.push_back(MediaBackendEvent::Failed(msg));
-                            }
-                            let raw = hw_fail.load(Ordering::Acquire);
-                            if raw != 0 {
-                                unsafe {
-                                    let _ = PostMessageW(
-                                        Some(HWND(raw as *mut _)),
-                                        WM_APP_MEDIA_BACKEND_EVENT,
-                                        WPARAM(0),
-                                        LPARAM(0),
-                                    );
-                                }
-                            }
-                            Ok(())
-                        },
-                    );
-                if let Ok(tok) = p.MediaFailed(&fail_handler) {
-                    self.failed_token = Some(tok);
-                }
-
                 if let Ok(session) = p.PlaybackSession() {
                     let events = Arc::clone(&self.events);
                     let hwnd = Arc::clone(&self.notify_hwnd);
@@ -235,6 +221,119 @@ impl MediaFoundationPlayer {
         }
     }
 
+    fn bind_source_events(&mut self, p: &MediaPlayer) {
+        let generation = self.source_generation.load(Ordering::Acquire);
+        let seek_generation = self.source_generation.clone();
+        let events = self.events.clone();
+        let hwnd = self.notify_hwnd.clone();
+        let seek_handler =
+            TypedEventHandler::<MediaPlayer, windows::core::IInspectable>::new(move |_, _| {
+                if let Ok(mut queue) = events.lock()
+                    && seek_generation.load(Ordering::Acquire) == generation
+                    && queue.len() < 16
+                {
+                    queue.push_back(MediaBackendEvent::SeekCompleted);
+                    let raw = hwnd.load(Ordering::Acquire);
+                    if raw != 0 {
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(HWND(raw as *mut _)),
+                                WM_APP_MEDIA_BACKEND_EVENT,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                }
+                Ok(())
+            });
+        self.seek_token = p.SeekCompleted(&seek_handler).ok();
+        let end_generation = Arc::clone(&self.source_generation);
+        let ev_end = Arc::clone(&self.events);
+        let hw_end = Arc::clone(&self.notify_hwnd);
+        let end_handler =
+            TypedEventHandler::<MediaPlayer, windows::core::IInspectable>::new(move |_, _| {
+                if let Ok(mut q) = ev_end.lock()
+                    && end_generation.load(Ordering::Acquire) == generation
+                    && q.len() < 16
+                {
+                    q.push_back(MediaBackendEvent::Ended);
+                }
+                let raw = hw_end.load(Ordering::Acquire);
+                if raw != 0 {
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(raw as *mut _)),
+                            WM_APP_MEDIA_BACKEND_EVENT,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
+                Ok(())
+            });
+        if let Ok(tok) = p.MediaEnded(&end_handler) {
+            self.ended_token = Some(tok);
+        }
+
+        let fail_generation = Arc::clone(&self.source_generation);
+        let ev_fail = Arc::clone(&self.events);
+        let hw_fail = Arc::clone(&self.notify_hwnd);
+        let fail_handler =
+            TypedEventHandler::<MediaPlayer, MediaPlayerFailedEventArgs>::new(move |_, args| {
+                let msg = args
+                    .as_ref()
+                    .and_then(|a| a.ErrorMessage().ok())
+                    .map(|s| s.to_string_lossy())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "Playback stream error".to_owned());
+                if let Ok(mut q) = ev_fail.lock()
+                    && fail_generation.load(Ordering::Acquire) == generation
+                    && q.len() < 16
+                {
+                    q.push_back(MediaBackendEvent::Failed(NativePlaybackFailure {
+                        category: args.as_ref().and_then(|a| a.Error().ok()),
+                        code: args
+                            .as_ref()
+                            .and_then(|a| a.ExtendedErrorCode().ok())
+                            .map(|code| code.0),
+                        message: msg,
+                    }));
+                }
+                let raw = hw_fail.load(Ordering::Acquire);
+                if raw != 0 {
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(raw as *mut _)),
+                            WM_APP_MEDIA_BACKEND_EVENT,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
+                Ok(())
+            });
+        if let Ok(tok) = p.MediaFailed(&fail_handler) {
+            self.failed_token = Some(tok);
+        }
+    }
+
+    fn retire_source_events(&mut self, player: &MediaPlayer) {
+        self.source_generation.fetch_add(1, Ordering::AcqRel);
+        if let Some(token) = self.ended_token.take() {
+            let _ = player.RemoveMediaEnded(token);
+        }
+        if let Some(token) = self.failed_token.take() {
+            let _ = player.RemoveMediaFailed(token);
+        }
+        if let Some(token) = self.seek_token.take() {
+            let _ = player.RemoveSeekCompleted(token);
+        }
+        if let Ok(mut events) = self.events.lock() {
+            events.clear();
+        }
+    }
+
     pub fn active_track(&self) -> Option<&TrackInfo> {
         self.active_track.as_ref()
     }
@@ -247,7 +346,9 @@ impl MediaFoundationPlayer {
     }
 
     pub fn detach_source(&mut self) {
-        if let Some(player) = &self.player {
+        self.pending_resume_seek = None;
+        if let Some(player) = self.player.clone() {
+            self.retire_source_events(&player);
             let _ = player.Pause();
             let _ = player.SetSource(None::<&windows::Media::Playback::IMediaPlaybackSource>);
         }
@@ -258,18 +359,14 @@ impl MediaFoundationPlayer {
     }
 
     pub fn stop(&mut self) {
+        self.pending_resume_seek = None;
         if let Some(p) = self.player.take() {
             if let Some(token) = self.state_changed_token.take()
                 && let Ok(session) = p.PlaybackSession()
             {
                 let _ = session.RemovePlaybackStateChanged(token);
             }
-            if let Some(tok) = self.ended_token.take() {
-                let _ = p.RemoveMediaEnded(tok);
-            }
-            if let Some(tok) = self.failed_token.take() {
-                let _ = p.RemoveMediaFailed(tok);
-            }
+            self.retire_source_events(&p);
             let _ = p.Pause();
             let _ = p.Close();
         }
@@ -286,6 +383,17 @@ impl MediaFoundationPlayer {
         stream_url: &str,
         cancel: &AtomicBool,
     ) -> ServiceOutcome<MediaSource> {
+        Self::open_stream_source_before(stream_url, cancel, None)
+    }
+
+    pub fn open_stream_source_before(
+        stream_url: &str,
+        cancel: &AtomicBool,
+        deadline: Option<std::time::Instant>,
+    ) -> ServiceOutcome<MediaSource> {
+        if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+            return ServiceOutcome::Timeout;
+        }
         if !crate::media::ytdlp::is_valid_http_url(stream_url) {
             return ServiceOutcome::Unavailable("Invalid audio stream URL".to_owned());
         }
@@ -316,7 +424,8 @@ impl MediaFoundationPlayer {
                 };
             }
         };
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let open_limit = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let deadline = deadline.map_or(open_limit, |at| at.min(open_limit));
         while op.Status().is_ok_and(|status| status.0 == 0) {
             if cancel.load(Ordering::Acquire) {
                 let _ = op.Cancel();
@@ -351,23 +460,34 @@ impl MediaFoundationPlayer {
             }
             _ => return ServiceOutcome::Unavailable("MediaPlayer unavailable".to_owned()),
         };
-        let _ = player.SetAutoPlay(true);
+        self.pending_resume_seek = None;
+        let seeking = resume_pos_sec > 0.0 && resume_pos_sec.is_finite();
+        self.retire_source_events(&player);
+        if let Err(error) = player.SetAutoPlay(false) {
+            return ServiceOutcome::Failure {
+                code: Some(error.code().0),
+                message: format!("Could not set autoplay: {error}"),
+            };
+        }
         if let Err(err) = player.SetSource(source) {
             return ServiceOutcome::Failure {
                 code: Some(err.code().0),
                 message: format!("SetSource failed: {}", format_hresult(err.code().0)),
             };
         }
+        self.bind_source_events(&player);
         let _ = player.SetVolume(self.volume_pct.min(100) as f64 / 100.0);
         let _ = player.SetIsMuted(self.muted);
         self.apply_playback_rate(&player);
-        if resume_pos_sec > 1.0
-            && resume_pos_sec.is_finite()
-            && let Ok(sess) = player.PlaybackSession()
-        {
-            let _ = sess.SetPosition(TimeSpan {
-                Duration: (resume_pos_sec * 10_000_000.0).round() as i64,
+        if seeking {
+            self.active_track = Some(track.clone());
+            self.pending_resume_seek = Some(ResumeSeek {
+                target: resume_pos_sec,
+                deadline: std::time::Instant::now() + std::time::Duration::from_secs(4),
+                issued: false,
+                confirmed: false,
             });
+            return ServiceOutcome::Success(());
         }
         if let Err(err) = player.Play() {
             return ServiceOutcome::Failure {
@@ -379,6 +499,61 @@ impl MediaFoundationPlayer {
         ServiceOutcome::Success(())
     }
 
+    pub fn can_seek(&self) -> bool {
+        self.active_track.is_some()
+            && self
+                .player
+                .as_ref()
+                .and_then(|player| player.PlaybackSession().ok())
+                .is_some_and(|session| session.CanSeek().unwrap_or(false))
+            && self.seek_token.is_some()
+    }
+
+    pub fn confirm_resume_seek(&mut self) {
+        if let Some(seek) = self.pending_resume_seek.as_mut()
+            && seek.issued
+        {
+            seek.confirmed = true;
+        }
+    }
+
+    pub fn resume_seek_pending(&self) -> bool {
+        self.pending_resume_seek.is_some()
+    }
+
+    /// Called by the existing playback timer/state events. Never starts audio before a recovery seek is confirmed.
+    pub fn finish_resume_seek(&mut self) -> Option<ServiceOutcome<()>> {
+        let mut seek = self.pending_resume_seek.take()?;
+        if !seek.issued
+            && self
+                .player
+                .as_ref()
+                .and_then(|player| player.PlaybackSession().ok())
+                .is_some_and(|session| session.CanSeek().unwrap_or(false))
+        {
+            let outcome = self.seek(seek.target);
+            if !outcome.is_ok() {
+                return Some(outcome);
+            }
+            seek.issued = true;
+        }
+        let status = self.status();
+        if seek.confirmed
+            && status.position_valid
+            && (status.position_sec - seek.target).abs() <= (seek.target * 0.25).min(0.5)
+        {
+            return Some(self.resume());
+        }
+        if std::time::Instant::now() >= seek.deadline {
+            return Some(ServiceOutcome::Unavailable(format!(
+                "Could not confirm resume seek to {:.1} seconds",
+                seek.target
+            )));
+        }
+        self.pending_resume_seek = Some(seek);
+        None
+    }
+
     pub fn status(&self) -> LocalPlaybackStatus {
         let Some(ref p) = self.player else {
             return LocalPlaybackStatus::default();
@@ -387,10 +562,10 @@ impl MediaFoundationPlayer {
             return LocalPlaybackStatus::default();
         };
         let st = sess.PlaybackState().unwrap_or(MediaPlaybackState::None);
-        let pos = sess
+        let position = sess
             .Position()
-            .map(|d| d.Duration.max(0) as f64 / 10_000_000.0)
-            .unwrap_or(0.0);
+            .ok()
+            .map(|d| d.Duration.max(0) as f64 / 10_000_000.0);
         let dur = sess
             .NaturalDuration()
             .map(|d| d.Duration.max(0) as f64 / 10_000_000.0)
@@ -401,7 +576,8 @@ impl MediaFoundationPlayer {
                 st,
                 MediaPlaybackState::Opening | MediaPlaybackState::Buffering
             ),
-            position_sec: pos,
+            position_sec: position.unwrap_or(0.0),
+            position_valid: position.is_some(),
             duration_sec: dur,
         }
     }
@@ -530,12 +706,16 @@ impl PlaybackBackend for MediaFoundationPlayer {
                 };
             }
         };
+        self.retire_source_events(&player);
+        self.pending_resume_seek = None;
+        let _ = player.SetAutoPlay(false);
         if let Err(err) = player.SetSource(&source) {
             return ServiceOutcome::Failure {
                 code: Some(err.code().0),
                 message: format!("SetSource failed: {}", format_hresult(err.code().0)),
             };
         }
+        self.bind_source_events(&player);
         let _ = player.SetVolume(self.volume_pct.min(100) as f64 / 100.0);
         let _ = player.SetIsMuted(self.muted);
         self.apply_playback_rate(&player);
@@ -554,7 +734,10 @@ impl PlaybackBackend for MediaFoundationPlayer {
             return ServiceOutcome::Unavailable("No active local track".to_owned());
         };
         match p.Pause() {
-            Ok(()) => ServiceOutcome::Success(()),
+            Ok(()) => {
+                self.pending_resume_seek = None;
+                ServiceOutcome::Success(())
+            }
             Err(err) => ServiceOutcome::Failure {
                 code: Some(err.code().0),
                 message: format!("Pause failed: {}", format_hresult(err.code().0)),

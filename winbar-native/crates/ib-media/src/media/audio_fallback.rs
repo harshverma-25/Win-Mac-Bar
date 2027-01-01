@@ -309,6 +309,7 @@ pub fn query_active_audio_media_snapshot() -> Option<MediaSnapshot> {
     let (title, app_name, source) = clean_window_media_title(&raw_title, &low_exe);
 
     Some(MediaSnapshot {
+        smtc_session: None,
         has_session: true,
         app_id: format!("audio-fallback:{low_exe}"),
         app_name,

@@ -502,6 +502,7 @@ impl UnifiedBarState {
         self.media_hits.clear();
         self.media_hovered = None;
         self.media_dragging = None;
+        self.runtime.media.seek_preview_sec = None;
         self.widget_hits.clear();
         self.clock_ui.hovered_action = None;
         self.clock_ui.hovered_cell = None;
@@ -553,7 +554,21 @@ impl UnifiedBarState {
         }
     }
 
+    pub(super) fn home_clipboard_scroll_limit(&self) -> f32 {
+        crate::widgets::render::user_popup::clipboard_scroll_limit(
+            self.widget_clipboard.entries().len(),
+            self.popup_h_dip,
+            self.available_update.is_some()
+                || self.bar_update_downloading
+                || self.bar_update_status.is_some(),
+        )
+    }
+
     pub(super) fn render_widget_for(&mut self, wid: &str) -> Result<()> {
+        if wid == "user" {
+            self.home_panel
+                .clamp_clipboard_scroll(self.home_clipboard_scroll_limit());
+        }
         let Some(host) = self.popup_host.as_mut() else {
             return Ok(());
         };
@@ -1270,15 +1285,19 @@ impl UnifiedBarState {
             }
             WidgetAction::HomeCopyClip(id) => {
                 if let Some(entry) = self.widget_clipboard.entry_by_id(id).cloned() {
-                    self.suppress_shot_fly_until =
-                        Some(Instant::now() + std::time::Duration::from_millis(800));
                     match entry.kind {
                         crate::widgets::clipboard::ClipboardKind::Image => {
-                            if let Some(ref png) = entry.image_bytes {
-                                let _ = crate::widgets::clipboard::write_os_clipboard_image_png(
+                            if let Some(ref png) = entry.image_bytes
+                                && crate::widgets::clipboard::write_os_clipboard_image_png(
                                     self.bar_hwnd.0 as isize,
                                     png,
-                                );
+                                )
+                                .is_ok()
+                            {
+                                self.self_copy_clipboard_sequence = Some(unsafe {
+                                    windows::Win32::System::DataExchange::GetClipboardSequenceNumber(
+                                    )
+                                });
                             }
                         }
                         crate::widgets::clipboard::ClipboardKind::Files => {
@@ -1429,6 +1448,21 @@ impl UnifiedBarState {
         let Some(entry) = self.widget_clipboard.entry_by_id(id).cloned() else {
             return;
         };
+        if !matches!(
+            entry.kind,
+            crate::widgets::clipboard::ClipboardKind::Image
+                | crate::widgets::clipboard::ClipboardKind::Files
+        ) {
+            self.cc_suspend_dismiss = true;
+            let owner = self.popup_hwnd.unwrap_or(self.bar_hwnd);
+            let result =
+                crate::widgets::clipboard::start_text_drag_drop(owner.0 as isize, &entry.content);
+            self.cc_suspend_dismiss = false;
+            if let Err(error) = result {
+                tracing::warn!(%error, "Clipboard text drag failed");
+            }
+            return;
+        }
         let temp_dir = std::env::temp_dir();
         if let Ok(rd) = std::fs::read_dir(&temp_dir) {
             let max_age = std::time::Duration::from_secs(24 * 60 * 60);
@@ -1454,10 +1488,7 @@ impl UnifiedBarState {
                     std::fs::write(&p, bytes).ok().map(|_| p)
                 })
             }
-            _ => {
-                let p = temp_dir.join(format!("WinBar-share-{}.txt", entry.id));
-                std::fs::write(&p, entry.content.as_bytes()).ok().map(|_| p)
-            }
+            _ => None,
         };
         if let Some(p) = share_path {
             self.cc_suspend_dismiss = true;
@@ -2014,7 +2045,8 @@ impl UnifiedBarState {
             "sys_stats" => (356.0, 476.0),
             "user" => (
                 crate::widgets::render::user_popup::HOME_POPUP_W_DIP,
-                crate::widgets::render::user_popup::user_popup_height(
+                crate::widgets::render::user_popup::clipboard_popup_height(
+                    self.widget_clipboard.entries().len(),
                     self.available_update.is_some()
                         || self.bar_update_downloading
                         || self.bar_update_status.is_some(),
@@ -2398,20 +2430,20 @@ impl UnifiedBarState {
         }
     }
 
-    fn screenshot_icon_screen_center(&self) -> (f32, f32) {
+    fn capture_fly_screen_center(&self) -> (f32, f32) {
         let scale = self.dpi.max(96) as f32 / 96.0;
         let bar_left = self.monitor_bounds.left as f32;
         let bar_top = self.screen_y as f32;
-        if let Some(hit) = self
-            .hits
-            .iter()
-            .find(|h| h.wid == "screenshot" || h.wid == "tools")
-        {
+        if let Some(hit) = self.hits.iter().find(|h| h.wid == "user").or_else(|| {
+            self.hits
+                .iter()
+                .find(|h| h.wid == "screenshot" || h.wid == "tools")
+        }) {
             let cx = bar_left + (hit.rect.x + hit.rect.w * 0.5) * scale;
             let cy = bar_top + (hit.rect.y + hit.rect.h * 0.5) * scale;
             return (cx, cy);
         }
-        // Fallback smoothly to top-center of bar if the screenshot icon is disabled.
+        // Fallback smoothly to top-center of bar if neither Profile nor the screenshot shortcut is visible.
         (
             bar_left + (self.screen_w * 0.5) * scale,
             bar_top + (self.bar_height * 0.5) * scale,
@@ -2419,8 +2451,12 @@ impl UnifiedBarState {
     }
 
     fn launch_capture_fly_and_save(&mut self, region: crate::widgets::screenshot::CapturedRegion) {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT_CAPTURE_ID: AtomicU32 = AtomicU32::new(1);
+        let capture_id = (u64::from(std::process::id()) << 32)
+            | u64::from(NEXT_CAPTURE_ID.fetch_add(1, Ordering::Relaxed));
         let scale = self.dpi.max(96) as f32 / 96.0;
-        let (dst_cx, dst_cy) = self.screenshot_icon_screen_center();
+        let (dst_cx, dst_cy) = self.capture_fly_screen_center();
         let mode = self.effective_motion_mode();
         let dur_ms = match mode {
             crate::render::anim::MotionMode::Expressive => 680,
@@ -2434,6 +2470,11 @@ impl UnifiedBarState {
         let _ = self.render_bar();
 
         // 1. Frame 0: spawn click-through shrink-and-fly GPU animation straight to the icon!
+        self.native_capture_peek = Some(NativeCapturePeek {
+            id: capture_id,
+            landed: false,
+            pending: None,
+        });
         let fly_region = region.clone();
         crate::widgets::capture_anim::spawn_fly_to_icon_animation(
             fly_region,
@@ -2444,6 +2485,7 @@ impl UnifiedBarState {
             dur_ms,
             self.bar_hwnd,
             WM_APP_SCREENSHOT_LANDED,
+            capture_id,
         );
 
         // 2. Parallel background save: WIC PNG + clipboard copy (zero UI-thread blocking!).
@@ -2452,7 +2494,7 @@ impl UnifiedBarState {
             .name("winbar-v3-capture-save".to_owned())
             .spawn(move || {
                 let dir = crate::widgets::screenshot::screenshots_dir();
-                let ok = match crate::widgets::screenshot::save_bgra_png_and_clipboard(&region, &dir)
+                let ok = match crate::widgets::screenshot::save_bgra_png_and_clipboard(&region, &dir, hwnd_raw, capture_id)
                 {
                     Ok(p) => {
                         tracing::info!(path = %p.display(), "Saved native capture + copied to clipboard");

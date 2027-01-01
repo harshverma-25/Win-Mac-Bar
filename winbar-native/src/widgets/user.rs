@@ -29,6 +29,8 @@ pub struct HomePanelState {
     pub timer_draft: String,
     pub timer_focused: bool,
     pub copied_flash: Option<(u64, f32)>,
+    pub clipboard_scroll: f32,
+    pub clipboard_scroll_target: f32,
     pub confirm_clear_stash: bool,
     /// Currently previewed clipboard entry inside the inline Preview overlay.
     pub preview_clip_id: Option<u64>,
@@ -58,6 +60,8 @@ impl Default for HomePanelState {
             timer_draft: String::new(),
             timer_focused: false,
             copied_flash: None,
+            clipboard_scroll: 0.0,
+            clipboard_scroll_target: 0.0,
             confirm_clear_stash: false,
             preview_clip_id: None,
             preview_t: 0.0,
@@ -160,12 +164,26 @@ impl HomePanelState {
         1.0 - (1.0 - t).powi(3)
     }
 
+    pub fn clamp_clipboard_scroll(&mut self, limit: f32) {
+        self.clipboard_scroll = self.clipboard_scroll.clamp(0.0, limit);
+        self.clipboard_scroll_target = self.clipboard_scroll_target.clamp(0.0, limit);
+    }
+
+    pub fn scroll_clipboard(&mut self, delta: f32, limit: f32, mode: MotionMode) {
+        self.clipboard_scroll_target += delta;
+        self.clamp_clipboard_scroll(limit);
+        if mode == MotionMode::Reduced {
+            self.clipboard_scroll = self.clipboard_scroll_target;
+        }
+    }
+
     pub fn needs_tick(&self) -> bool {
         let preview_anim =
             self.preview_clip_id.is_some() && (self.preview_closing || self.preview_t < 0.999);
         (self.tab_target - self.tab_pos).abs() > 0.002
             || self.tab_vel.abs() > 0.01
             || self.tab_content_t < 0.999
+            || (self.clipboard_scroll_target - self.clipboard_scroll).abs() > 0.01
             || self.copied_flash.is_some()
             || preview_anim
             || self.todo_focused
@@ -174,6 +192,15 @@ impl HomePanelState {
 
     pub fn step_dt(&mut self, raw_dt: f32, mode: MotionMode) -> bool {
         let mut dirty = false;
+        let scroll_delta = self.clipboard_scroll_target - self.clipboard_scroll;
+        if scroll_delta != 0.0 {
+            self.clipboard_scroll = if mode == MotionMode::Reduced || scroll_delta.abs() < 0.5 {
+                self.clipboard_scroll_target
+            } else {
+                self.clipboard_scroll + scroll_delta * (1.0 - (-20.0 * raw_dt).exp())
+            };
+            dirty = true;
+        }
         self.focus_glow_phase =
             (self.focus_glow_phase + raw_dt * 2.4).rem_euclid(std::f32::consts::TAU);
         if mode == MotionMode::Reduced {

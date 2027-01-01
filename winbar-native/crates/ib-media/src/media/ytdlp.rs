@@ -97,7 +97,9 @@ pub fn cancel_preloads_except(video_url: &str) {
             }
         }
         if let Ok(mut slot) = PREPARED.lock()
-            && slot.as_ref().is_some_and(|(key, _, _, _)| key != &identity)
+            && slot
+                .as_ref()
+                .is_some_and(|(key, _, _, _, _)| key != &identity)
         {
             slot.take();
         }
@@ -184,18 +186,19 @@ fn cached_stream(key: &str) -> Option<(ResolvedStream, Instant)> {
     }
 }
 
+pub fn signed_stream_expiry(url: &str) -> Option<std::time::SystemTime> {
+    let (_, query) = url.split_once('?')?;
+    let seconds = query
+        .split('&')
+        .find_map(|part| part.strip_prefix("expire=")?.parse::<u64>().ok())?;
+    std::time::UNIX_EPOCH.checked_add(Duration::from_secs(seconds))
+}
+
 fn stream_lifetime(url: &str, now: std::time::SystemTime) -> Duration {
-    let epoch = now
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    let expiry = url.split_once('?').and_then(|(_, query)| {
-        query
-            .split('&')
-            .find_map(|part| part.strip_prefix("expire=")?.parse::<u64>().ok())
-    });
-    expiry.map_or(STREAM_TTL, |seconds| {
-        Duration::from_secs(seconds)
-            .saturating_sub(epoch)
+    signed_stream_expiry(url).map_or(STREAM_TTL, |expiry| {
+        expiry
+            .duration_since(now)
+            .unwrap_or_default()
             .saturating_sub(Duration::from_secs(30))
             .min(STREAM_TTL)
     })
@@ -218,6 +221,11 @@ const YTDLP_DOWNLOAD_URL: &str =
     "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
 const YTDLP_SHA256SUMS_URL: &str =
     "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS";
+static PINNED_RELEASE_BASE: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+pub fn release_base() -> &'static Mutex<Option<String>> {
+    PINNED_RELEASE_BASE.get_or_init(|| Mutex::new(None))
+}
 
 /// Returns the production per-user components path (`%LOCALAPPDATA%\InfinityBar\components\yt-dlp.exe`)
 /// for all application builds, irrespective of the executable name or installation directory.
@@ -256,6 +264,15 @@ fn fetch_official_ytdlp_sha256() -> Result<String, InstallError> {
         error.message = format!("Could not fetch yt-dlp checksums: {}", error.message);
         error
     })?;
+    let pinned = release_base()
+        .lock()
+        .map_err(|_| "Could not inspect pinned yt-dlp release")?;
+    if pinned
+        .as_ref()
+        .is_none_or(|base| !base.starts_with("https://github.com/yt-dlp/yt-dlp/releases/download/"))
+    {
+        return Err("Could not pin yt-dlp checksum manifest to a release version".into());
+    }
     parse_ytdlp_sha256sums(&body)
         .ok_or_else(|| "Official SHA2-256SUMS missing valid yt-dlp.exe digest".into())
 }
@@ -361,7 +378,29 @@ pub fn cancel_ytdlp_download() {
 }
 
 pub fn retry_ytdlp_init() {
-    begin_ytdlp_init(true);
+    begin_ytdlp_init(true, false);
+}
+
+static COMPATIBILITY_REPAIR_ATTEMPTED: AtomicBool = AtomicBool::new(false);
+
+pub fn request_compatibility_repair(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    let incompatible = [
+        "unsupported url",
+        "unsupported extractor",
+        "no suitable extractor",
+        "extractor is not supported",
+    ]
+    .iter()
+    .any(|hint| lower.contains(hint));
+    if !incompatible || !matches!(setup_status(), SetupStatus::Ready(_)) {
+        return false;
+    }
+    if COMPATIBILITY_REPAIR_ATTEMPTED.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    begin_ytdlp_init(false, true);
+    true
 }
 
 fn verify_ytdlp_pe(path: &Path) -> Result<(), String> {
@@ -412,14 +451,14 @@ fn verify_install(path: &Path, expected: &str) -> Result<(), String> {
 }
 
 fn check_cancelled() -> Result<(), String> {
-    if YTDLP_CANCEL.load(Ordering::Acquire) {
+    if YTDLP_CANCEL.load(Ordering::Acquire) || crate::media::process::shutting_down() {
         Err("yt-dlp download cancelled".to_owned())
     } else {
         Ok(())
     }
 }
 
-fn install_ytdlp(dest: &Path, receipt: &Path) -> Result<(), InstallError> {
+fn install_ytdlp(dest: &Path, receipt: &Path, force_update: bool) -> Result<(), InstallError> {
     stage(SetupStage::Checksum);
     check_cancelled()?;
     tracing::info!(
@@ -432,7 +471,8 @@ fn install_ytdlp(dest: &Path, receipt: &Path) -> Result<(), InstallError> {
     let downloader = YTDLP_DOWNLOADER
         .get()
         .ok_or("yt-dlp downloader is unavailable")?;
-    let existing_verified = dest.is_file() && verify_install(dest, &expected).is_ok();
+    let existing_verified =
+        !force_update && dest.is_file() && verify_install(dest, &expected).is_ok();
     let downloaded = if existing_verified {
         None
     } else {
@@ -446,7 +486,7 @@ fn install_ytdlp(dest: &Path, receipt: &Path) -> Result<(), InstallError> {
     stage(SetupStage::Verifying);
     // Stage on the destination volume so replacement never exposes a partial executable.
     let stage = dest.with_file_name(format!("yt-dlp-stage-{}.exe", std::process::id()));
-    let stage_receipt = stage.with_extension("sha256");
+    let stage_receipt = dest.with_extension("sha256.pending");
     let result = (|| -> Result<(), InstallError> {
         check_cancelled()?;
         if let Some(downloaded) = &downloaded {
@@ -468,17 +508,13 @@ fn install_ytdlp(dest: &Path, receipt: &Path) -> Result<(), InstallError> {
         tracing::info!(path = %dest.display(), "Installed verified yt-dlp atomically");
         Ok(())
     })();
-    for file in downloaded
-        .as_deref()
-        .into_iter()
-        .chain([stage.as_path(), stage_receipt.as_path()])
-    {
+    for file in downloaded.as_deref().into_iter().chain([stage.as_path()]) {
         let _ = std::fs::remove_file(file);
     }
     result
 }
 
-fn init_ytdlp() -> Result<PathBuf, String> {
+fn init_ytdlp(force_update: bool) -> Result<PathBuf, String> {
     let dest = managed_ytdlp_path().ok_or("Could not resolve managed yt-dlp location")?;
     let parent = dest
         .parent()
@@ -487,15 +523,28 @@ fn init_ytdlp() -> Result<PathBuf, String> {
         .map_err(|e| format!("Create yt-dlp components directory: {e}"))?;
     tracing::info!(path = %dest.display(), "Resolved managed yt-dlp path");
     let receipt = dest.with_extension("sha256");
-    let mut expected = String::new();
-    if std::fs::File::open(&receipt)
-        .and_then(|file| file.take(128).read_to_string(&mut expected))
-        .is_ok()
-        && expected.trim().len() == 64
-        && expected.trim().bytes().all(|byte| byte.is_ascii_hexdigit())
-    {
+    let pending = dest.with_extension("sha256.pending");
+    // An interrupted commit may have replaced the executable just before its receipt.
+    // A matching staged receipt lets startup verify and repair that state without a download.
+    for candidate in [&receipt, &pending].into_iter().filter(|_| !force_update) {
+        check_cancelled()?;
+        let mut expected = String::new();
+        if std::fs::File::open(candidate)
+            .and_then(|file| file.take(128).read_to_string(&mut expected))
+            .is_err()
+            || expected.trim().len() != 64
+            || !expected.trim().bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            continue;
+        }
         match verify_install(&dest, expected.trim()) {
             Ok(()) => {
+                if candidate == &pending {
+                    std::fs::rename(&pending, &receipt)
+                        .map_err(|error| format!("Recover yt-dlp checksum receipt: {error}"))?;
+                } else {
+                    let _ = std::fs::remove_file(&pending);
+                }
                 tracing::info!(path = %dest.display(), "Reusing verified yt-dlp installation");
                 return Ok(dest);
             }
@@ -504,7 +553,7 @@ fn init_ytdlp() -> Result<PathBuf, String> {
     }
     for attempt in 1..=3 {
         check_cancelled()?;
-        match install_ytdlp(&dest, &receipt) {
+        match install_ytdlp(&dest, &receipt, force_update) {
             Ok(()) => return Ok(dest),
             Err(error) => {
                 tracing::warn!(attempt, error = %error.message, "yt-dlp initialization attempt failed");
@@ -529,7 +578,7 @@ pub fn ensure_ytdlp_exe() -> Result<PathBuf, String> {
     match setup_status() {
         SetupStatus::Ready(path) if path.is_file() => Ok(path),
         SetupStatus::Ready(_) => {
-            begin_ytdlp_init(false);
+            begin_ytdlp_init(false, false);
             Err("The Music Player executable was removed. Repair has started.".to_owned())
         }
         SetupStatus::Failed(error) => Err(error),
@@ -538,34 +587,55 @@ pub fn ensure_ytdlp_exe() -> Result<PathBuf, String> {
 }
 
 pub fn start_ytdlp_init() {
-    begin_ytdlp_init(false);
+    begin_ytdlp_init(false, false);
 }
 
-fn begin_ytdlp_init(manual: bool) {
+fn begin_ytdlp_init(manual: bool, force_update: bool) {
+    if crate::media::process::shutting_down() {
+        return;
+    }
+    let previous = if force_update {
+        match setup_status() {
+            SetupStatus::Ready(path) => Some(path),
+            _ => None,
+        }
+    } else {
+        None
+    };
     {
         let mut setup = SETUP.lock().unwrap_or_else(|error| error.into_inner());
         match &*setup {
             SetupStatus::Installing(_) => return,
-            SetupStatus::Ready(path) if path.is_file() => return,
+            SetupStatus::Ready(path) if path.is_file() && !force_update => return,
             SetupStatus::Failed(_) if !manual => return,
             _ => {}
         }
         YTDLP_CANCEL.store(false, Ordering::Release);
         *setup = SetupStatus::Installing(SetupStage::Checking);
     }
+    let worker_previous = previous.clone();
     if let Err(error) = std::thread::Builder::new()
         .name("ytdlp-setup".into())
-        .spawn(|| match init_ytdlp() {
+        .spawn(move || match init_ytdlp(force_update) {
             Ok(path) => set_setup(SetupStatus::Ready(path)),
             Err(error) => {
                 tracing::warn!(%error, "Music Player setup failed");
-                set_setup(SetupStatus::Failed(error));
+                if force_update && let Some(path) = worker_previous {
+                    tracing::warn!(path = %path.display(), "Keeping previously verified yt-dlp after compatibility update failure");
+                    set_setup(SetupStatus::Ready(path));
+                } else {
+                    set_setup(SetupStatus::Failed(error));
+                }
             }
         })
     {
-        set_setup(SetupStatus::Failed(format!(
-            "Could not start Music Player setup: {error}"
-        )));
+        if force_update && let Some(path) = previous {
+            set_setup(SetupStatus::Ready(path));
+        } else {
+            set_setup(SetupStatus::Failed(format!(
+                "Could not start Music Player setup: {error}"
+            )));
+        }
     }
 }
 
@@ -579,77 +649,67 @@ fn run_ytdlp_cancellable(
     timeout: Duration,
     cancel: &AtomicBool,
 ) -> ServiceOutcome<String> {
-    if cancel.load(Ordering::Acquire) {
-        return ServiceOutcome::Unavailable("Track selection changed".to_owned());
+    use crate::media::process;
+    if cancel.load(Ordering::Acquire) || process::shutting_down() {
+        return ServiceOutcome::Cancelled;
     }
-    let mut child = match Command::new(exe)
+    if timeout.is_zero() {
+        return ServiceOutcome::Timeout;
+    }
+    let deadline = Instant::now() + timeout;
+    let mut command = Command::new(exe);
+    command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(err) => {
+        .creation_flags(CREATE_NO_WINDOW);
+    let (mut child, job) = match process::spawn(&mut command) {
+        Ok(pair) => pair,
+        Err(error) => {
             return ServiceOutcome::Failure {
-                code: err.raw_os_error(),
-                message: format!("Failed to launch yt-dlp: {err}"),
+                code: error.raw_os_error(),
+                message: format!("Failed to launch yt-dlp: {error}"),
             };
         }
     };
-
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let out_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(r) = stdout {
-            let _ = r.take(2 * 1024 * 1024).read_to_end(&mut buf);
-        }
-        buf
-    });
-    let err_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(r) = stderr {
-            let _ = r.take(64 * 1024).read_to_end(&mut buf);
-        }
-        buf
-    });
-
-    let deadline = Instant::now() + timeout;
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    let mut out_bytes = Vec::new();
+    let mut err_bytes = Vec::new();
+    let mut drain = || {
+        let out = stdout
+            .as_mut()
+            .is_some_and(|pipe| process::read_available(pipe, &mut out_bytes, 2 * 1024 * 1024));
+        let err = stderr
+            .as_mut()
+            .is_some_and(|pipe| process::read_available(pipe, &mut err_bytes, 64 * 1024));
+        out || err
+    };
     let status = loop {
+        if cancel.load(Ordering::Acquire) || process::shutting_down() {
+            return ServiceOutcome::Cancelled;
+        }
+        if Instant::now() >= deadline {
+            return ServiceOutcome::Timeout;
+        }
+        let output_ready = drain();
         match child.try_wait() {
-            Ok(Some(st)) => break st,
+            Ok(Some(status)) => break status,
             Ok(None) => {
-                if cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = out_handle.join();
-                    let _ = err_handle.join();
-                    if cancel.load(Ordering::Acquire) {
-                        return ServiceOutcome::Unavailable("Track selection changed".to_owned());
-                    }
-                    return ServiceOutcome::Failure {
-                        code: None,
-                        message: "yt-dlp timed out. Check your connection.".to_owned(),
-                    };
-                }
-                std::thread::sleep(Duration::from_millis(40));
+                std::thread::sleep(Duration::from_millis(if output_ready { 4 } else { 20 }))
             }
-            Err(err) => {
-                let _ = child.kill();
-                let _ = out_handle.join();
-                let _ = err_handle.join();
+            Err(error) => {
                 return ServiceOutcome::Failure {
-                    code: err.raw_os_error(),
-                    message: format!("yt-dlp wait failed: {err}"),
+                    code: error.raw_os_error(),
+                    message: format!("yt-dlp wait failed: {error}"),
                 };
             }
         }
     };
-
-    let out_bytes = out_handle.join().unwrap_or_default();
-    let err_bytes = err_handle.join().unwrap_or_default();
+    // This kills remaining descendants before the final non-blocking drain.
+    drop(job);
+    drain();
     if !status.success() {
         let err_txt = String::from_utf8_lossy(&err_bytes).trim().to_owned();
         let short = err_txt
@@ -741,55 +801,54 @@ pub fn parse_stream_url_output(raw: &str) -> Option<String> {
 }
 
 /// Searches YouTube online (warm `yt_dlp` worker first, standalone CLI fallback).
-pub fn search_youtube(query: &str, limit: usize) -> ServiceOutcome<Vec<TrackInfo>> {
-    if let Err(error) = ensure_ytdlp_exe() {
-        return ServiceOutcome::Unavailable(error);
+pub fn search_youtube_cancellable(
+    query: &str,
+    limit: usize,
+    cancel: &AtomicBool,
+) -> ServiceOutcome<Vec<TrackInfo>> {
+    // A replacement waits only for the previous cancellable child to exit.
+    static SEARCH_PROCESS: Mutex<()> = Mutex::new(());
+    let _process = SEARCH_PROCESS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if cancel.load(Ordering::Acquire) {
+        return ServiceOutcome::Cancelled;
     }
+    let exe = match ensure_ytdlp_exe() {
+        Ok(path) => path,
+        Err(error) => return ServiceOutcome::Unavailable(error),
+    };
     let q = query.trim();
     if q.is_empty() {
         return ServiceOutcome::Success(Vec::new());
     }
     let lim = limit.clamp(1, 10);
-    let cache_key = format!("{}:{lim}", q.to_ascii_lowercase());
-    if let Ok(mut c) = search_cache().lock()
-        && let Some(hit) = c.get(&cache_key)
+    let cache_key = format!("{q}:{lim}");
+    if let Ok(mut cache) = search_cache().lock()
+        && let Some(hit) = cache.get(&cache_key)
     {
         return ServiceOutcome::Success(hit.clone());
     }
-
-    let outcome = match crate::media::ytdlp_worker::search(q, lim) {
-        ServiceOutcome::Unavailable(_) => {
-            let exe = match ensure_ytdlp_exe() {
-                Ok(p) => p,
-                Err(err) => return ServiceOutcome::Unavailable(err),
-            };
-            let target = format!("ytsearch{lim}:{q}");
-            match run_ytdlp_bounded(
-                &exe,
-                &[
-                    "--flat-playlist",
-                    "--dump-single-json",
-                    "--no-warnings",
-                    "--no-playlist",
-                    "--socket-timeout",
-                    "10",
-                    &target,
-                ],
-                YTDLP_TIMEOUT,
-            ) {
-                ServiceOutcome::Success(raw) => {
-                    ServiceOutcome::Success(parse_ytdlp_search_json(&raw, lim))
-                }
-                ServiceOutcome::Failure { code, message } => {
-                    ServiceOutcome::Failure { code, message }
-                }
-                other => ServiceOutcome::Failure {
-                    code: None,
-                    message: other.user_message(),
-                },
-            }
-        }
-        other => other,
+    let target = format!("ytsearch{lim}:{q}");
+    let outcome = match run_ytdlp_cancellable(
+        &exe,
+        &[
+            "--ignore-config",
+            "--flat-playlist",
+            "--dump-single-json",
+            "--no-warnings",
+            "--no-playlist",
+            "--socket-timeout",
+            "10",
+            &target,
+        ],
+        YTDLP_TIMEOUT,
+        cancel,
+    ) {
+        ServiceOutcome::Success(raw) => ServiceOutcome::Success(parse_ytdlp_search_json(&raw, lim)),
+        ServiceOutcome::Cancelled => ServiceOutcome::Cancelled,
+        ServiceOutcome::Failure { code, message } => ServiceOutcome::Failure { code, message },
+        other => ServiceOutcome::Unavailable(other.user_message()),
     };
 
     if let ServiceOutcome::Success(ref tracks) = outcome
@@ -815,6 +874,16 @@ pub fn resolve_audio_stream_cancellable(
     tier: u8,
     force_refresh: bool,
     cancel: &AtomicBool,
+) -> ServiceOutcome<ResolvedStream> {
+    resolve_audio_stream_before(video_url, tier, force_refresh, cancel, None)
+}
+
+pub fn resolve_audio_stream_before(
+    video_url: &str,
+    tier: u8,
+    force_refresh: bool,
+    cancel: &AtomicBool,
+    deadline: Option<Instant>,
 ) -> ServiceOutcome<ResolvedStream> {
     if let Err(error) = ensure_ytdlp_exe() {
         return ServiceOutcome::Unavailable(error);
@@ -846,6 +915,9 @@ pub fn resolve_audio_stream_cancellable(
         if cancel.load(Ordering::Acquire) {
             return ServiceOutcome::Unavailable("Track selection changed".to_owned());
         }
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return ServiceOutcome::Timeout;
+        }
         match gate.try_lock() {
             Ok(guard) => break guard,
             Err(std::sync::TryLockError::Poisoned(error)) => break error.into_inner(),
@@ -860,53 +932,50 @@ pub fn resolve_audio_stream_cancellable(
         return ServiceOutcome::Success(hit);
     }
 
-    let outcome = match crate::media::ytdlp_worker::resolve(video_url, tier) {
-        ServiceOutcome::Unavailable(_) => {
-            let exe = match ensure_ytdlp_exe() {
-                Ok(p) => p,
-                Err(err) => return ServiceOutcome::Unavailable(err),
-            };
-            let fmt = match tier {
-                1 => AUDIO_FORMAT_T1,
-                2 => AUDIO_FORMAT_T2,
-                _ => AUDIO_FORMAT_T0,
-            };
-            match run_ytdlp_cancellable(
-                &exe,
-                &[
-                    "-f",
-                    fmt,
-                    "--extractor-args",
-                    "youtube:skip=dash,hls",
-                    "--no-warnings",
-                    "--no-playlist",
-                    "--skip-download",
-                    "--socket-timeout",
-                    "10",
-                    "--dump-json",
-                    video_url,
-                ],
-                YTDLP_TIMEOUT,
-                cancel,
-            ) {
-                ServiceOutcome::Success(out) => match parse_resolved_stream(&out) {
-                    Some(stream) => ServiceOutcome::Success(stream),
-                    None => ServiceOutcome::Failure {
-                        code: None,
-                        message: "No playable audio stream URL returned.".to_owned(),
-                    },
-                },
-                ServiceOutcome::Failure { code, message } => {
-                    ServiceOutcome::Failure { code, message }
-                }
-                ServiceOutcome::Cancelled => ServiceOutcome::Cancelled,
-                other => ServiceOutcome::Failure {
-                    code: None,
-                    message: other.user_message(),
-                },
-            }
-        }
-        other => other,
+    let exe = match ensure_ytdlp_exe() {
+        Ok(p) => p,
+        Err(err) => return ServiceOutcome::Unavailable(err),
+    };
+    let fmt = match tier {
+        1 => AUDIO_FORMAT_T1,
+        2 => AUDIO_FORMAT_T2,
+        _ => AUDIO_FORMAT_T0,
+    };
+    let outcome = match run_ytdlp_cancellable(
+        &exe,
+        &[
+            "--ignore-config",
+            "-f",
+            fmt,
+            "--extractor-args",
+            "youtube:skip=dash,hls",
+            "--no-warnings",
+            "--no-playlist",
+            "--skip-download",
+            "--socket-timeout",
+            "10",
+            "--dump-json",
+            video_url,
+        ],
+        deadline.map_or(YTDLP_TIMEOUT, |at| {
+            at.saturating_duration_since(Instant::now())
+                .min(YTDLP_TIMEOUT)
+        }),
+        cancel,
+    ) {
+        ServiceOutcome::Success(out) => match parse_resolved_stream(&out) {
+            Some(stream) => ServiceOutcome::Success(stream),
+            None => ServiceOutcome::Failure {
+                code: None,
+                message: "No playable audio stream URL returned.".to_owned(),
+            },
+        },
+        ServiceOutcome::Failure { code, message } => ServiceOutcome::Failure { code, message },
+        ServiceOutcome::Cancelled => ServiceOutcome::Cancelled,
+        other => ServiceOutcome::Failure {
+            code: None,
+            message: other.user_message(),
+        },
     };
 
     if let ServiceOutcome::Success(ref res) = outcome
@@ -970,69 +1039,144 @@ pub fn fetch_related_youtube(
     video_url: &str,
     exclude: &[String],
     limit: usize,
+    cancel: &AtomicBool,
 ) -> ServiceOutcome<Vec<TrackInfo>> {
-    if let Err(error) = ensure_ytdlp_exe() {
-        return ServiceOutcome::Unavailable(error);
+    static RADIO_PROCESS: Mutex<()> = Mutex::new(());
+    let _process = RADIO_PROCESS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if cancel.load(Ordering::Acquire) {
+        return ServiceOutcome::Cancelled;
     }
+    let exe = match ensure_ytdlp_exe() {
+        Ok(path) => path,
+        Err(error) => return ServiceOutcome::Unavailable(error),
+    };
     let Some(vid) = extract_video_id(video_url) else {
         return ServiceOutcome::Success(Vec::new());
     };
-    let lim = limit.clamp(1, 15);
-    match crate::media::ytdlp_worker::fetch_radio(video_url, exclude, lim) {
-        ServiceOutcome::Unavailable(_) => {
-            let Ok(exe) = ensure_ytdlp_exe() else {
-                return ServiceOutcome::Success(Vec::new());
-            };
-            let mix_url = format!("https://www.youtube.com/watch?v={vid}&list=RD{vid}");
-            let end_s = (lim + 4).to_string();
-            match run_ytdlp_bounded(
-                &exe,
-                &[
-                    "--flat-playlist",
-                    "--dump-single-json",
-                    "--no-warnings",
-                    "--playlist-end",
-                    &end_s,
-                    "--socket-timeout",
-                    "10",
-                    &mix_url,
-                ],
-                YTDLP_TIMEOUT,
-            ) {
-                ServiceOutcome::Success(raw) => {
-                    let tracks: Vec<TrackInfo> = parse_ytdlp_search_json(&raw, lim + 4)
-                        .into_iter()
-                        .filter(|t| !exclude.iter().any(|x| x == &t.reference))
-                        .take(lim)
-                        .collect();
-                    ServiceOutcome::Success(tracks)
-                }
-                _ => ServiceOutcome::Success(Vec::new()),
-            }
-        }
-        other => other,
+    let limit = limit.clamp(1, 15);
+    let mix_url = format!("https://www.youtube.com/watch?v={vid}&list=RD{vid}");
+    let end = (limit + 4).to_string();
+    match run_ytdlp_cancellable(
+        &exe,
+        &[
+            "--ignore-config",
+            "--flat-playlist",
+            "--dump-single-json",
+            "--no-warnings",
+            "--playlist-end",
+            &end,
+            "--socket-timeout",
+            "10",
+            &mix_url,
+        ],
+        YTDLP_TIMEOUT,
+        cancel,
+    ) {
+        ServiceOutcome::Success(raw) => ServiceOutcome::Success(
+            parse_ytdlp_search_json(&raw, limit + 4)
+                .into_iter()
+                .filter(|track| !exclude.contains(&track.reference))
+                .take(limit)
+                .collect(),
+        ),
+        ServiceOutcome::Cancelled => ServiceOutcome::Cancelled,
+        ServiceOutcome::Failure { code, message } => ServiceOutcome::Failure { code, message },
+        other => ServiceOutcome::Unavailable(other.user_message()),
     }
 }
 
 /// Background deduplicated stream + **first `768 KB` audio-head** preload so clicking Next
 /// starts playing in milliseconds instead of waiting for TLS + CDN + DASH init.
-type PreparedSource = (String, u8, String, windows::Media::Core::MediaSource);
+type PreparedSource = (
+    String,
+    u8,
+    ResolvedStream,
+    String,
+    windows::Media::Core::MediaSource,
+);
 static PREPARED: Mutex<Option<PreparedSource>> = Mutex::new(None);
 static PREFETCH_RETRY: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+static PREPARED_CHANGED: OnceLock<std::sync::Condvar> = OnceLock::new();
 
 pub fn take_prepared_source(
     video_url: &str,
     tier: u8,
     stream: &ResolvedStream,
-) -> Option<windows::Media::Core::MediaSource> {
+) -> Option<(String, windows::Media::Core::MediaSource)> {
     let identity = stream_identity(video_url);
     let mut slot = PREPARED.lock().ok()?;
-    if slot.as_ref().is_some_and(|(key, saved_tier, url, _)| {
-        key == &identity && *saved_tier == tier && url == &stream.stream_url
-    }) {
-        return slot.take().map(|(_, _, _, source)| source);
+    if slot
+        .as_ref()
+        .is_some_and(|(key, saved_tier, prepared, _, _)| {
+            key == &identity && *saved_tier == tier && prepared.stream_url == stream.stream_url
+        })
+    {
+        return slot.take().map(|(_, _, _, route, source)| (route, source));
     }
     None
+}
+
+pub fn claim_prepared_source(
+    video_url: &str,
+    tier: u8,
+    wait: Duration,
+) -> Option<(ResolvedStream, String, windows::Media::Core::MediaSource)> {
+    let identity = stream_identity(video_url);
+    let key = cache_key(&identity, tier);
+    let deadline = Instant::now() + wait.min(Duration::from_millis(250));
+    loop {
+        if let Ok(mut prepared) = PREPARED.lock()
+            && prepared
+                .as_ref()
+                .is_some_and(|(id, saved_tier, stream, _, _)| {
+                    id == &identity
+                        && *saved_tier == tier
+                        && cached_stream(&key)
+                            .is_some_and(|(cached, _)| cached.stream_url == stream.stream_url)
+                })
+        {
+            return prepared
+                .take()
+                .map(|(_, _, stream, route, source)| (stream, route, source));
+        }
+        if wait.is_zero() || Instant::now() >= deadline {
+            if let Ok(jobs) = inflight_preloads().lock()
+                && let Some(cancel) = jobs.get(&identity)
+            {
+                cancel.store(true, Ordering::Release);
+            }
+            return None;
+        }
+        let pending = inflight_preloads()
+            .lock()
+            .is_ok_and(|jobs| jobs.contains_key(&identity));
+        if !pending {
+            return None;
+        }
+        let Ok(prepared) = PREPARED.lock() else {
+            return None;
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match PREPARED_CHANGED
+            .get_or_init(std::sync::Condvar::new)
+            .wait_timeout(prepared, remaining)
+        {
+            Ok((guard, timeout)) => {
+                drop(guard);
+                if timeout.timed_out() {
+                    if let Ok(jobs) = inflight_preloads().lock()
+                        && let Some(cancel) = jobs.get(&identity)
+                    {
+                        cancel.store(true, Ordering::Release);
+                    }
+                    return None;
+                }
+            }
+            Err(_) => return None,
+        }
+    }
 }
 
 pub fn preload_youtube_stream(video_url: String, tier: u8) -> bool {
@@ -1042,11 +1186,15 @@ pub fn preload_youtube_stream(video_url: String, tier: u8) -> bool {
     let video_url = stream_identity(&video_url);
     let key = cache_key(&video_url, tier);
     if let Ok(mut slot) = PREPARED.lock() {
-        if slot.as_ref().is_some_and(|(id, saved_tier, remote, _)| {
-            id == &video_url
-                && *saved_tier == tier
-                && cached_stream(&key).is_some_and(|(stream, _)| &stream.stream_url == remote)
-        }) {
+        if slot
+            .as_ref()
+            .is_some_and(|(id, saved_tier, prepared, _, _)| {
+                id == &video_url
+                    && *saved_tier == tier
+                    && cached_stream(&key)
+                        .is_some_and(|(stream, _)| stream.stream_url == prepared.stream_url)
+            })
+        {
             return true;
         }
         slot.take();
@@ -1077,7 +1225,7 @@ pub fn preload_youtube_stream(video_url: String, tier: u8) -> bool {
                 else {
                     return None;
                 };
-                let url = crate::media::stream_proxy::register_stream(&job_url, &stream)?;
+                let url = crate::media::stream_proxy::register_preload_stream(&job_url, &stream)?;
                 if cancel.load(Ordering::Acquire) {
                     return None;
                 }
@@ -1089,7 +1237,7 @@ pub fn preload_youtube_stream(video_url: String, tier: u8) -> bool {
                 let _ = crate::media::stream_proxy::preload_head_cancellable(
                     &job_url, &stream, &cancel,
                 );
-                Some((job_url.clone(), tier, stream.stream_url, source))
+                Some((job_url.clone(), tier, stream, url, source))
             })();
             if let Ok(mut jobs) = inflight_preloads().lock() {
                 if !cancel.load(Ordering::Acquire) {
@@ -1103,6 +1251,9 @@ pub fn preload_youtube_stream(video_url: String, tier: u8) -> bool {
                 }
                 jobs.remove(&job_url);
             }
+            PREPARED_CHANGED
+                .get_or_init(std::sync::Condvar::new)
+                .notify_all();
         });
     if result.is_err()
         && let Ok(mut jobs) = inflight_preloads().lock()
@@ -1124,6 +1275,10 @@ fn download_bytes_winhttp(url: &str, max_bytes: usize) -> Option<Vec<u8>> {
     };
     use windows::core::{HSTRING, PCWSTR};
 
+    if crate::media::process::shutting_down() {
+        return None;
+    }
+    let deadline = Instant::now() + Duration::from_secs(9);
     let (is_https, host, port, path) = crate::media::stream_proxy::parse_url_parts(url)?;
     let ua = HSTRING::from("InfinityBar/3.0");
     let session = unsafe {
@@ -1189,6 +1344,10 @@ fn download_bytes_winhttp(url: &str, max_bytes: usize) -> Option<Vec<u8>> {
         };
         if got_status && (200..300).contains(&status) {
             loop {
+                if crate::media::process::shutting_down() || Instant::now() >= deadline {
+                    out.clear();
+                    break;
+                }
                 let mut avail = 0u32;
                 if unsafe { WinHttpQueryDataAvailable(h_req, &mut avail) }.is_err() || avail == 0 {
                     break;
@@ -1228,7 +1387,7 @@ fn download_bytes_winhttp(url: &str, max_bytes: usize) -> Option<Vec<u8>> {
 /// Downloads thumbnail bytes directly via native WinHTTP (bypasses the `yt_dlp` worker mutex
 /// and works in installed builds without Python) with bounded cache + in-flight deduplication.
 pub fn download_thumb_cached(url: &str) -> Option<Arc<[u8]>> {
-    if !is_valid_http_url(url) {
+    if crate::media::process::shutting_down() || !is_valid_http_url(url) {
         return None;
     }
     if let Some(hit) = get_cached_thumb(url) {
@@ -1239,8 +1398,7 @@ pub fn download_thumb_cached(url: &str) -> Option<Arc<[u8]>> {
     {
         return None;
     }
-    let bytes = download_bytes_winhttp(url, 2 * 1024 * 1024)
-        .or_else(|| crate::media::ytdlp_worker::fetch_thumb(url));
+    let bytes = download_bytes_winhttp(url, 2 * 1024 * 1024);
     if let Ok(mut set) = inflight_thumbs().lock() {
         set.remove(url);
     }

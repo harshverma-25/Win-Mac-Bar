@@ -199,6 +199,7 @@ pub struct ResolvedStream {
 }
 
 struct WorkerConn {
+    _job: crate::media::process::MusicChildJob,
     child: Child,
     stdin: ChildStdin,
     stdout_rx: mpsc::Receiver<Option<String>>,
@@ -252,14 +253,15 @@ fn spawn_worker() -> std::result::Result<WorkerConn, String> {
         return Err("Production uses the managed standalone yt-dlp component".to_owned());
     }
     let py = find_python_exe().ok_or_else(|| "Python with yt_dlp not found".to_owned())?;
-    let mut child = Command::new(&py)
+    let mut command = Command::new(&py);
+    command
         .args(["-u", "-c", WORKER_SCRIPT])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .map_err(|e| format!("Failed to start yt_dlp worker: {e}"))?;
+        .creation_flags(CREATE_NO_WINDOW);
+    let (mut child, job) = crate::media::process::spawn(&mut command)
+        .map_err(|error| format!("Failed to start yt_dlp worker: {error}"))?;
     let stdin = child.stdin.take().ok_or("missing worker stdin")?;
     let stdout = child.stdout.take().ok_or("missing worker stdout")?;
     let (tx, stdout_rx) = mpsc::sync_channel(8);
@@ -311,6 +313,7 @@ fn spawn_worker() -> std::result::Result<WorkerConn, String> {
     }
     tracing::info!(python = %py.display(), "Warm yt_dlp worker initialized (T0/T1/T2/radio pooled)");
     Ok(WorkerConn {
+        _job: job,
         child,
         stdin,
         stdout_rx,
@@ -603,14 +606,12 @@ pub fn retire_idle_worker() {
 
 /// Cleanly terminates the warm Python `yt_dlp` worker process on app shutdown.
 pub fn shutdown() {
-    if let Ok(mut guard) = slot().lock()
-        && let Some(mut conn) = guard.conn.take()
-    {
-        let _ = conn.stdin.write_all(b"{\"cmd\":\"quit\",\"id\":0}\n");
-        let _ = conn.stdin.flush();
-        let _ = conn.child.kill();
-        let _ = conn.child.wait();
+    if let Ok(mut guard) = slot().try_lock() {
+        guard.permanently_unavailable = true;
+        guard.conn.take();
     }
+    // The shared process registry has already terminated worker jobs. Do not join an
+    // in-flight request or write into a potentially full worker stdin during shutdown.
 }
 
 /// Compact pure-Rust standard base64 decoder (avoids adding an external crate).

@@ -235,10 +235,13 @@ impl MediaAnimState {
 
     /// Marks a thumbnail URL to smoothly fade in from 0 -> 1.
     pub fn start_thumb_fade(&mut self, url: String, mode: MotionMode) {
-        if mode == MotionMode::Reduced {
-            self.thumb_fades.insert(url, 1.0);
-        } else {
-            self.thumb_fades.entry(url).or_insert(0.0);
+        if mode != MotionMode::Reduced {
+            if self.thumb_fades.len() >= 64 {
+                self.thumb_fades.retain(|_, progress| *progress < 0.999);
+            }
+            if self.thumb_fades.len() < 64 {
+                self.thumb_fades.entry(url).or_insert(0.0);
+            }
         }
     }
 
@@ -643,6 +646,7 @@ impl MediaAnimState {
                 any_fade = true;
             }
         }
+        self.thumb_fades.retain(|_, value| *value < 0.999);
         if any_fade && popup_open {
             popup_dirty = true;
         }

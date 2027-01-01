@@ -322,7 +322,12 @@ pub fn capture_monitor_bgra(
 
 /// Saves a top-down BGRA `CapturedRegion` to a timestamped PNG in `dir` via Windows WIC
 /// AND copies it to the Windows clipboard (`CF_BITMAP`). Safe to run on a background thread.
-pub fn save_bgra_png_and_clipboard(region: &CapturedRegion, dir: &Path) -> Result<PathBuf, String> {
+pub fn save_bgra_png_and_clipboard(
+    region: &CapturedRegion,
+    dir: &Path,
+    owner_hwnd: isize,
+    capture_id: u64,
+) -> Result<PathBuf, String> {
     use windows::Win32::Foundation::{GENERIC_WRITE, HANDLE, HWND};
     use windows::Win32::Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, DIB_RGB_COLORS, DeleteObject,
@@ -394,9 +399,10 @@ pub fn save_bgra_png_and_clipboard(region: &CapturedRegion, dir: &Path) -> Resul
             }
         }
         let mut copied = false;
-        if unsafe { OpenClipboard(Some(HWND::default())) }.is_ok() {
+        if unsafe { OpenClipboard(Some(HWND(owner_hwnd as *mut _))) }.is_ok() {
             let _ = unsafe { EmptyClipboard() };
             if unsafe { SetClipboardData(2, Some(HANDLE(dib.0))) }.is_ok() {
+                crate::widgets::clipboard::write_capture_clipboard_tag(capture_id);
                 copied = true;
             }
             let _ = unsafe { CloseClipboard() };

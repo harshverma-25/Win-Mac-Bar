@@ -39,6 +39,25 @@ const TABS_H: f32 = 36.0;
 const LIST_H: f32 = 286.0;
 const ROW_H: f32 = 52.0;
 const ROW_GAP: f32 = 5.0;
+const CLIPBOARD_PREVIEW_LIMIT: usize = 10;
+const CLIPBOARD_FOOTER_RESERVED: f32 = 36.0;
+
+fn clipboard_preview_height(count: usize) -> f32 {
+    let rows = count.min(CLIPBOARD_PREVIEW_LIMIT);
+    rows as f32 * ROW_H + rows.saturating_sub(1) as f32 * ROW_GAP
+}
+
+pub fn clipboard_scroll_limit(count: usize, popup_height: f32, has_update_banner: bool) -> f32 {
+    let banner = if has_update_banner { 52.0 } else { 0.0 };
+    let list_top = PAD + HEADER_H + 10.0 + banner + TIMER_H + 10.0 + TABS_H + 10.0;
+    let viewport_height = (popup_height - list_top - 12.0 - CLIPBOARD_FOOTER_RESERVED).max(0.0);
+    (clipboard_preview_height(count) - viewport_height).max(0.0)
+}
+
+pub fn clipboard_popup_height(count: usize, has_update_banner: bool) -> f32 {
+    user_popup_height(has_update_banner)
+        + (clipboard_preview_height(count) + CLIPBOARD_FOOTER_RESERVED - LIST_H).max(0.0)
+}
 
 /// Maps hovered Home Panel action to the exact mouse cursor (`IBeam` on To-do input).
 pub fn home_cursor_for_action(act: Option<WidgetAction>) -> crate::ui::CursorKind {
@@ -960,7 +979,7 @@ pub(super) fn draw_home_panel(
     y += TABS_H + 10.0;
 
     // ── 4. Clipped directional sliding tab content (or smooth Live Preview overlay) ──
-    let list_area = Rect::new(PAD, y, cw, (lh - y - 12.0).max(120.0));
+    let list_area = Rect::new(PAD, y, cw, (lh - y - 12.0).max(1.0));
     let clip_r = Rect::new(0.0, y - 2.0, lw, (lh - y + 2.0).max(1.0));
     let preview_entry = home
         .preview_clip_id
@@ -1395,7 +1414,7 @@ fn draw_stash_tab(
     let fg = as_brush(&make_brush(dc, tok.fg)?)?;
     let muted = as_brush(&make_brush(dc, tok.fg_muted)?)?;
     let accent_b = as_brush(&make_brush(dc, tok.accent)?)?;
-    let items: Vec<&ClipboardEntry> = bundle.clipboard.entries().iter().collect();
+    let items = bundle.clipboard.entries();
 
     if items.is_empty() {
         draw_glass_card(dc, area, 16.0, false, tok)?;
@@ -1451,321 +1470,351 @@ fn draw_stash_tab(
     }
 
     let now = now_epoch_sec();
-    let foot_h = 30.0;
-    let max_rows = ((area.h - foot_h - 6.0) / (ROW_H + ROW_GAP))
-        .floor()
-        .max(1.0) as usize;
-    let mut y = area.y;
+    let viewport = Rect::new(
+        area.x,
+        area.y,
+        area.w,
+        (area.h - CLIPBOARD_FOOTER_RESERVED).max(0.0),
+    );
+    let scroll_limit = (clipboard_preview_height(items.len()) - viewport.h).max(0.0);
+    let scroll = home.clipboard_scroll.clamp(0.0, scroll_limit);
+    let first_row_hit = hits.len();
 
-    for entry in items.iter().take(max_rows) {
-        let rr = Rect::new(area.x, y, area.w, ROW_H);
-        let copy_act = WidgetAction::HomeCopyClip(entry.id);
-        let prev_act = WidgetAction::HomePreviewClip(entry.id);
-        let pin_act = WidgetAction::HomePinClip(entry.id);
-        let del_act = WidgetAction::HomeDeleteClip(entry.id);
-        let is_copied = home.is_copied(entry.id);
-        let row_hov = is_clip_row_hovered(hov, entry.id);
+    if viewport.h > 0.0 {
+        crate::render::d2d_helpers::with_axis_clip(dc, viewport, |dc| {
+            for (index, entry) in items.iter().take(CLIPBOARD_PREVIEW_LIMIT).enumerate() {
+                let rr = Rect::new(
+                    area.x,
+                    area.y + index as f32 * (ROW_H + ROW_GAP) - scroll,
+                    area.w,
+                    ROW_H,
+                );
+                if rr.bottom() <= viewport.y || rr.y >= viewport.bottom() {
+                    continue;
+                }
+                let copy_act = WidgetAction::HomeCopyClip(entry.id);
+                let prev_act = WidgetAction::HomePreviewClip(entry.id);
+                let pin_act = WidgetAction::HomePinClip(entry.id);
+                let del_act = WidgetAction::HomeDeleteClip(entry.id);
+                let is_copied = home.is_copied(entry.id);
+                let row_hov = is_clip_row_hovered(hov, entry.id);
 
-        if is_copied {
-            let ok = Rgba::new(0x30, 0xD1, 0x58, 255);
-            let ok_bg = make_brush(dc, with_alpha(ok, 0.16))?;
-            let ok_bd = make_brush(dc, with_alpha(ok, 0.55))?;
-            fill_rr(dc, rr, 13.0, &ok_bg);
-            stroke_rr(dc, rr, 13.0, &ok_bd, 1.0);
-        } else if entry.pinned {
-            fill_linear_rr(
-                dc,
-                rr,
-                13.0,
-                with_alpha(tok.accent, if row_hov { 0.16 } else { 0.10 }),
-                if tok.is_dark {
-                    Rgba::new(255, 255, 255, if row_hov { 20 } else { 11 })
+                if is_copied {
+                    let ok = Rgba::new(0x30, 0xD1, 0x58, 255);
+                    let ok_bg = make_brush(dc, with_alpha(ok, 0.16))?;
+                    let ok_bd = make_brush(dc, with_alpha(ok, 0.55))?;
+                    fill_rr(dc, rr, 13.0, &ok_bg);
+                    stroke_rr(dc, rr, 13.0, &ok_bd, 1.0);
+                } else if entry.pinned {
+                    fill_linear_rr(
+                        dc,
+                        rr,
+                        13.0,
+                        with_alpha(tok.accent, if row_hov { 0.16 } else { 0.10 }),
+                        if tok.is_dark {
+                            Rgba::new(255, 255, 255, if row_hov { 20 } else { 11 })
+                        } else {
+                            Rgba::new(255, 255, 255, if row_hov { 188 } else { 132 })
+                        },
+                    );
+                    let bd = make_brush(
+                        dc,
+                        with_alpha(tok.accent, if row_hov { 0.44 } else { 0.25 }),
+                    )?;
+                    stroke_rr(dc, rr, 13.0, &bd, 0.9);
                 } else {
-                    Rgba::new(255, 255, 255, if row_hov { 188 } else { 132 })
-                },
-            );
-            let bd = make_brush(
-                dc,
-                with_alpha(tok.accent, if row_hov { 0.44 } else { 0.25 }),
-            )?;
-            stroke_rr(dc, rr, 13.0, &bd, 0.9);
-        } else {
-            draw_glass_card(dc, rr, 13.0, row_hov, tok)?;
-        }
+                    draw_glass_card(dc, rr, 13.0, row_hov, tok)?;
+                }
 
-        // Subtle drag-grip dots on left edge so drag-and-drop feels tactile & discoverable.
-        let grip_col = if row_hov {
-            with_alpha(tok.fg, 0.58)
-        } else {
-            with_alpha(tok.fg_muted, 0.30)
-        };
-        draw_grip_dots(dc, rr.x + 8.5, rr.y + rr.h * 0.5, grip_col);
+                // Subtle drag-grip dots on left edge so drag-and-drop feels tactile & discoverable.
+                let grip_col = if row_hov {
+                    with_alpha(tok.fg, 0.58)
+                } else {
+                    with_alpha(tok.fg_muted, 0.30)
+                };
+                draw_grip_dots(dc, rr.x + 8.5, rr.y + rr.h * 0.5, grip_col);
 
-        // Thumbnail tile (`38×38`, `9 DIP` radius).
-        let thumb = Rect::new(rr.x + 19.0, rr.y + (rr.h - 38.0) * 0.5, 38.0, 38.0);
-        match entry.kind {
-            ClipboardKind::Image => {
-                let mut drawn = false;
-                if let Some(ref b) = entry.image_bytes {
-                    let key = format!("home-clip-{}", entry.id);
-                    if let Some(bmp) = crate::media::art::get_or_decode_bitmap(dc, &key, b) {
-                        crate::media::art::draw_rounded_bitmap(dc, &bmp, thumb, 9.0);
-                        let rim = make_brush(dc, Rgba::new(255, 255, 255, 48))?;
-                        stroke_rr(dc, thumb, 9.0, &rim, 0.85);
-                        drawn = true;
+                // Thumbnail tile (`38×38`, `9 DIP` radius).
+                let thumb = Rect::new(rr.x + 19.0, rr.y + (rr.h - 38.0) * 0.5, 38.0, 38.0);
+                match entry.kind {
+                    ClipboardKind::Image => {
+                        let mut drawn = false;
+                        if let Some(ref b) = entry.image_bytes {
+                            let key = format!("home-clip-{}", entry.id);
+                            if let Some(bmp) = crate::media::art::get_or_decode_bitmap(dc, &key, b)
+                            {
+                                crate::media::art::draw_rounded_bitmap(dc, &bmp, thumb, 9.0);
+                                let rim = make_brush(dc, Rgba::new(255, 255, 255, 48))?;
+                                stroke_rr(dc, thumb, 9.0, &rim, 0.85);
+                                drawn = true;
+                            }
+                        }
+                        if !drawn {
+                            let pb = make_brush(dc, tok.control_bg)?;
+                            fill_rr(dc, thumb, 9.0, &pb);
+                            draw_catalog_icon(
+                                dc,
+                                factory,
+                                "camera",
+                                thumb.x + 11.0,
+                                thumb.y + 11.0,
+                                16.0,
+                                &muted,
+                            );
+                        }
+                    }
+                    ClipboardKind::Color => {
+                        let col = parse_hex_color(&entry.content).unwrap_or(tok.accent);
+                        let cb = make_brush(dc, col)?;
+                        fill_rr(dc, thumb, 9.0, &cb);
+                        let rim = make_brush(dc, Rgba::new(255, 255, 255, 76))?;
+                        stroke_rr(dc, thumb, 9.0, &rim, 1.0);
+                    }
+                    ClipboardKind::Link => {
+                        let pb = make_brush(dc, with_alpha(tok.accent, 0.18))?;
+                        fill_rr(dc, thumb, 9.0, &pb);
+                        draw_catalog_icon(
+                            dc,
+                            factory,
+                            "open_external",
+                            thumb.x + 11.0,
+                            thumb.y + 11.0,
+                            16.0,
+                            &accent_b,
+                        );
+                    }
+                    ClipboardKind::Files => {
+                        let pb =
+                            make_brush(dc, with_alpha(Rgba::new(0xFF, 0x9F, 0x0A, 255), 0.18))?;
+                        fill_rr(dc, thumb, 9.0, &pb);
+                        let amber = as_brush(&make_brush(dc, Rgba::new(0xFF, 0xB3, 0x40, 255))?)?;
+                        draw_catalog_icon(
+                            dc,
+                            factory,
+                            "folder",
+                            thumb.x + 11.0,
+                            thumb.y + 11.0,
+                            16.0,
+                            &amber,
+                        );
+                    }
+                    ClipboardKind::Text => {
+                        let pb = make_brush(dc, tok.control_bg)?;
+                        fill_rr(dc, thumb, 9.0, &pb);
+                        text.draw_text(
+                            dc,
+                            "Aa",
+                            D2D_RECT_F {
+                                left: thumb.x,
+                                top: thumb.y,
+                                right: thumb.right(),
+                                bottom: thumb.bottom(),
+                            },
+                            &fg,
+                            TextStyle {
+                                family: DEFAULT_FONT_FAMILY,
+                                size_dip: 13.5,
+                                semibold: true,
+                                centered: true,
+                            },
+                        )?;
                     }
                 }
-                if !drawn {
-                    let pb = make_brush(dc, tok.control_bg)?;
-                    fill_rr(dc, thumb, 9.0, &pb);
+
+                // Right side: when hovered, show crisp Preview / Pin / Delete pills; otherwise quiet age.
+                let right_reserve = if row_hov { 94.0 } else { 44.0 };
+                let title_str = if is_copied {
+                    "✓ Copied to clipboard".to_owned()
+                } else {
+                    crate::ui::layout::elide_text(
+                        &entry_title(entry),
+                        if row_hov { 28 } else { 36 },
+                    )
+                };
+                let sub_str = if is_copied {
+                    "Ready to paste or drag out".to_owned()
+                } else {
+                    entry_subtitle(entry, now)
+                };
+                let title_col = if is_copied {
+                    as_brush(&make_brush(dc, Rgba::new(0x30, 0xD1, 0x58, 255))?)?
+                } else {
+                    fg.clone()
+                };
+                text.draw_text(
+                    dc,
+                    &title_str,
+                    D2D_RECT_F {
+                        left: thumb.right() + 10.0,
+                        top: rr.y + 8.0,
+                        right: rr.right() - right_reserve,
+                        bottom: rr.y + 28.0,
+                    },
+                    &title_col,
+                    TextStyle {
+                        family: DEFAULT_FONT_FAMILY,
+                        size_dip: FONT_BODY + 0.25,
+                        semibold: true,
+                        centered: false,
+                    },
+                )?;
+                text.draw_text(
+                    dc,
+                    &sub_str,
+                    D2D_RECT_F {
+                        left: thumb.right() + 10.0,
+                        top: rr.y + 27.0,
+                        right: rr.right() - right_reserve,
+                        bottom: rr.y + 44.0,
+                    },
+                    &muted,
+                    TextStyle {
+                        family: DEFAULT_FONT_FAMILY,
+                        size_dip: FONT_CAPTION - 0.25,
+                        semibold: false,
+                        centered: false,
+                    },
+                )?;
+
+                // Push background row hit FIRST so inner buttons pushed AFTER win `.rev()` hit-testing!
+                hits.push(WidgetHit {
+                    rect: rr,
+                    action: copy_act,
+                });
+
+                if row_hov {
+                    let btn_y = rr.y + (rr.h - 26.0) * 0.5;
+                    let del_r = Rect::new(rr.right() - 32.0, btn_y, 26.0, 26.0);
+                    let pin_r = Rect::new(del_r.x - 29.0, btn_y, 26.0, 26.0);
+                    let eye_r = Rect::new(pin_r.x - 29.0, btn_y, 26.0, 26.0);
+
+                    // Preview button
+                    let eye_bg = make_brush(
+                        dc,
+                        if hov == Some(prev_act) {
+                            with_alpha(tok.accent, 0.30)
+                        } else {
+                            tok.control_bg
+                        },
+                    )?;
+                    fill_rr(dc, eye_r, 8.0, &eye_bg);
+                    draw_eye_icon(
+                        dc,
+                        factory,
+                        eye_r.x + 13.0,
+                        eye_r.y + 13.0,
+                        6.2,
+                        if hov == Some(prev_act) {
+                            tok.accent
+                        } else {
+                            tok.fg
+                        },
+                    );
+                    hits.push(WidgetHit {
+                        rect: eye_r,
+                        action: prev_act,
+                    });
+
+                    // Pin button
+                    let pin_bg = make_brush(
+                        dc,
+                        if hov == Some(pin_act) || entry.pinned {
+                            with_alpha(tok.accent, if hov == Some(pin_act) { 0.34 } else { 0.20 })
+                        } else {
+                            tok.control_bg
+                        },
+                    )?;
+                    fill_rr(dc, pin_r, 8.0, &pin_bg);
                     draw_catalog_icon(
                         dc,
                         factory,
-                        "camera",
-                        thumb.x + 11.0,
-                        thumb.y + 11.0,
-                        16.0,
-                        &muted,
+                        "pin",
+                        pin_r.x + 7.0,
+                        pin_r.y + 7.0,
+                        12.0,
+                        if entry.pinned || hov == Some(pin_act) {
+                            &accent_b
+                        } else {
+                            &muted
+                        },
                     );
+                    hits.push(WidgetHit {
+                        rect: pin_r,
+                        action: pin_act,
+                    });
+
+                    // Delete button
+                    let del_bg = make_brush(
+                        dc,
+                        if hov == Some(del_act) {
+                            Rgba::new(0xFF, 0x45, 0x3A, 68)
+                        } else {
+                            tok.control_bg
+                        },
+                    )?;
+                    fill_rr(dc, del_r, 8.0, &del_bg);
+                    let del_ink = if hov == Some(del_act) {
+                        as_brush(&make_brush(dc, Rgba::new(0xFF, 0x69, 0x61, 255))?)?
+                    } else {
+                        muted.clone()
+                    };
+                    draw_catalog_icon(
+                        dc,
+                        factory,
+                        "close_x",
+                        del_r.x + 8.0,
+                        del_r.y + 8.0,
+                        10.0,
+                        &del_ink,
+                    );
+                    hits.push(WidgetHit {
+                        rect: del_r,
+                        action: del_act,
+                    });
+                } else if entry.pinned {
+                    draw_catalog_icon(
+                        dc,
+                        factory,
+                        "pin",
+                        rr.right() - 26.0,
+                        rr.y + (rr.h - 12.0) * 0.5,
+                        12.0,
+                        &accent_b,
+                    );
+                } else {
+                    let age = relative_time_label(entry.created_epoch, now);
+                    text.draw_text(
+                        dc,
+                        &age,
+                        D2D_RECT_F {
+                            left: rr.right() - 42.0,
+                            top: rr.y,
+                            right: rr.right() - 10.0,
+                            bottom: rr.bottom(),
+                        },
+                        &muted,
+                        TextStyle {
+                            family: DEFAULT_FONT_FAMILY,
+                            size_dip: FONT_CAPTION - 0.25,
+                            semibold: false,
+                            centered: true,
+                        },
+                    )?;
                 }
             }
-            ClipboardKind::Color => {
-                let col = parse_hex_color(&entry.content).unwrap_or(tok.accent);
-                let cb = make_brush(dc, col)?;
-                fill_rr(dc, thumb, 9.0, &cb);
-                let rim = make_brush(dc, Rgba::new(255, 255, 255, 76))?;
-                stroke_rr(dc, thumb, 9.0, &rim, 1.0);
-            }
-            ClipboardKind::Link => {
-                let pb = make_brush(dc, with_alpha(tok.accent, 0.18))?;
-                fill_rr(dc, thumb, 9.0, &pb);
-                draw_catalog_icon(
-                    dc,
-                    factory,
-                    "open_external",
-                    thumb.x + 11.0,
-                    thumb.y + 11.0,
-                    16.0,
-                    &accent_b,
-                );
-            }
-            ClipboardKind::Files => {
-                let pb = make_brush(dc, with_alpha(Rgba::new(0xFF, 0x9F, 0x0A, 255), 0.18))?;
-                fill_rr(dc, thumb, 9.0, &pb);
-                let amber = as_brush(&make_brush(dc, Rgba::new(0xFF, 0xB3, 0x40, 255))?)?;
-                draw_catalog_icon(
-                    dc,
-                    factory,
-                    "folder",
-                    thumb.x + 11.0,
-                    thumb.y + 11.0,
-                    16.0,
-                    &amber,
-                );
-            }
-            ClipboardKind::Text => {
-                let pb = make_brush(dc, tok.control_bg)?;
-                fill_rr(dc, thumb, 9.0, &pb);
-                text.draw_text(
-                    dc,
-                    "Aa",
-                    D2D_RECT_F {
-                        left: thumb.x,
-                        top: thumb.y,
-                        right: thumb.right(),
-                        bottom: thumb.bottom(),
-                    },
-                    &fg,
-                    TextStyle {
-                        family: DEFAULT_FONT_FAMILY,
-                        size_dip: 13.5,
-                        semibold: true,
-                        centered: true,
-                    },
-                )?;
-            }
-        }
-
-        // Right side: when hovered, show crisp Preview / Pin / Delete pills; otherwise quiet age.
-        let right_reserve = if row_hov { 94.0 } else { 44.0 };
-        let title_str = if is_copied {
-            "✓ Copied to clipboard".to_owned()
-        } else {
-            crate::ui::layout::elide_text(&entry_title(entry), if row_hov { 28 } else { 36 })
-        };
-        let sub_str = if is_copied {
-            "Ready to paste or drag out".to_owned()
-        } else {
-            entry_subtitle(entry, now)
-        };
-        let title_col = if is_copied {
-            as_brush(&make_brush(dc, Rgba::new(0x30, 0xD1, 0x58, 255))?)?
-        } else {
-            fg.clone()
-        };
-        text.draw_text(
-            dc,
-            &title_str,
-            D2D_RECT_F {
-                left: thumb.right() + 10.0,
-                top: rr.y + 8.0,
-                right: rr.right() - right_reserve,
-                bottom: rr.y + 28.0,
-            },
-            &title_col,
-            TextStyle {
-                family: DEFAULT_FONT_FAMILY,
-                size_dip: FONT_BODY + 0.25,
-                semibold: true,
-                centered: false,
-            },
-        )?;
-        text.draw_text(
-            dc,
-            &sub_str,
-            D2D_RECT_F {
-                left: thumb.right() + 10.0,
-                top: rr.y + 27.0,
-                right: rr.right() - right_reserve,
-                bottom: rr.y + 44.0,
-            },
-            &muted,
-            TextStyle {
-                family: DEFAULT_FONT_FAMILY,
-                size_dip: FONT_CAPTION - 0.25,
-                semibold: false,
-                centered: false,
-            },
-        )?;
-
-        // Push background row hit FIRST so inner buttons pushed AFTER win `.rev()` hit-testing!
-        hits.push(WidgetHit {
-            rect: rr,
-            action: copy_act,
-        });
-
-        if row_hov {
-            let btn_y = rr.y + (rr.h - 26.0) * 0.5;
-            let del_r = Rect::new(rr.right() - 32.0, btn_y, 26.0, 26.0);
-            let pin_r = Rect::new(del_r.x - 29.0, btn_y, 26.0, 26.0);
-            let eye_r = Rect::new(pin_r.x - 29.0, btn_y, 26.0, 26.0);
-
-            // Preview button
-            let eye_bg = make_brush(
-                dc,
-                if hov == Some(prev_act) {
-                    with_alpha(tok.accent, 0.30)
-                } else {
-                    tok.control_bg
-                },
-            )?;
-            fill_rr(dc, eye_r, 8.0, &eye_bg);
-            draw_eye_icon(
-                dc,
-                factory,
-                eye_r.x + 13.0,
-                eye_r.y + 13.0,
-                6.2,
-                if hov == Some(prev_act) {
-                    tok.accent
-                } else {
-                    tok.fg
-                },
-            );
-            hits.push(WidgetHit {
-                rect: eye_r,
-                action: prev_act,
-            });
-
-            // Pin button
-            let pin_bg = make_brush(
-                dc,
-                if hov == Some(pin_act) || entry.pinned {
-                    with_alpha(tok.accent, if hov == Some(pin_act) { 0.34 } else { 0.20 })
-                } else {
-                    tok.control_bg
-                },
-            )?;
-            fill_rr(dc, pin_r, 8.0, &pin_bg);
-            draw_catalog_icon(
-                dc,
-                factory,
-                "pin",
-                pin_r.x + 7.0,
-                pin_r.y + 7.0,
-                12.0,
-                if entry.pinned || hov == Some(pin_act) {
-                    &accent_b
-                } else {
-                    &muted
-                },
-            );
-            hits.push(WidgetHit {
-                rect: pin_r,
-                action: pin_act,
-            });
-
-            // Delete button
-            let del_bg = make_brush(
-                dc,
-                if hov == Some(del_act) {
-                    Rgba::new(0xFF, 0x45, 0x3A, 68)
-                } else {
-                    tok.control_bg
-                },
-            )?;
-            fill_rr(dc, del_r, 8.0, &del_bg);
-            let del_ink = if hov == Some(del_act) {
-                as_brush(&make_brush(dc, Rgba::new(0xFF, 0x69, 0x61, 255))?)?
-            } else {
-                muted.clone()
-            };
-            draw_catalog_icon(
-                dc,
-                factory,
-                "close_x",
-                del_r.x + 8.0,
-                del_r.y + 8.0,
-                10.0,
-                &del_ink,
-            );
-            hits.push(WidgetHit {
-                rect: del_r,
-                action: del_act,
-            });
-        } else if entry.pinned {
-            draw_catalog_icon(
-                dc,
-                factory,
-                "pin",
-                rr.right() - 26.0,
-                rr.y + (rr.h - 12.0) * 0.5,
-                12.0,
-                &accent_b,
-            );
-        } else {
-            let age = relative_time_label(entry.created_epoch, now);
-            text.draw_text(
-                dc,
-                &age,
-                D2D_RECT_F {
-                    left: rr.right() - 42.0,
-                    top: rr.y,
-                    right: rr.right() - 10.0,
-                    bottom: rr.bottom(),
-                },
-                &muted,
-                TextStyle {
-                    family: DEFAULT_FONT_FAMILY,
-                    size_dip: FONT_CAPTION - 0.25,
-                    semibold: false,
-                    centered: true,
-                },
-            )?;
-        }
-
-        y += ROW_H + ROW_GAP;
+            Ok(())
+        })?;
     }
+    let mut index = first_row_hit;
+    hits.retain_mut(|hit| {
+        if index == 0 {
+            hit.rect = hit.rect.intersect(&viewport);
+            hit.rect.w > 0.0 && hit.rect.h > 0.0
+        } else {
+            index -= 1;
+            true
+        }
+    });
 
     // Bottom footer: `Show all` · quiet drag hint · `Clear`
     let foot_y = area.bottom() - 26.0;

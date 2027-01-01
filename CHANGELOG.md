@@ -2,6 +2,13 @@
 
 All notable changes to **Infinity Bar** are documented in this file.
 
+## [3.0.13] - 2027-01-01
+
+### Fixed & Improved
+- Fixed `windows::core::Error::from_win32()` → `from_thread()` build errors in `stream_proxy.rs` and `clipboard.rs` (`windows-result 0.4.1`).
+- Updated media playback backend, `stream_proxy`, `ytdlp`, `smtc`, `component`, and `ib-media/process.rs` for smoother streaming and reliability.
+- Refined Home/Profile panel (`user_popup.rs`, `user.rs`), clipboard (`clipboard.rs`), screenshot (`screenshot.rs`, `capture_anim.rs`), and bar popup handling.
+
 ## [3.0.12] - 2027-01-01
 
 ### Security & Reliability

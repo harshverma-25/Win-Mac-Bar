@@ -67,6 +67,7 @@ pub enum MediaAction {
     SetSpeed(u8),
     SetSleep(u8),
     RetryStream,
+    RestartStream,
     RetryYtdlp,
     SkipStream,
     ClearQueue,
